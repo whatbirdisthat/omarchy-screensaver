@@ -24,20 +24,6 @@ pub struct Band<'a> {
 /// Draws a Wu line from `a` to `b`. `visible(x, y, depth)` says whether the scenery at canvas
 /// pixel (x, y) lets a line point at `depth` show.
 pub fn line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32) -> bool) {
-    let Some((run, steep)) = plan(band, a, b) else {
-        return;
-    };
-    match (steep, run.gradient.abs() < NEAR_AXIS) {
-        (true, false) => run.steps::<true>(band, visible),
-        (false, false) => run.steps::<false>(band, visible),
-        (true, true) => run.near_axis::<true>(band, visible),
-        (false, true) => run.near_axis::<false>(band, visible),
-    }
-}
-
-/// The run a line steps through this band, clipped to it, and whether it is steep (its axes
-/// swapped); none when the band holds none of it.
-fn plan(band: &Band, a: End, b: End) -> Option<(Run, bool)> {
     let (mut a, mut b) = (a, b);
     let steep = (b.y - a.y).abs() > (b.x - a.x).abs();
     if steep {
@@ -49,7 +35,7 @@ fn plan(band: &Band, a: End, b: End) -> Option<(Run, bool)> {
     }
     let dx = b.x - a.x;
     if dx < 1e-6 {
-        return None;
+        return;
     }
     let gradient = (b.y - a.y) / dx;
     // Canvas bounds in the major axis (x after the swap) and the minor one.
@@ -75,15 +61,15 @@ fn plan(band: &Band, a: End, b: End) -> Option<(Run, bool)> {
         x0 = x0.max(m0);
         x1 = x1.min(m1);
     } else if a.y < minor_lo - 1.0 || a.y >= minor_hi + 0.5 {
-        return None;
+        return;
     }
     if x1 < x0 {
-        return None;
+        return;
     }
     let start = ceil(x0.max(0.0));
     let end = floor(x1);
     if end < start {
-        return None;
+        return;
     }
     // Step along the major axis, adding per-step deltas rather than interpolating each pixel.
     // Each pixel's values come from its own position along the line, never from a running
@@ -101,11 +87,12 @@ fn plan(band: &Band, a: End, b: End) -> Option<(Run, bool)> {
         a_colour: a.colour,
         colour_step: std::array::from_fn(|i| (b.colour[i] - a.colour[i]) * inv_dx),
     };
-    Some((run, steep))
+    if steep {
+        run.steps::<true>(band, visible);
+    } else {
+        run.steps::<false>(band, visible);
+    }
 }
-
-/// Lines within this slope of an axis step their interior with [`Run::near_axis`].
-const NEAR_AXIS: f32 = 0.15;
 
 /// One clipped line, ready to step along its major axis.
 struct Run {
@@ -122,73 +109,6 @@ struct Run {
 }
 
 impl Run {
-    /// A near-axis line: its faded ends through [`Run::steps`], its interior, where every step
-    /// covers the whole pixel, in a loop with no branches but the plots' own, and its colour
-    /// in fixed point.
-    fn near_axis<const STEEP: bool>(
-        self,
-        band: &mut Band,
-        visible: &impl Fn(usize, usize, f32) -> bool,
-    ) {
-        // Steps whose pixel the line crosses whole: at least half a pixel from both ends.
-        let inner = (
-            ceil(self.a_x + 0.5).max(self.start),
-            floor(self.b_x - 0.5).min(self.end),
-        );
-        if inner.1 < inner.0 {
-            self.steps::<STEEP>(band, visible);
-            return;
-        }
-        let head = Run {
-            end: inner.0 - 1,
-            ..self
-        };
-        let tail = Run {
-            start: inner.1 + 1,
-            ..self
-        };
-        if head.end >= head.start {
-            head.steps::<STEEP>(band, visible);
-        }
-        if tail.end >= tail.start {
-            tail.steps::<STEEP>(band, visible);
-        }
-        let Run {
-            a_x,
-            a_y,
-            gradient,
-            a_depth,
-            depth_step,
-            a_colour,
-            colour_step,
-            ..
-        } = self;
-        // Blue, green, red as in memory, in 16.16, plus a half for rounding.
-        let fixed = |c: f32| (c * 65536.0) as i64;
-        let base = [2, 1, 0].map(|i| fixed(a_colour[i] + 0.5));
-        let step = [2, 1, 0].map(|i| fixed(colour_step[i]));
-        let origin = ceil(a_x);
-        let offset = origin as f32 - a_x;
-        let start = [0, 1, 2].map(|i| base[i] + fixed(colour_step[[2, 1, 0][i]] * offset));
-        for major in inner.0..=inner.1 {
-            let n = major - origin;
-            let along = offset + n as f32;
-            let minor = a_y + gradient * along;
-            let depth = a_depth + depth_step * along;
-            let bgr = [0, 1, 2].map(|i| ((start[i] + step[i] * n) >> 16).clamp(0, 255) as i32);
-            let below = minor - 0.5;
-            let whole = floor(below);
-            let frac = below - whole as f32;
-            let (x0, y0, x1, y1) = if STEEP {
-                (whole, major, whole + 1, major)
-            } else {
-                (major, whole, major, whole + 1)
-            };
-            plot(band, x0, y0, depth, bgr, 1.0 - frac, visible);
-            plot(band, x1, y1, depth, bgr, frac, visible);
-        }
-    }
-
     /// Steps the line; `STEEP` swaps the axes back, as its own copy of the loop.
     fn steps<const STEEP: bool>(
         self,
@@ -294,59 +214,6 @@ mod tests {
             depth: 1.0,
             colour: [0.0, 200.0, 0.0],
         }
-    }
-
-    #[test]
-    fn the_near_axis_loop_draws_what_the_general_one_does() {
-        let (width, height) = (96usize, 64usize);
-        let tint = |x: f32, y: f32, c: [f32; 3]| End {
-            x,
-            y,
-            depth: 1.0,
-            colour: c,
-        };
-        let mut drawn = 0;
-        for (a, b) in [
-            (
-                tint(-3.0, 10.3, [10.0, 200.0, 90.0]),
-                tint(99.0, 18.1, [30.0, 120.0, 250.0]),
-            ),
-            (
-                tint(5.5, 40.0, [255.0, 0.0, 30.0]),
-                tint(80.2, 33.4, [0.0, 255.0, 30.0]),
-            ),
-            (
-                tint(30.2, -2.0, [80.0, 80.0, 80.0]),
-                tint(37.9, 70.0, [200.0, 10.0, 160.0]),
-            ),
-            (
-                tint(60.0, 50.5, [5.0, 60.0, 9.0]),
-                tint(58.3, 3.25, [90.0, 30.0, 220.0]),
-            ),
-        ] {
-            let mut pixels = [canvas(width, height), canvas(width, height)];
-            for (path, pixels) in pixels.iter_mut().enumerate() {
-                let mut band = Band {
-                    pixels,
-                    width,
-                    first_row: 0,
-                    rows: height,
-                };
-                let (run, steep) = plan(&band, a, b).expect("in the band");
-                assert!(run.gradient.abs() < NEAR_AXIS);
-                match (path, steep) {
-                    (0, true) => run.steps::<true>(&mut band, &|_, _, _| true),
-                    (0, false) => run.steps::<false>(&mut band, &|_, _, _| true),
-                    (_, true) => run.near_axis::<true>(&mut band, &|_, _, _| true),
-                    (_, false) => run.near_axis::<false>(&mut band, &|_, _, _| true),
-                }
-            }
-            for (i, (&u, &v)) in pixels[0].iter().zip(&pixels[1]).enumerate() {
-                assert!(u.abs_diff(v) <= 1, "byte {i}: {u} vs {v}");
-                drawn += usize::from(u > 0);
-            }
-        }
-        assert!(drawn > 300, "only {drawn} bytes drawn");
     }
 
     #[test]
@@ -460,13 +327,6 @@ mod tests {
                 };
                 (end(), end())
             })
-            .chain([
-                // Near-axis lines take their own interior loop.
-                (end(-5.0, 10.2), end(70.0, 13.7)),
-                (end(3.0, 40.6), end(60.5, 39.9)),
-                (end(20.3, -4.0), end(22.9, 60.0)),
-                (end(50.6, 50.0), end(49.1, 2.0)),
-            ])
             .collect();
         let draw = |cuts: &[usize]| {
             let mut pixels = canvas(width, height);
