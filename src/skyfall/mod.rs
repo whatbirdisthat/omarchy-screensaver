@@ -56,12 +56,10 @@ const PIXELS_PER_STAR: usize = 5;
 const CROSS_ARM: f32 = 0.45;
 /// After a size's first frame each frame redraws one cloud row in this many.
 const CLOUD_PHASES: usize = 4;
-/// Below this lag, in quarter-resolution pixels, the oldest interlaced cloud rows are left
-/// where they are: they are `CLOUD_PHASES - 1` frames behind.
-const CLOUD_LAG: f32 = 0.5;
-/// The fastest view turn, in quarter-resolution pixels a frame, that scrolling the cloud
-/// buffer stands in for; faster, every cloud row is redrawn.
-const CLOUD_SCROLL_LIMIT: f32 = 12.0;
+/// While the view turns faster than this, in quarter-resolution pixels a frame, cloud rows
+/// take turns in two phases instead, so the oldest lag one frame rather than three.
+const CLOUD_TURNING: f32 = 0.15;
+const CLOUD_TURN_PHASES: usize = 2;
 /// How fast a row's cost estimate follows the latest frame's measurement.
 const ROW_COST_SMOOTHING: f32 = 0.3;
 /// The tallest half-resolution frame a turned view gathers from: rows past it draw unturned.
@@ -114,10 +112,8 @@ struct Target {
     star_row_start: Vec<u32>,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
-    /// The view's yaw and pitch at the last frame, to tell how far the view has turned since,
-    /// and the cloud buffer's scroll still owed, in quarter pixels, below a whole pixel.
+    /// The view's yaw and pitch at the last frame, to tell how fast the view is turning.
     last_view: Option<(f32, f32)>,
-    scroll_owed: (f32, f32),
     /// The terrain at half resolution: depth codes and packed face colours.
     terrain_depth: Vec<u16>,
     terrain_colour: Vec<u32>,
@@ -324,9 +320,7 @@ impl Scene {
         sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = projector.scaled(2.0);
-        // Interlaced cloud rows are a few frames old: scroll the cloud buffer with the view's
-        // turn since the last frame, so they move with it, and redraw everything only if the
-        // view turns too fast for a scroll to stand in.
+        // Interlaced cloud rows are a few frames old: while the view turns, fewer phases.
         let (dx, dy) = target
             .last_view
             .map_or((f32::MAX, f32::MAX), |(yaw, pitch)| {
@@ -336,28 +330,16 @@ impl Scene {
                 )
             });
         target.last_view = Some((view.yaw, view.pitch));
-        let lagging = dx.abs().max(dy.abs()) > CLOUD_SCROLL_LIMIT;
-        // A slow drift lags old rows by less than a whole-pixel scroll would misplace them.
-        let drifting = dx.abs().max(dy.abs()) * ((CLOUD_PHASES - 1) as f32) < CLOUD_LAG;
-        if drifting {
-            target.scroll_owed = (0.0, 0.0);
-        } else if !lagging {
-            let (ox, oy) = (target.scroll_owed.0 + dx, target.scroll_owed.1 + dy);
-            let (sx, sy) = (ox.round() as i32, oy.round() as i32);
-            target.scroll_owed = (ox - sx as f32, oy - sy as f32);
-            clouds::scroll(&mut target.quarter, target.quarter_size.0, sx, sy);
-        } else {
-            target.scroll_owed = (0.0, 0.0);
-        }
+        let turning = dx.abs().max(dy.abs()) > CLOUD_TURNING;
         let (sun_sin, sun_cos) = mood.sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
             projector: quarter_projector,
-            drift: Clouds::drift(time, (camera_x, camera_z)),
+            drift: Clouds::drift(time),
             sun: (sun.x / 2.0, sun.y / 2.0),
             sun_radius: sun.radius / 2.0,
             sun_heading: [sun_sin, sun_cos],
-            rows: cloud_rows(target.frames, lagging),
+            rows: cloud_rows(target.frames, turning),
             layers: 0b111,
         };
         target.frames += 1;
@@ -716,7 +698,6 @@ impl Target {
             turn_cost: vec![1.0; height],
             frames: 0,
             last_view: None,
-            scroll_owed: (0.0, 0.0),
             terrain_depth: vec![terrain::SKY; fb.width * fb.height],
             terrain_colour: vec![0; fb.width * fb.height],
             profile_quarter: None,
@@ -826,16 +807,19 @@ fn sky_rows(rows: &mut [[f32; 3]], horizon: f32, focal: f32, mood: &Mood) {
     }
 }
 
-/// The first frame at a size draws every cloud row; later frames take turns.
-/// The first frame at a size, and any frame whose view turned too fast for old rows to keep
-/// up, draws every cloud row; the rest take turns.
-fn cloud_rows(frames_drawn: u64, lagging: bool) -> Rows {
+/// The first frame at a size draws every cloud row; later frames take turns, in fewer phases
+/// while the view is `turning`.
+fn cloud_rows(frames_drawn: u64, turning: bool) -> Rows {
+    let of = if turning {
+        CLOUD_TURN_PHASES
+    } else {
+        CLOUD_PHASES
+    };
     match frames_drawn {
         0 => Rows::All,
-        _ if lagging => Rows::All,
         n => Rows::Phase {
-            phase: (n % CLOUD_PHASES as u64) as usize,
-            of: CLOUD_PHASES,
+            phase: (n % of as u64) as usize,
+            of,
         },
     }
 }
@@ -1233,7 +1217,14 @@ mod tests {
     #[test]
     fn the_first_frame_draws_every_cloud_row_and_later_ones_alternate() {
         assert_eq!(cloud_rows(0, false), Rows::All);
-        assert_eq!(cloud_rows(5, true), Rows::All);
+        assert_eq!(cloud_rows(0, true), Rows::All);
+        assert_eq!(
+            cloud_rows(5, true),
+            Rows::Phase {
+                phase: 1,
+                of: CLOUD_TURN_PHASES
+            }
+        );
         let phase = |phase| Rows::Phase {
             phase,
             of: CLOUD_PHASES,

@@ -70,6 +70,20 @@ A grid turned away from the view keeps its lines from converging, but at a low e
 families then run nearly level and crowd below the thinning gap a few hundred metres out. The
 open sea carries the ink thinning removed, as a sheen, so the grid dissolves instead of ending.
 
+## skyfall: what keeps the clouds beautiful
+
+The domain warp folded: at the original push the low and mid layers' warped mapping had a
+non-positive Jacobian over about 7% of the plane (`warp_push` x0.45: none). Inside a fold the
+texture turns inside out and races as the warp drifts, which reads as clouds "passing through a
+gate". A weather field shifting coverage thresholds, and scrolling the interlaced cloud buffer by
+whole quarter pixels, both made it worse (deforming shapes, jarring gradients) and were reverted.
+
+Pattern speed in metres a second becomes pixels a second as one over distance, so the horizon
+crawls only if the drifts themselves are slow: a low-layer pattern 34 km out at 1 degree needs
+under about 50 m/s for 2 px/s at 1080p. Measure with `cloud_motion_table` (ignored test), which
+inverts the renderer's own field mapping; the gaze turn cap (13 degrees a second) keeps old
+interlaced rows close, with two phases instead of four while it turns.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

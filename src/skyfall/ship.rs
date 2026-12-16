@@ -33,7 +33,9 @@ const REST_YAW: f32 = -50.0 * std::f32::consts::PI / 180.0;
 const WANDER: (f32, f32) = (0.12, 0.025);
 const WANDER_PERIODS: (f64, f64) = (47.0, 31.0);
 /// How fast the gaze settles on a target: a critically damped spring's angular frequency.
-const GAZE_RATE: f32 = 0.55;
+const GAZE_RATE: f32 = 0.5;
+/// The gaze never turns faster than this, in radians a second: about 13 degrees.
+const MAX_TURN: f32 = 13.0 * std::f32::consts::PI / 180.0;
 /// The longest step the motions are integrated over; longer steps are cut up.
 const MAX_STEP: f64 = 1.0 / 120.0;
 
@@ -159,8 +161,18 @@ impl Gaze {
             *rate += accel * dt;
             *value += *rate * dt;
         };
+        let (yaw_was, pitch_was) = (self.yaw, self.pitch);
         spring(&mut self.yaw, &mut self.yaw_rate, yaw);
         spring(&mut self.pitch, &mut self.pitch_rate, pitch);
+        // However far it has to go, it turns no faster than MAX_TURN.
+        let turn = self.yaw_rate.hypot(self.pitch_rate);
+        if turn > MAX_TURN {
+            let k = MAX_TURN / turn;
+            self.yaw_rate *= k;
+            self.pitch_rate *= k;
+            self.yaw = yaw_was + self.yaw_rate * dt;
+            self.pitch = pitch_was + self.pitch_rate * dt;
+        }
     }
 }
 
@@ -238,15 +250,16 @@ mod tests {
         assert!(fastest[2] < 0.01, "{fastest:?}");
     }
 
-    /// Steps the gaze for `seconds` at 120 Hz from `time`; returns its fastest yaw turn.
+    /// Steps the gaze for `seconds` at 120 Hz from `time`; returns its fastest turn.
     fn run(gaze: &mut Gaze, time: &mut f64, seconds: f64) -> f32 {
         let dt = 1.0 / 120.0;
         let mut fastest = 0.0f32;
         for _ in 0..(seconds * 120.0) as usize {
-            let before = gaze.yaw;
+            let before = (gaze.yaw, gaze.pitch);
             gaze.step(*time, dt);
             *time += dt;
-            fastest = fastest.max((gaze.yaw - before).abs() / dt as f32);
+            let turned = (gaze.yaw - before.0).hypot(gaze.pitch - before.1);
+            fastest = fastest.max(turned / dt as f32);
         }
         fastest
     }
@@ -262,20 +275,21 @@ mod tests {
             gaze.yaw
         );
         // Asked to look at a point high to starboard, it gets there, never faster than about
-        // 40 degrees a second, and comes back after.
+        // 13 degrees a second, and comes back after.
         let heading = terrain::ship_heading(time) as f32;
-        gaze.look(heading + 0.4, 0.6, time + 12.0);
-        let fastest = run(&mut gaze, &mut time, 12.0);
+        gaze.look(heading + 0.4, 0.6, time + 16.0);
+        let fastest = run(&mut gaze, &mut time, 16.0);
         assert!(
             (gaze.yaw - 0.4).abs() < 0.05 && (gaze.pitch - 0.6).abs() < 0.05,
             "{gaze:?}"
         );
         assert!(
-            fastest.to_degrees() < 40.0,
+            fastest.to_degrees() < 13.1,
             "{} deg/s",
             fastest.to_degrees()
         );
-        run(&mut gaze, &mut time, 20.0);
+        let back = run(&mut gaze, &mut time, 20.0);
+        assert!(back.to_degrees() < 13.1, "{} deg/s", back.to_degrees());
         assert!(
             (gaze.yaw - REST_YAW).abs() < WANDER.0 + 0.05,
             "{}",
