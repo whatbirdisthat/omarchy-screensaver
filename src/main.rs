@@ -77,6 +77,7 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     let mut animation = Animation::new(input, options, cols, rows)?;
     impact_from_env(&mut animation, frame_count);
     look_from_env(&mut animation);
+    event_from_env(&mut animation, frame_count);
     if animation.is_scene() {
         return run_headless_scene(animation, frame_count, size);
     }
@@ -169,6 +170,43 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
     let avg = times.iter().copied().map(ms).sum::<f64>() / times.len() as f64;
     let p99 = times[(times.len() * 99).div_ceil(100) - 1];
     (avg, ms(p99))
+}
+
+/// `SKYFALL_EVENT=kind,azimuth,distance,age`: a development hook showing one meteor event in a
+/// headless dump: `kind` is burnup, airburst, mountain, prairie or ocean, struck `age` seconds
+/// before the last frame, `azimuth` degrees off the eye's resting direction and `distance`
+/// metres out (a negative distance lets the shower choose the place). `burnups` fills the sky
+/// with streaks caught mid-flight. The shower's own schedule stops.
+fn event_from_env(animation: &mut Animation, frame_count: usize) {
+    let Some(spec) = env::var_os("SKYFALL_EVENT") else {
+        return;
+    };
+    let spec = spec.to_string_lossy().into_owned();
+    let mut parts = spec.split(',');
+    let name = parts.next().unwrap_or_default().trim().to_owned();
+    let numbers: Vec<f64> = parts.filter_map(|part| part.trim().parse().ok()).collect();
+    let Some(scene) = animation.scene_mut() else {
+        return;
+    };
+    let last = frame_count as f64 / f64::from(omarchy_launch_screensaver::engine::FRAME_RATE);
+    if name == "burnups" {
+        for i in 0..14 {
+            scene.inject(
+                skyfall::meteors::Kind::BurnUp,
+                None,
+                last + 0.4 - i as f64 * 0.07,
+            );
+        }
+        return;
+    }
+    let (Some(kind), &[azimuth, distance, age]) =
+        (skyfall::meteors::Kind::parse(&name), &numbers[..])
+    else {
+        eprintln!("SKYFALL_EVENT wants kind,azimuth,distance,age");
+        return;
+    };
+    let place = (distance >= 0.0).then_some((azimuth.to_radians() as f32, distance as f32));
+    scene.inject(kind, place, last - age);
 }
 
 /// `SKYFALL_LOOK=yaw,elevation,until`: a development hook until meteors draw the eye, turning

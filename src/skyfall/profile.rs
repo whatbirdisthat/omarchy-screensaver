@@ -36,9 +36,13 @@ pub enum Stage {
     TerrainFills,
     /// The terrain's wireframe, the longest band (after the upscale).
     TerrainLines,
+    /// Meteors, flashes and particles: moving and listing them (one thread), and drawing
+    /// them, the longest band.
+    ObjectsStep,
+    Objects,
 }
 
-pub const STAGES: usize = 14;
+pub const STAGES: usize = 16;
 const ORDER: [Stage; STAGES] = [
     Stage::Gradient,
     Stage::Stars,
@@ -54,6 +58,8 @@ const ORDER: [Stage; STAGES] = [
     Stage::TerrainVertices,
     Stage::TerrainFills,
     Stage::TerrainLines,
+    Stage::ObjectsStep,
+    Stage::Objects,
 ];
 const CAPACITY: usize = 8192;
 
@@ -74,6 +80,8 @@ impl Stage {
             Stage::TerrainVertices => "terrain.vertices",
             Stage::TerrainFills => "terrain.fills",
             Stage::TerrainLines => "terrain.lines",
+            Stage::ObjectsStep => "objects.list",
+            Stage::Objects => "objects.draw",
         }
     }
 

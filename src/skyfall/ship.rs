@@ -3,7 +3,11 @@
 //! in roll, pitch and heave, slow and smooth as a big ship's. The gaze rests on the horizon
 //! towards the coast, wanders a little, and turns, eased, to anything it is asked to follow.
 
-use super::{camera::View, terrain};
+use super::{
+    camera::View,
+    meteors::{self, Ring},
+    terrain,
+};
 
 /// Hull length and beam, in metres: where the swell is sampled.
 const LENGTH: f64 = 140.0;
@@ -69,23 +73,29 @@ pub struct Ship {
 }
 
 impl Ship {
-    /// Advances the hull from `time` by `dt` seconds.
-    pub fn step(&mut self, time: f64, dt: f64) {
+    /// Advances the hull from `time` by `dt` seconds, on the swell and any `rings`.
+    pub fn step(&mut self, time: f64, dt: f64, rings: &[Option<Ring>]) {
         let mut t = time;
         let end = time + dt.max(0.0);
         while t < end {
             let h = (end - t).min(MAX_STEP);
-            self.step_once(t + h, h as f32);
+            self.step_once(t + h, h as f32, rings);
             t += h;
         }
     }
 
-    fn step_once(&mut self, time: f64, dt: f32) {
+    fn step_once(&mut self, time: f64, dt: f32, rings: &[Option<Ring>]) {
         let (x, z) = terrain::ship_position(time);
         let (s, c) = terrain::ship_heading(time).sin_cos();
         // The sea's height `along` metres ahead and `across` to starboard of the hull's centre.
         let sea = |along: f64, across: f64| {
-            terrain::sea_height(x + along * s + across * c, z + along * c - across * s, time)
+            let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
+            terrain::sea_height(px, pz, time)
+                + rings
+                    .iter()
+                    .flatten()
+                    .map(|ring| meteors::ring_height(ring, px, pz, time))
+                    .sum::<f32>()
         };
         let (bow, stern) = (sea(LENGTH / 2.0, 0.0), sea(-LENGTH / 2.0, 0.0));
         let (port, starboard) = (sea(0.0, -BEAM / 2.0), sea(0.0, BEAM / 2.0));
@@ -176,6 +186,11 @@ impl Gaze {
     }
 }
 
+/// Where the eye rests at `time`, as a world azimuth: to port of the course, at the coast.
+pub fn rest_azimuth(time: f64) -> f32 {
+    wrap(terrain::ship_heading(time) as f32 + REST_YAW)
+}
+
 /// An angle wrapped into [-π, π).
 fn wrap(a: f32) -> f32 {
     super::camera::wrap_angle(a)
@@ -208,7 +223,7 @@ mod tests {
         let dt = 1.0 / 120.0;
         for i in 0..72_000 {
             let before = ship;
-            ship.step(i as f64 * dt, dt);
+            ship.step(i as f64 * dt, dt, &[]);
             if i < 2400 {
                 continue;
             }
@@ -248,6 +263,61 @@ mod tests {
             "{fastest:?}"
         );
         assert!(fastest[2] < 0.01, "{fastest:?}");
+    }
+
+    #[test]
+    fn a_passing_ring_wave_rocks_the_ship_harder_within_bounds() {
+        // Where impacts land: on the eye's resting bearing, 500 m out, as the shower aims them.
+        let bearing = rest_azimuth(30.0);
+        let (x, z) = terrain::ship_position(30.0);
+        let ring = [Some(Ring {
+            x: x + 500.0 * f64::from(bearing.sin()),
+            z: z + 500.0 * f64::from(bearing.cos()),
+            time: 30.0,
+            amplitude: meteors::RING_PEAK,
+        })];
+        let most = |rings: &[Option<Ring>]| {
+            let mut ship = Ship::default();
+            let mut most = [0.0f32; 3];
+            let dt = 1.0 / 120.0;
+            for i in 0..(110 * 120) {
+                let time = i as f64 * dt;
+                ship.step(time, dt, rings);
+                if time > 30.0 {
+                    for (m, v) in most.iter_mut().zip([ship.roll, ship.pitch, ship.heave]) {
+                        *m = m.max(v.abs());
+                    }
+                }
+            }
+            most
+        };
+        let mut seen = (0.0f32, 0.0f64);
+        for i in 0..(110 * 10) {
+            let time = i as f64 / 10.0;
+            let (x, z) = terrain::ship_position(time);
+            if let Some(r) = &ring[0] {
+                let h = meteors::ring_height(r, x, z, time).abs();
+                if h > seen.0 {
+                    seen = (h, time);
+                }
+            }
+        }
+        eprintln!(
+            "RING largest ring height at the ship {:.3} m at {:.1} s",
+            seen.0, seen.1
+        );
+        let (calm, rocked) = (most(&[]), most(&ring));
+        eprintln!("RING ship calm {calm:?} rocked {rocked:?}");
+        assert!(rocked[2] > calm[2] * 1.3, "heave {calm:?} -> {rocked:?}");
+        assert!(
+            rocked[0] > calm[0] * 1.2 || rocked[1] > calm[1] * 1.2,
+            "{calm:?} -> {rocked:?}"
+        );
+        // Harder, but still a ship: under 12 degrees of roll or pitch and 4 m of heave.
+        assert!(
+            rocked[0] < 0.21 && rocked[1] < 0.21 && rocked[2] < 4.0,
+            "{rocked:?}"
+        );
     }
 
     /// Steps the gaze for `seconds` at 120 Hz from `time`; returns its fastest turn.

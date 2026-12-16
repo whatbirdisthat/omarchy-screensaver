@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use omarchy_launch_screensaver::skyfall::Scene;
+use omarchy_launch_screensaver::skyfall::{Scene, meteors::Kind};
 
 struct CountingAllocator;
 
@@ -31,7 +31,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-fn allocations_per_frame(threads: usize) -> f64 {
+fn allocations_per_frame(threads: usize, meteors: bool) -> f64 {
     let (width, height) = (640, 360);
     let mut scene = Scene::new(1);
     scene.set_threads(threads);
@@ -43,7 +43,24 @@ fn allocations_per_frame(threads: usize) -> f64 {
             .render(&mut canvas, width as i32, height as i32, 1)
             .unwrap();
     }
-    let frames = 30;
+    // Every kind of meteor spawns and strikes within the measured frames, and their debris,
+    // dust, splash, steam and rings live through the rest.
+    let frames = if meteors {
+        let now = scene.time();
+        let kinds = [
+            Kind::BurnUp,
+            Kind::Airburst,
+            Kind::Mountain,
+            Kind::Prairie,
+            Kind::Ocean,
+        ];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            scene.inject(kind, None, now + 1.8 + 0.2 * i as f64);
+        }
+        240
+    } else {
+        30
+    };
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for _ in 0..frames {
         scene.step(1.0 / 60.0);
@@ -57,8 +74,13 @@ fn allocations_per_frame(threads: usize) -> f64 {
 #[test]
 fn steady_frames_allocate_nothing_but_thread_spawns() {
     // One test, so no other test's allocations land in the count.
-    assert_eq!(allocations_per_frame(1), 0.0, "one thread allocated");
-    let threaded = allocations_per_frame(4);
+    assert_eq!(allocations_per_frame(1, false), 0.0, "one thread allocated");
+    assert_eq!(
+        allocations_per_frame(1, true),
+        0.0,
+        "one thread allocated with meteors"
+    );
+    let threaded = allocations_per_frame(4, false);
     // Positive control: spawning three scoped threads does allocate, so the counter works.
     assert!(threaded > 0.0, "the counter saw no thread spawns");
     // A constant per frame, from the spawns alone: a few per spawned thread.

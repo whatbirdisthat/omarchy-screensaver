@@ -10,6 +10,7 @@ pub mod camera;
 pub mod clouds;
 pub mod fb;
 pub mod fft;
+pub mod meteors;
 pub mod mood;
 pub mod noise;
 pub mod palette;
@@ -34,6 +35,7 @@ use self::{
     camera::{Projector, Roll, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
     fb::{Fb, MAX_BANDS, Starts, costed_starts, gather_rows, split_bands, upscale_rows},
+    meteors::{Draw, Kind, MAX_DRAW, Shower},
     mood::{Mood, NIGHT},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
@@ -91,6 +93,9 @@ pub struct Scene {
     /// The hull's motion and where the eye looks.
     ship: Ship,
     gaze: Gaze,
+    /// The meteor shower, and this frame's list of what it draws.
+    shower: Shower,
+    draws: Vec<Draw>,
     /// `SKYFALL_ROLL=0` draws the frame unturned, for measuring what the roll costs.
     roll_on: bool,
 }
@@ -177,6 +182,8 @@ impl Scene {
             mood,
             ship: Ship::default(),
             gaze: Gaze::default(),
+            shower: Shower::new(seed),
+            draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
         }
     }
@@ -228,9 +235,31 @@ impl Scene {
 
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
-        self.ship.step(self.time, dt);
+        self.ship.step(self.time, dt, &self.shower.rings);
         self.gaze.step(self.time, dt);
+        self.shower
+            .step(self.time, dt, &self.terrain, self.ship.heave);
+        if let Some((azimuth, elevation, until)) = self.shower.look {
+            self.gaze.look(azimuth, elevation, until);
+        }
         self.time += dt;
+        // Strikes on the ground send a shockwave through the wireframe.
+        for (kind, at) in self.shower.strikes.into_iter().flatten() {
+            if kind != Kind::Airburst {
+                self.add_impact(Impact {
+                    x: at.x,
+                    z: at.z,
+                    time: self.time,
+                });
+            }
+        }
+    }
+
+    /// Asks for a meteor event of `kind` striking at `strike` scene seconds, at `place`
+    /// (azimuth off the eye's rest in radians, distance in metres), and stops the shower's own
+    /// schedule: a development hook for showing one event.
+    pub fn inject(&mut self, kind: Kind, place: Option<(f32, f32)>, strike: f64) {
+        self.shower.inject(kind, place, strike);
     }
 
     /// Turns the eye, eased, to a world direction (azimuth and elevation, radians) until
@@ -306,7 +335,37 @@ impl Scene {
             wedge_tan: full.half_width_tan((height + 2 * margin.1) as f32),
             impacts: self.impacts,
             mood,
+            rings: self.shower.rings,
         };
+        let listing = Instant::now();
+        {
+            let (cam_y, (sin_yaw, cos_yaw)) =
+                (terrain::CAMERA_HEIGHT + self.ship.heave, view.yaw.sin_cos());
+            let place = |p: meteors::Point| -> Option<(f32, f32, f32)> {
+                let (rx, ry, rz) = (
+                    (p.x - camera_x) as f32,
+                    p.y - cam_y,
+                    (p.z - camera_z) as f32,
+                );
+                let right = rx * cos_yaw - rz * sin_yaw;
+                let forward = rx * sin_yaw + rz * cos_yaw;
+                let (sx, sy, depth) = full.project_local(right, ry, forward)?;
+                if depth < 1.0 {
+                    return None;
+                }
+                let (x, y) = if rolled {
+                    roll.to_canvas(sx, sy)
+                } else {
+                    (sx, sy)
+                };
+                Some((x, y, depth))
+            };
+            self.shower
+                .draw_list(time, mood, height as f32 / 1080.0, &place, &mut self.draws);
+        }
+        sample[Stage::ObjectsStep as usize] = ms(listing);
+        let draws = &self.draws;
+        let object_cap = mood.object_cap;
         let target = &mut self.targets[index];
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
         let projector = full.scaled(2.0);
@@ -401,6 +460,7 @@ impl Scene {
         let roll_barrier = Barrier::new(bands);
         let colour_bands = split_bands(terrain_colour, fb_width, &half_starts);
         let barrier = Barrier::new(bands);
+        let objects_clock = BandClock::new(profiling);
         let (vertex_clock, fill_clock, line_clock) = (
             BandClock::new(profiling),
             BandClock::new(profiling),
@@ -505,6 +565,24 @@ impl Scene {
                                 gain,
                             );
                         });
+                        objects_clock.band(|| {
+                            let depth: &[u16] = depth;
+                            let visible = |x: usize, y: usize, d: f32| {
+                                terrain::line_shows(depth[(y / 2 - first) * fb_width + x / 2], d)
+                            };
+                            let canvas_rows = canvas.len() / (width * 4).max(1);
+                            meteors::draw(
+                                draws,
+                                &mut Band {
+                                    pixels: &mut *canvas,
+                                    width,
+                                    first_row: first * 2,
+                                    rows: canvas_rows,
+                                },
+                                &visible,
+                                object_cap,
+                            );
+                        });
                     }
                 }
                 if rolled {
@@ -565,6 +643,29 @@ impl Scene {
                             &visible,
                             &|x, y| roll.to_canvas(x, y),
                             gain,
+                        );
+                    });
+                    objects_clock.band(|| {
+                        let (last_x, last_y) = (fb_width - 1, fb_height - 1);
+                        let visible = |x: usize, y: usize, d: f32| {
+                            let (fx, fy) = roll.to_frame(x as f32 + 0.5, y as f32 + 0.5);
+                            let (u, v) = (
+                                ((fx * 0.5) as usize).min(last_x),
+                                ((fy * 0.5) as usize).min(last_y),
+                            );
+                            terrain::line_shows(depth_rows[v][u], d)
+                        };
+                        let canvas_rows = canvas.len() / (width * 4).max(1);
+                        meteors::draw(
+                            draws,
+                            &mut Band {
+                                pixels: &mut *canvas,
+                                width,
+                                first_row: canvas_starts[band],
+                                rows: canvas_rows,
+                            },
+                            &visible,
+                            object_cap,
                         );
                     });
                     turn_ns[band].store(turned.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -631,6 +732,7 @@ impl Scene {
         sample[Stage::TerrainVertices as usize] = vertex_clock.longest_ms();
         sample[Stage::TerrainFills as usize] = fill_clock.longest_ms();
         sample[Stage::TerrainLines as usize] = line_clock.longest_ms();
+        sample[Stage::Objects as usize] = objects_clock.longest_ms();
         if profiling {
             sample[Stage::Sun as usize] = compose.time_sun();
         }

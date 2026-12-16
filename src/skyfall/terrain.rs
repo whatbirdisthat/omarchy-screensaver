@@ -16,6 +16,7 @@ use std::{
 };
 
 use super::{
+    meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height},
     mood::{Mood, NIGHT},
     noise::Perlin,
     palette::hex,
@@ -201,6 +202,8 @@ pub struct TerrainFrame {
     pub impacts: [Option<Impact>; MAX_IMPACTS],
     /// The palette and sun.
     pub mood: &'static Mood,
+    /// Ring waves on the sea from ocean impacts.
+    pub rings: [Option<Ring>; MAX_RINGS],
 }
 
 /// The view wedge on the ground: the two half-planes inside the field of view, as normals on
@@ -514,6 +517,11 @@ impl Terrain {
 
     /// Ground height and land share at a world point. Noise inputs are wrapped to the noise's
     /// 256-unit period in f64, so they keep their precision however far the ship sails.
+    /// Ground height and land share at a world point, as the store holds them.
+    pub fn ground_at(&self, x: f64, z: f64) -> [f32; 2] {
+        self.ground(x, z)
+    }
+
     fn ground(&self, x: f64, z: f64) -> [f32; 2] {
         let at = |scale: f64| {
             (
@@ -570,6 +578,7 @@ impl Terrain {
         let size = data.store_size as i64;
         let time = frame.time as f32;
         let wave_amp = SWELL * (1.0 - smoothstep(16.0, 48.0, s));
+        let rings_on = s <= 16.0 && frame.rings.iter().any(Option::is_some);
         // The same for every vertex this frame: each wave's phase in time and at the camera,
         // in f64 and wrapped to a turn; vertices add their offsets from the camera.
         let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
@@ -603,6 +612,18 @@ impl Terrain {
                             .sum::<f32>()
                 } else {
                     0.0
+                };
+                // Ring waves, on levels fine enough to carry their crests.
+                let wave = if rings_on && land < 1.0 {
+                    let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                    wave + frame
+                        .rings
+                        .iter()
+                        .flatten()
+                        .map(|ring| ring_height(ring, wx, wz, frame.time))
+                        .sum::<f32>()
+                } else {
+                    wave
                 };
                 data.heights[hr * STORE + hc] = wave + (ground - wave) * land;
             }
@@ -707,6 +728,19 @@ impl Terrain {
                         shock_lift(impact, frame.time, wx, wz)
                     })
                     .fold(0.0f32, f32::max);
+                // Ring-wave crests on the sea catch the light too, by their height.
+                let lift = if rings_on && land < 1.0 {
+                    let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                    let crest: f32 = frame
+                        .rings
+                        .iter()
+                        .flatten()
+                        .map(|ring| ring_height(ring, wx, wz, frame.time))
+                        .sum();
+                    lift.max((crest / RING_GLOW_HEIGHT).clamp(0.0, 1.0) * (1.0 - land))
+                } else {
+                    lift
+                };
                 let sy = frame.cy - frame.focal * rise * inv;
                 if visible {
                     let widen =
@@ -1391,6 +1425,7 @@ mod tests {
             wedge_tan: 960.0 / 1371.0,
             impacts: [None; MAX_IMPACTS],
             mood: &NIGHT,
+            rings: [None; MAX_RINGS],
         }
     }
 
@@ -1401,6 +1436,39 @@ mod tests {
             terrain.prepare(l, f);
         }
         terrain
+    }
+
+    #[test]
+    fn ring_waves_lift_the_fine_sea_levels_and_only_those() {
+        let time = 300.0;
+        let mut f = frame(time);
+        let plain = prepared(1, &f);
+        f.rings[0] = Some(Ring {
+            x: f.camera_x + 150.0,
+            z: f.camera_z - 100.0,
+            time: time - 15.0,
+            amplitude: super::super::meteors::RING_PEAK,
+        });
+        let ringed = prepared(1, &f);
+        let moved: Vec<f32> = (0..LEVELS)
+            .map(|l| {
+                let (a, b) = (
+                    plain.levels[l].read().expect("lock"),
+                    ringed.levels[l].read().expect("lock"),
+                );
+                a.heights
+                    .iter()
+                    .zip(&b.heights)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0, f32::max)
+            })
+            .collect();
+        assert!(moved[0] > 0.5 && moved[1] > 0.3, "{moved:?}");
+        assert!(moved[2..].iter().all(|&m| m == 0.0), "{moved:?}");
+        assert!(
+            moved.iter().all(|&m| m <= super::super::meteors::RING_PEAK),
+            "{moved:?}"
+        );
     }
 
     #[test]

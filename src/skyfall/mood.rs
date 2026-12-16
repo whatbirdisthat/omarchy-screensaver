@@ -45,6 +45,16 @@ pub struct Mood {
     pub glint: f32,
     /// No pixel's Y' goes past this.
     pub luma_cap: f32,
+    /// Meteors: the head and trail, an impact's flash, a crater's and hot rock's ember, the
+    /// dust they raise and the water an ocean strike throws up; and the brightest Y' a flash
+    /// may reach, over its small area.
+    pub meteor_head: u32,
+    pub meteor_trail: u32,
+    pub flash: u32,
+    pub ember: u32,
+    pub dust: u32,
+    pub water: u32,
+    pub object_cap: f32,
 }
 
 /// Today's dusk: deep violet, an ember sun, bottle-green wireframe.
@@ -97,6 +107,13 @@ pub static NIGHT: Mood = Mood {
     sheen: 0.35,
     glint: 0.3,
     luma_cap: 0.35,
+    meteor_head: 0xe8b050,
+    meteor_trail: 0xb88438,
+    flash: 0xffe8c0,
+    ember: 0xd05818,
+    dust: 0x5a4a3a,
+    water: 0x4a7070,
+    object_cap: 0.5,
 };
 
 /// Golden dawn: a low gold sun, apricot and honey fading up into pale clear blue, cool
@@ -149,6 +166,13 @@ pub static DAWN: Mood = Mood {
     glint: 0.7,
     // Half a level under the brief, for the dither.
     luma_cap: 0.645,
+    meteor_head: 0xfff0b0,
+    meteor_trail: 0xd8b070,
+    flash: 0xffffff,
+    ember: 0xff7a30,
+    dust: 0x8a7a6a,
+    water: 0xd8e4e8,
+    object_cap: 0.645,
 };
 
 /// Gloaming: deep muted blues, slate and violet, a dim disc on the horizon under a pink and
@@ -201,6 +225,13 @@ pub static GLOAMING: Mood = Mood {
     glint: 0.5,
     // Half a level under the brief, for the dither.
     luma_cap: 0.545,
+    meteor_head: 0xf0c878,
+    meteor_trail: 0xa88060,
+    flash: 0xfff0e0,
+    ember: 0xe86828,
+    dust: 0x5a5068,
+    water: 0xa8b8d0,
+    object_cap: 0.55,
 };
 
 impl Mood {

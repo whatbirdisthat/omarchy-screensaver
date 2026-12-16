@@ -84,6 +84,23 @@ under about 50 m/s for 2 px/s at 1080p. Measure with `cloud_motion_table` (ignor
 inverts the renderer's own field mapping; the gaze turn cap (13 degrees a second) keeps old
 interlaced rows close, with two phases instead of four while it turns.
 
+## skyfall: meteors and ring waves
+
+A ring displacing the sea mesh is invisible past the near grid: the grid thins out a few
+hundred metres away and the open sea beyond is flat paint, so heights there change nothing on
+screen. Rings read because their crests are also drawn as lines on the sea, lit by height in
+the mood's water colour (the pulse colour is kept dark for the grid, and was invisible).
+
+A ring rocks the ship only if it is a wave the hull answers. A 90 m wave at 32 m/s (2.8 s)
+averages out along a 140 m hull and is filtered by its 6.5-10.5 s periods; deep water carries a
+150 m wave at about 15 m/s (10 s), near the roll period. Head-on, bow and stern sit half a
+wavelength apart and heave cancels; impacts land on the eye's resting bearing, about 50 degrees
+off the bow, where they roll and heave it.
+
+Object pixels are capped per mood at or under the mood's own band (night 0.5 over a small area,
+dawn 0.645, gloaming 0.55): a dense splash covers enough pixels to move p99.99. Wu-line sparks
+and trails are not under that cap.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;
