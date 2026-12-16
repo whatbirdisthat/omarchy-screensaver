@@ -468,13 +468,14 @@ impl Clouds {
         let inv_focal = 1.0 / p.focal;
         // Clouds high in the sky are dark silhouettes; toward the horizon they warm.
         let sky_pos = (yc / p.horizon).clamp(0.0, 1.0);
-        let above_focal = above * inv_focal;
+        // The row's ray: (dx, up, forward) before the yaw, up and forward the same all along.
+        let (up, forward) = p.row_ray(yc);
         // Everything about a layer that holds along the whole row.
         let rows = std::array::from_fn::<_, 3, _>(|i| {
             let layer = &LAYERS[i];
-            let k = layer.altitude * p.focal / above;
+            let k = layer.altitude / up;
             // A step down the screen covers the most ground: it picks the mip level.
-            let footprint = k / above * layer.scale;
+            let footprint = k * p.cos_pitch * inv_focal / up * layer.scale;
             let drift = frame.drift[i];
             RowLayer {
                 layer,
@@ -491,7 +492,7 @@ impl Clouds {
         for (x, out) in row.iter_mut().enumerate() {
             let xc = x as f32 + 0.5;
             let dx = (xc - p.cx) * inv_focal;
-            let tan_el = above_focal / (1.0 + dx * dx).sqrt();
+            let tan_el = up / (dx * dx + forward * forward).sqrt();
             let sun_dx = xc - frame.sun.0;
             let sun_near = 1.0 / (1.0 + (sun_dx * sun_dx + sun_dy2) * inv_sun_r2);
             let glow = 1.0 / (1.0 + tan_el * 9.0);
@@ -510,7 +511,7 @@ impl Clouds {
                     continue;
                 }
                 // The point on this plane under the ray, turned by the yaw.
-                let (cx, cz) = (row_layer.k * dx, row_layer.k);
+                let (cx, cz) = (row_layer.k * dx, row_layer.k * forward);
                 let wx = cx * cos_yaw + cz * sin_yaw;
                 let wz = cz * cos_yaw - cx * sin_yaw;
                 let warp = bilinear(
@@ -553,7 +554,7 @@ impl Clouds {
 /// One layer's state for one row.
 struct RowLayer<'a> {
     layer: &'a Layer,
-    /// Plane distance per unit of ray: the point under a ray is `k * (dx, 1)`.
+    /// Plane distance per unit of ray: the point under a ray is `k * (dx, forward)`.
     k: f32,
     mip: Mip<'a>,
     wind: [f32; 2],

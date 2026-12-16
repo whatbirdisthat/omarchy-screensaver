@@ -236,7 +236,10 @@ impl Scene {
             cos_yaw,
             focal: full.focal,
             cx: full.cx,
-            horizon: full.horizon,
+            cy: full.cy,
+            sin_pitch: full.sin_pitch,
+            cos_pitch: full.cos_pitch,
+            wedge_tan: full.half_width_tan(height as f32),
             impacts: self.impacts,
         };
         let target = &mut self.targets[index];
@@ -251,12 +254,7 @@ impl Scene {
         target.collect_stars(stars, &view, projector.horizon, time);
         sample[Stage::Stars as usize] = ms(started);
 
-        let quarter_projector = Projector {
-            focal: projector.focal / 2.0,
-            cx: projector.cx / 2.0,
-            horizon: projector.horizon / 2.0,
-            ..projector
-        };
+        let quarter_projector = projector.scaled(2.0);
         let (sun_sin, sun_cos) = SUN.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
@@ -603,9 +601,7 @@ impl Target {
 struct StarView {
     sin_yaw: f32,
     cos_yaw: f32,
-    focal: f32,
-    cx: f32,
-    horizon: f32,
+    projector: Projector,
 }
 
 impl StarView {
@@ -615,26 +611,19 @@ impl StarView {
         Self {
             sin_yaw,
             cos_yaw,
-            focal: projector.focal,
-            cx: projector.cx,
-            horizon: projector.horizon,
+            projector,
         }
     }
 
-    /// Where a star lands, if it is in front of the camera: with `a` its azimuth off the view
-    /// centre, x is `cx + focal * tan(a)` and y is `horizon - focal * tan_el / cos(a)`.
+    /// Where a star lands, if it is in front of the camera, as [`Projector::project`] does:
+    /// its direction off the yaw is `(sin a, tan_el, cos a)`, from the star's own sin and cos.
     fn project(&self, star: &Star) -> Option<(f32, f32)> {
         let cos_a = star.cos_az * self.cos_yaw + star.sin_az * self.sin_yaw;
-        // Projector::project stops 1.5 radians off centre.
-        if cos_a <= 0.070_737 {
-            return None;
-        }
         let sin_a = star.sin_az * self.cos_yaw - star.cos_az * self.sin_yaw;
-        let inv = 1.0 / cos_a;
-        Some((
-            self.cx + self.focal * sin_a * inv,
-            self.horizon - self.focal * star.tan_el * inv,
-        ))
+        self.projector
+            .project_local(sin_a, star.tan_el, cos_a)
+            .filter(|&(_, _, depth)| depth > camera::NEAR_DEPTH)
+            .map(|(x, y, _)| (x, y))
     }
 }
 

@@ -49,50 +49,116 @@ impl View {
     }
 }
 
-/// A [`View`] on a buffer of a given size: pixel rays and projections. The pinhole model
-/// treats pitch as a shift of the horizon, which holds for the small pitches used.
+/// A [`View`] on a buffer of a given size: pixel rays and projections. The camera turns by
+/// yaw, then pitches about its own horizontal axis; its principal point sits `horizon_y` down
+/// the frame, a shifted lens, so a level camera keeps verticals upright. Roll is applied after,
+/// to the finished frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Projector {
     pub yaw: f32,
+    pub sin_pitch: f32,
+    pub cos_pitch: f32,
     /// Focal length in pixels.
     pub focal: f32,
-    /// The centre column.
+    /// The principal point: the centre column, and the row a level camera's horizon sits on.
     pub cx: f32,
-    /// The horizon's row, fractional.
+    pub cy: f32,
+    /// The horizon's row, fractional: a straight line across the frame.
     pub horizon: f32,
 }
 
 impl Projector {
     pub fn new(view: &View, width: usize, height: usize) -> Self {
         let focal = width as f32 / 2.0 / (view.fov / 2.0).tan();
+        let cy = height as f32 * view.horizon_y;
+        let (sin_pitch, cos_pitch) = view.pitch.sin_cos();
         Self {
             yaw: view.yaw,
+            sin_pitch,
+            cos_pitch,
             focal,
             cx: width as f32 / 2.0,
-            horizon: height as f32 * view.horizon_y + focal * view.pitch.tan(),
+            cy,
+            horizon: cy + focal * sin_pitch / cos_pitch,
         }
+    }
+
+    /// The same view on a buffer `factor` times smaller each way.
+    pub fn scaled(&self, factor: f32) -> Self {
+        Self {
+            focal: self.focal / factor,
+            cx: self.cx / factor,
+            cy: self.cy / factor,
+            horizon: self.horizon / factor,
+            ..*self
+        }
+    }
+
+    /// A pixel row's ray, before the yaw, as (up, forward) per unit across: the ray through
+    /// pixel (x, y) is `(dx, up, forward)` with `dx = (x - cx) / focal`. Both hold along the
+    /// whole row, since the pitch turns the camera about its horizontal axis.
+    pub fn row_ray(&self, y: f32) -> (f32, f32) {
+        let dy = (self.cy - y) / self.focal;
+        (
+            dy * self.cos_pitch + self.sin_pitch,
+            self.cos_pitch - dy * self.sin_pitch,
+        )
     }
 
     /// The ray through a pixel position, as the tangent of its azimuth off the view centre and
     /// the tangent of its elevation.
     pub fn ray(&self, x: f32, y: f32) -> (f32, f32) {
         let dx = (x - self.cx) / self.focal;
-        let tan_el = (self.horizon - y) / self.focal / (1.0 + dx * dx).sqrt();
-        (dx, tan_el)
+        let (up, forward) = self.row_ray(y);
+        (dx / forward, up / (dx * dx + forward * forward).sqrt())
+    }
+
+    /// The tangent of the widest horizontal angle off the view centre that a frame `height`
+    /// rows tall shows: a pitched frustum reaches wider along its lower or upper edge.
+    pub fn half_width_tan(&self, height: f32) -> f32 {
+        let across = self.cx / self.focal;
+        [0.0, height]
+            .iter()
+            .map(|&y| {
+                let (_, forward) = self.row_ray(y);
+                if forward > 0.02 {
+                    across / forward
+                } else {
+                    50.0
+                }
+            })
+            .fold(across, f32::max)
+    }
+
+    /// Where a direction relative to the yaw, (right, up, forward), lands on screen, with its
+    /// depth along the view, if it is in front of the camera.
+    pub fn project_local(&self, right: f32, up: f32, forward: f32) -> Option<(f32, f32, f32)> {
+        let depth = up * self.sin_pitch + forward * self.cos_pitch;
+        if depth <= 1e-6 {
+            return None;
+        }
+        let rise = up * self.cos_pitch - forward * self.sin_pitch;
+        let inv = 1.0 / depth;
+        Some((
+            self.cx + self.focal * right * inv,
+            self.cy - self.focal * rise * inv,
+            depth,
+        ))
     }
 
     /// Where a direction (world azimuth, tangent of elevation) lands on screen, if it is in
     /// front of the camera.
     pub fn project(&self, azimuth: f32, tan_el: f32) -> Option<(f32, f32)> {
-        let a = wrap_angle(azimuth - self.yaw);
-        if a.abs() >= 1.5 {
-            return None;
-        }
-        let x = self.cx + self.focal * a.tan();
-        let y = self.horizon - self.focal * tan_el / a.cos();
-        Some((x, y))
+        let (sin_a, cos_a) = wrap_angle(azimuth - self.yaw).sin_cos();
+        self.project_local(sin_a, tan_el, cos_a)
+            .filter(|&(_, _, depth)| depth > NEAR_DEPTH)
+            .map(|(x, y, _)| (x, y))
     }
 }
+
+/// Directions this close to side-on, as depth per unit of horizontal reach, are left out:
+/// they would land far off any frame.
+pub const NEAR_DEPTH: f32 = 0.07;
 
 /// An angle wrapped into [-π, π).
 pub fn wrap_angle(a: f32) -> f32 {
@@ -139,6 +205,33 @@ mod tests {
         assert!(p.project(view.yaw + 3.0, 0.1).is_none());
         // Looking up moves the horizon down.
         assert!(p.horizon > 540.0 * 0.70);
+    }
+
+    #[test]
+    fn a_pitched_camera_round_trips_and_keeps_the_horizon_level() {
+        for pitch in [-0.3f32, 0.0, 0.2, 0.7] {
+            let view = View {
+                yaw: -0.4,
+                pitch,
+                ..View::provisional(0.0)
+            };
+            let p = Projector::new(&view, 960, 540);
+            for (x, y) in [(10.5, 20.5), (480.0, 100.0), (900.5, 370.0), (300.0, 530.0)] {
+                let (tan_a, tan_el) = p.ray(x, y);
+                let Some((px, py)) = p.project(view.yaw + tan_a.atan(), tan_el) else {
+                    continue;
+                };
+                assert!(
+                    (px - x).abs() < 2e-2 && (py - y).abs() < 2e-2,
+                    "pitch {pitch}: {x},{y} -> {px},{py}"
+                );
+            }
+            // The level horizon is a straight row: elevation zero all along it.
+            for x in [0.0, 333.0, 959.0] {
+                let (_, tan_el) = p.ray(x, p.horizon);
+                assert!(tan_el.abs() < 1e-4, "pitch {pitch}: {tan_el} at x {x}");
+            }
+        }
     }
 
     #[test]

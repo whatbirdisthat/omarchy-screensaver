@@ -184,10 +184,14 @@ pub struct TerrainFrame {
     pub time: f64,
     pub sin_yaw: f32,
     pub cos_yaw: f32,
-    /// The full-resolution canvas projection: focal length, centre column and horizon row.
+    /// The full-resolution canvas projection: focal length, principal point, and the pitch.
     pub focal: f32,
     pub cx: f32,
-    pub horizon: f32,
+    pub cy: f32,
+    pub sin_pitch: f32,
+    pub cos_pitch: f32,
+    /// The tangent of the widest horizontal angle off the view centre the frame shows.
+    pub wedge_tan: f32,
     pub impacts: [Option<Impact>; MAX_IMPACTS],
 }
 
@@ -451,7 +455,9 @@ impl Terrain {
         self.generate(&mut data);
         data.camera = (gi - data.origin.0 as f64, gk - data.origin.1 as f64);
         let (sy, cy) = (f64::from(frame.sin_yaw), f64::from(frame.cos_yaw));
-        let t = ((f64::from(frame.cx) / f64::from(frame.focal)).atan() + WEDGE_MARGIN).tan();
+        let t = (f64::from(frame.wedge_tan).atan() + WEDGE_MARGIN)
+            .min(1.5)
+            .tan();
         data.wedge = Wedge {
             normals: [[t * sy - cy, t * cy + sy], [t * sy + cy, t * cy - sy]],
             camera: (frame.camera_x, frame.camera_z),
@@ -658,9 +664,13 @@ impl Terrain {
                 let (x, z) = offset(i, k);
                 let xc = x * frame.cos_yaw - z * frame.sin_yaw;
                 let zc = x * frame.sin_yaw + z * frame.cos_yaw;
-                let visible = zc > 1.0;
-                let inv = 1.0 / zc.max(1.0);
-                let distance = zc.max(1.0);
+                // Through the pitch: depth along the view, and rise across it.
+                let up = y - frame.camera_height;
+                let along = up * frame.sin_pitch + zc * frame.cos_pitch;
+                let rise = up * frame.cos_pitch - zc * frame.sin_pitch;
+                let visible = along > 1.0;
+                let inv = 1.0 / along.max(1.0);
+                let distance = along.max(1.0);
                 let mut bright = line_bright(distance, shade);
                 if land < 1.0 {
                     // A gentle glint where the sun's reflection lies, shimmering with the
@@ -683,7 +693,7 @@ impl Terrain {
                         shock_lift(impact, frame.time, wx, wz)
                     })
                     .fold(0.0f32, f32::max);
-                let sy = frame.horizon - frame.focal * (y - frame.camera_height) * inv;
+                let sy = frame.cy - frame.focal * rise * inv;
                 if visible {
                     let widen =
                         |range: &mut (f32, f32)| *range = (range.0.min(sy), range.1.max(sy));
@@ -1349,7 +1359,10 @@ mod tests {
             cos_yaw: 1.0,
             focal: 1371.0,
             cx: 960.0,
-            horizon: 756.0,
+            cy: 756.0,
+            sin_pitch: 0.0,
+            cos_pitch: 1.0,
+            wedge_tan: 960.0 / 1371.0,
             impacts: [None; MAX_IMPACTS],
         }
     }
@@ -1476,7 +1489,7 @@ mod tests {
                 );
                 assert!((b.morph - 1.0).abs() < 1e-6);
                 // Back to world heights: perspective moves the screen midpoint.
-                let y = |v: &Vertex| f.camera_height - (v.sy - f.horizon) * v.depth / f.focal;
+                let y = |v: &Vertex| f.camera_height - (v.sy - f.cy) * v.depth / f.focal;
                 let mid = (y(a) + y(d)) / 2.0;
                 assert!((y(b) - mid).abs() < 0.05, "column {c}: {} vs {mid}", y(b));
                 checked += 1;
@@ -1539,8 +1552,8 @@ mod tests {
         let terrain = Terrain::new(6);
         let f = frame(222.2);
         terrain.warm(f.time);
-        let at = |horizon: f32| {
-            let frame = TerrainFrame { horizon, ..f };
+        let at = |cy: f32| {
+            let frame = TerrainFrame { cy, ..f };
             terrain.prepare(3, &frame);
             let data = terrain.levels[3].read().unwrap();
             (0..SIDE)
