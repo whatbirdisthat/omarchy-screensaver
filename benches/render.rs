@@ -5,13 +5,20 @@ use std::{
     time::Instant,
 };
 
-use omarchy_launch_screensaver::{engine::Animation, options::Options, raster::Rasterizer};
+use omarchy_launch_screensaver::{
+    engine::Animation, options::Options, raster::Rasterizer, skyfall::Scene,
+};
 
 const WIDTH: i32 = 2560;
 const HEIGHT: i32 = 1440;
 const SCALE: i32 = 2;
 const PRESENTED_FRAMES: usize = 120;
 const ENGINE_STEPS_PER_PRESENT: usize = 4;
+const SKYFALL_WIDTH: i32 = 1920;
+const SKYFALL_HEIGHT: i32 = 1080;
+const SKYFALL_SCALE: i32 = 1;
+/// A 60 Hz present over the 120 Hz engine.
+const SKYFALL_STEPS_PER_PRESENT: usize = 2;
 struct CountingAllocator;
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +54,56 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn main() {
+    text_bench();
+    for threads in [1, 4] {
+        skyfall_bench(threads);
+    }
+}
+
+/// Renders skyfall at 1080p after its fade-in, at a 60 Hz present rate, and counts the
+/// allocations steady-state frames make.
+fn skyfall_bench(threads: usize) {
+    let mut scene = Scene::new(1);
+    scene.set_threads(threads);
+    let mut pixels = vec![0u8; SKYFALL_WIDTH as usize * SKYFALL_HEIGHT as usize * 4];
+    // Past the 1.5 s fade-in, with every per-size buffer already made.
+    for _ in 0..240 {
+        scene.step(1.0 / 120.0);
+    }
+    for _ in 0..8 {
+        scene
+            .render(&mut pixels, SKYFALL_WIDTH, SKYFALL_HEIGHT, SKYFALL_SCALE)
+            .expect("render skyfall");
+    }
+    let allocations_before = ALLOCATIONS.load(Ordering::Relaxed);
+    let bytes_before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+    let mut worst = 0.0f64;
+    let started = Instant::now();
+    for _ in 0..PRESENTED_FRAMES {
+        let frame_started = Instant::now();
+        for _ in 0..SKYFALL_STEPS_PER_PRESENT {
+            scene.step(1.0 / 120.0);
+        }
+        scene
+            .render(&mut pixels, SKYFALL_WIDTH, SKYFALL_HEIGHT, SKYFALL_SCALE)
+            .expect("render skyfall");
+        worst = worst.max(frame_started.elapsed().as_secs_f64());
+    }
+    let elapsed = started.elapsed();
+    let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations_before;
+    let allocated_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed) - bytes_before;
+    black_box(&pixels);
+    println!(
+        "skyfall-bench frames={PRESENTED_FRAMES} size={SKYFALL_WIDTH}x{SKYFALL_HEIGHT} scale={SKYFALL_SCALE} threads={threads} elapsed_ms={:.3} ms_per_frame={:.3} worst_ms={:.3} allocations={allocations} allocations_per_frame={:.2} allocated_bytes={allocated_bytes} checksum={:016x}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / PRESENTED_FRAMES as f64,
+        worst * 1000.0,
+        allocations as f64 / PRESENTED_FRAMES as f64,
+        fnv1a(&pixels),
+    );
+}
+
+fn text_bench() {
     let mut rasterizer = Rasterizer::load().expect("load monospace font");
     let physical_width = WIDTH * SCALE;
     let physical_height = HEIGHT * SCALE;

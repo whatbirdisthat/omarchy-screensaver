@@ -13,6 +13,7 @@ use ttfx::{
 
 use crate::{
     options::Options,
+    skyfall::{self, Scene},
     vt::{self, Cell},
 };
 
@@ -22,10 +23,22 @@ struct RunningEffect {
     name: String,
 }
 
+/// What is on screen: a ttfx text effect drawn as a cell grid, or a scene drawn as pixels.
+enum Running {
+    Text(Box<RunningEffect>),
+    Scene(Scene),
+}
+
+/// Which animation `pick_effect` chose.
+enum Pick {
+    Text(String, Box<ttfx::effects::EffectCommand>),
+    Scene,
+}
+
 pub struct Animation {
     input: String,
     options: Options,
-    running: RunningEffect,
+    running: Running,
     cells: Vec<Cell>,
     pending_frame: Option<String>,
     cols: i32,
@@ -36,7 +49,7 @@ impl Animation {
     pub fn new(input: String, options: Options, cols: i32, rows: i32) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let running = build_effect(&input, &options, cols, rows)?;
+        let running = build(&input, &options, cols, rows)?;
         Ok(Self {
             input,
             options,
@@ -58,7 +71,10 @@ impl Animation {
         self.cells
             .resize(cols as usize * rows as usize, Cell::default());
         self.pending_frame = None;
-        self.running = build_effect(&self.input, &self.options, cols, rows)?;
+        // A scene draws at whatever size it is given, so a new grid does not restart it.
+        if matches!(self.running, Running::Text(_)) {
+            self.running = build(&self.input, &self.options, cols, rows)?;
+        }
         Ok(())
     }
 
@@ -70,13 +86,22 @@ impl Animation {
     }
 
     /// Advances the simulation while deferring VT parsing until presentation.
+    /// A scene steps by one tick of [`FRAME_RATE`].
     pub fn advance_deferred(&mut self) -> Result<()> {
+        if let Running::Scene(scene) = &mut self.running {
+            scene.step(1.0 / f64::from(FRAME_RATE));
+            return Ok(());
+        }
         self.pending_frame = Some(self.next_frame()?);
         Ok(())
     }
 
-    /// Rasterizes the latest deferred frame, if any.
+    /// Rasterizes the latest deferred frame, if any. A scene is always reported changed: it
+    /// draws its pixels when presented.
     pub fn rasterize_pending(&mut self) -> Result<bool> {
+        if self.is_scene() {
+            return Ok(true);
+        }
         let Some(frame) = self.pending_frame.take() else {
             return Ok(false);
         };
@@ -85,15 +110,32 @@ impl Animation {
     }
 
     fn next_frame(&mut self) -> Result<String> {
-        match self.running.effect.next_frame(&mut self.running.ctx) {
-            Some(frame) => Ok(frame),
-            None => {
-                self.running = build_effect(&self.input, &self.options, self.cols, self.rows)?;
-                self.running
-                    .effect
-                    .next_frame(&mut self.running.ctx)
-                    .ok_or_else(|| anyhow!("ttfx effect '{}' produced no frame", self.running.name))
-            }
+        let Running::Text(running) = &mut self.running else {
+            bail!("a scene has no text frames");
+        };
+        if let Some(frame) = running.effect.next_frame(&mut running.ctx) {
+            return Ok(frame);
+        }
+        // The effect finished: pick again, which may land on a scene.
+        self.running = build(&self.input, &self.options, self.cols, self.rows)?;
+        match &mut self.running {
+            Running::Text(running) => running
+                .effect
+                .next_frame(&mut running.ctx)
+                .ok_or_else(|| anyhow!("ttfx effect '{}' produced no frame", running.name)),
+            Running::Scene(_) => Ok(String::new()),
+        }
+    }
+
+    pub fn is_scene(&self) -> bool {
+        matches!(self.running, Running::Scene(_))
+    }
+
+    /// The scene, when the animation is one.
+    pub fn scene_mut(&mut self) -> Option<&mut Scene> {
+        match &mut self.running {
+            Running::Scene(scene) => Some(scene),
+            Running::Text(_) => None,
         }
     }
 
@@ -110,21 +152,41 @@ impl Animation {
     }
 
     pub fn effect_name(&self) -> &str {
-        &self.running.name
+        match &self.running {
+            Running::Text(running) => &running.name,
+            Running::Scene(_) => skyfall::NAME,
+        }
     }
 }
 
-fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<RunningEffect> {
+fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running> {
     let mut rng = options
         .seed
         .map(Rng::seeded)
         .unwrap_or_else(Rng::from_entropy);
-    let (name, command) = pick_effect(
+    let pick = pick_effect(
         options.effect.as_deref(),
         &options.include_effects,
         &options.exclude_effects,
         &mut rng,
     )?;
+    Ok(match pick {
+        Pick::Scene => Running::Scene(Scene::new(options.seed.unwrap_or(rng.state()[0]))),
+        Pick::Text(name, command) => Running::Text(Box::new(build_effect(
+            input, options, cols, rows, rng, name, *command,
+        )?)),
+    })
+}
+
+fn build_effect(
+    input: &str,
+    options: &Options,
+    cols: i32,
+    rows: i32,
+    rng: Rng,
+    name: String,
+    command: ttfx::effects::EffectCommand,
+) -> Result<RunningEffect> {
     let config = terminal_config(options, cols, rows);
     let clock = Clock::virtual_with_frame_rate(config.frame_rate);
     let mut ctx = EngineCtx::new(input, config, rng, clock)
@@ -136,10 +198,12 @@ fn build_effect(input: &str, options: &Options, cols: i32, rows: i32) -> Result<
     Ok(RunningEffect { ctx, effect, name })
 }
 
-fn effect_names() -> Vec<String> {
+/// Every name `--effect` takes: the ttfx effects, then the scenes.
+pub fn effect_names() -> Vec<String> {
     Cli::command()
         .get_subcommands()
         .map(|command| command.get_name().to_owned())
+        .chain([skyfall::NAME.to_owned()])
         .collect()
 }
 
@@ -159,7 +223,7 @@ fn pick_effect(
     include: &[String],
     exclude: &[String],
     rng: &mut Rng,
-) -> Result<(String, ttfx::effects::EffectCommand)> {
+) -> Result<Pick> {
     let all = effect_names();
     if all.is_empty() {
         bail!("ttfx has no effects");
@@ -193,8 +257,11 @@ fn pick_effect(
             name.to_owned()
         }
     };
+    if name == skyfall::NAME {
+        return Ok(Pick::Scene);
+    }
     let command = effect_by_name(&name).with_context(|| format!("selecting effect '{name}'"))?;
-    Ok((name, command))
+    Ok(Pick::Text(name, Box::new(command)))
 }
 
 /// ttfx steps and the overlay redraws at this rate.
@@ -220,5 +287,58 @@ fn terminal_config(options: &Options, cols: i32, rows: i32) -> TerminalConfig {
         anchor_canvas: Anchor::parse(&options.anchor_canvas).unwrap_or(Anchor::C),
         anchor_text: Anchor::parse(&options.anchor_text).unwrap_or(Anchor::C),
         ..TerminalConfig::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picks(requested: Option<&str>, include: &[&str], exclude: &[&str]) -> Result<Pick> {
+        let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
+        let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+        pick_effect(requested, &include, &exclude, &mut Rng::seeded(1))
+    }
+
+    #[test]
+    fn skyfall_is_an_effect_name() {
+        let names = effect_names();
+        assert!(names.iter().any(|name| name == "skyfall"), "{names:?}");
+        assert!(names.iter().any(|name| name == "matrix"), "{names:?}");
+        assert_eq!(names.iter().filter(|name| *name == "skyfall").count(), 1);
+    }
+
+    #[test]
+    fn skyfall_can_be_pinned_included_and_excluded() {
+        assert!(matches!(picks(Some("skyfall"), &[], &[]), Ok(Pick::Scene)));
+        assert!(matches!(picks(None, &["skyfall"], &[]), Ok(Pick::Scene)));
+        assert!(matches!(
+            picks(None, &["skyfall", "print"], &["skyfall"]),
+            Ok(Pick::Text(name, _)) if name == "print"
+        ));
+        assert!(picks(None, &["skyfall"], &["skyfall"]).is_err());
+        assert!(matches!(
+            picks(Some("print"), &[], &[]),
+            Ok(Pick::Text(name, _)) if name == "print"
+        ));
+    }
+
+    #[test]
+    fn a_scene_steps_without_text_and_keeps_running_through_a_resize() {
+        let options = Options {
+            effect: Some("skyfall".into()),
+            seed: Some(3),
+            ..Options::default()
+        };
+        let mut animation = Animation::new("x".into(), options, 10, 5).unwrap();
+        assert!(animation.is_scene());
+        assert_eq!(animation.effect_name(), "skyfall");
+        for _ in 0..120 {
+            assert!(animation.advance().unwrap());
+        }
+        animation.resize(20, 8).unwrap();
+        let scene = animation.scene_mut().unwrap();
+        assert_eq!(scene.seed(), 3);
+        assert!((scene.time() - 1.0).abs() < 1e-9, "{}", scene.time());
     }
 }

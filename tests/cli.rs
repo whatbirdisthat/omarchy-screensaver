@@ -70,6 +70,52 @@ fn headless_render_survives_closed_standard_streams() {
     assert!(status.success());
 }
 
+fn stat(stdout: &str, key: &str) -> f64 {
+    let value = stdout
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key} in {stdout}"));
+    value.trim_end_matches('%').parse().unwrap()
+}
+
+#[test]
+fn headless_skyfall_stays_dim() {
+    let ppm = std::env::temp_dir().join(format!("skyfall-cli-{}.ppm", std::process::id()));
+    let output = binary()
+        .args([
+            "--headless",
+            "--effect",
+            "skyfall",
+            "--frames",
+            "120",
+            "--size",
+            "320x180",
+            "--seed",
+            "1",
+        ])
+        .env("SSAVER_DUMP_PPM", &ppm)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("frames=120 size=320x180"), "{stdout}");
+    assert!(stdout.contains("backend=skyfall"), "{stdout}");
+    let (mean, peak) = (stat(&stdout, "mean_luma"), stat(&stdout, "peak_luma"));
+    assert!(0.0 < mean && mean <= 8.0, "{stdout}");
+    assert!(mean <= peak && peak <= 35.0, "{stdout}");
+    assert!(stat(&stdout, "avg_ms") > 0.0, "{stdout}");
+
+    let image = std::fs::read(&ppm).unwrap();
+    std::fs::remove_file(&ppm).unwrap();
+    let header = b"P6\n320 180\n255\n";
+    assert_eq!(&image[..header.len()], header);
+    assert_eq!(image.len(), header.len() + 320 * 180 * 3);
+}
+
 #[test]
 fn invalid_argument_returns_usage_error() {
     let output = binary().arg("--not-an-option").output().unwrap();

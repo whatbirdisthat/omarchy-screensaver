@@ -11,6 +11,8 @@ pub struct Options {
     pub cols: i32,
     pub rows: i32,
     pub frames: usize,
+    /// The headless pixel size of a scene.
+    pub size: (i32, i32),
     pub canvas_width: i32,
     pub canvas_height: i32,
     pub reuse_canvas: bool,
@@ -33,6 +35,7 @@ impl Default for Options {
             cols: 0,
             rows: 0,
             frames: 30,
+            size: (1920, 1080),
             canvas_width: 0,
             canvas_height: 0,
             reuse_canvas: true,
@@ -108,6 +111,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                 let value = int("--frames", take("--frames")?)?;
                 out.frames = value.max(0) as usize;
             }
+            "--size" => out.size = parse_size(&take("--size")?)?,
             "--cols" => out.cols = int("--cols", take("--cols")?)?,
             "--rows" => out.rows = int("--rows", take("--rows")?)?,
             _ => bail!("unknown arg {raw}"),
@@ -115,6 +119,19 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
         i += 1;
     }
     Ok(Some(out))
+}
+
+fn parse_size(value: &str) -> Result<(i32, i32)> {
+    let parsed = value.split_once(['x', 'X']).and_then(|(width, height)| {
+        Some((
+            width.trim().parse::<i32>().ok()?,
+            height.trim().parse::<i32>().ok()?,
+        ))
+    });
+    match parsed {
+        Some((width, height)) if width > 0 && height > 0 => Ok((width, height)),
+        _ => bail!("--size expects WIDTHxHEIGHT, got '{value}'"),
+    }
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -173,6 +190,7 @@ Frames are committed only after content invalidation and compositor readiness.
   --headless              no Wayland; for tests
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)
+  --size WxH              headless scene size in pixels (default 1920x1080)
 
 Input file default: ~/.config/omarchy/branding/screensaver.txt
 then the bundled assets/screensaver.txt.
@@ -186,13 +204,21 @@ mod tests {
 
     #[test]
     fn parses_force_and_effect() {
-        let options = parse_from([
-            "force".into(),
-            "--effect=print".into(),
-        ])
-        .unwrap()
-        .expect("unexpected help");
+        let options = parse_from(["force".into(), "--effect=print".into()])
+            .unwrap()
+            .expect("unexpected help");
         assert!(options.force);
         assert_eq!(options.effect.as_deref(), Some("print"));
+    }
+
+    #[test]
+    fn parses_a_scene_size() {
+        let size = |arg: &str| parse_from(["--size".into(), arg.into()]).map(|o| o.unwrap().size);
+        assert_eq!(Options::default().size, (1920, 1080));
+        assert_eq!(size("1280x720").unwrap(), (1280, 720));
+        assert_eq!(size("7X5").unwrap(), (7, 5));
+        for bad in ["1280", "0x720", "-1x5", "axb", "12x"] {
+            assert!(size(bad).is_err(), "{bad}");
+        }
     }
 }

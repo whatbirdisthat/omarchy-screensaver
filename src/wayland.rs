@@ -46,10 +46,21 @@ use crate::{
     engine::{Animation, FRAME_RATE},
     options::Options,
     raster::{Damage, Rasterizer},
+    skyfall::Scene,
     vt::Cell,
 };
 
 const NAMESPACE: &str = "org.omarchy.screensaver";
+
+/// What a surface presents: a text effect's cell grid, or a scene that draws its own pixels.
+enum Frame<'a> {
+    Cells {
+        cells: &'a [Cell],
+        cols: i32,
+        rows: i32,
+    },
+    Scene(&'a mut Scene),
+}
 
 #[derive(Clone, Copy)]
 enum KeyboardTransition {
@@ -318,24 +329,35 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let Some(animation) = &self.animation else {
+        let Some(animation) = &mut self.animation else {
             return;
         };
-        let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
+        let (cols, rows) = (animation.cols(), animation.rows());
         let mut committed = false;
         for surface in &mut self.surfaces {
             if !surface.configured || !surface.dirty || !surface.frame_ready {
                 continue;
             }
+            let frame = if animation.is_scene() {
+                Frame::Scene(
+                    animation
+                        .scene_mut()
+                        .expect("a scene animation has a scene"),
+                )
+            } else {
+                Frame::Cells {
+                    cells: animation.cells(),
+                    cols,
+                    rows,
+                }
+            };
             match present_surface(
                 &self.compositor,
                 &mut self.pool,
                 &mut self.rasterizer,
                 surface,
                 qh,
-                cells,
-                cols,
-                rows,
+                frame,
             ) {
                 Ok(did_commit) => committed |= did_commit,
                 Err(error) => {
@@ -351,16 +373,13 @@ impl App {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn present_surface(
     compositor: &CompositorState,
     pool: &mut SlotPool,
     rasterizer: &mut Rasterizer,
     surface: &mut OutputSurface,
     qh: &QueueHandle<App>,
-    cells: &[Cell],
-    cols: i32,
-    rows: i32,
+    frame: Frame,
 ) -> Result<bool> {
     let width = surface.width * surface.scale;
     let height = surface.height * surface.scale;
@@ -375,7 +394,7 @@ fn present_surface(
         let (buffer, canvas) = pool
             .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             .context("creating layer buffer")?;
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(rasterizer, surface, canvas, width, height, frame)?;
         buffer
             .attach_to(surface.layer.wl_surface())
             .context("attaching layer buffer")?;
@@ -385,7 +404,7 @@ fn present_surface(
         let Some(canvas) = pool.canvas(surface.buffer.as_ref().expect("buffer exists")) else {
             return Ok(false);
         };
-        let damage = raster_surface(rasterizer, surface, canvas, width, height, cells, cols, rows)?;
+        let damage = raster_surface(rasterizer, surface, canvas, width, height, frame)?;
         let Some(damage) = damage else {
             surface.dirty = false;
             return Ok(false);
@@ -436,19 +455,31 @@ fn update_opaque_region(compositor: &CompositorState, surface: &mut OutputSurfac
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn raster_surface(
     rasterizer: &mut Rasterizer,
     surface: &mut OutputSurface,
     pixels: &mut [u8],
     width: i32,
     height: i32,
-    cells: &[Cell],
-    cols: i32,
-    rows: i32,
+    frame: Frame,
 ) -> Result<Option<Damage>> {
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let (cells, cols, rows) = match frame {
+        Frame::Cells { cells, cols, rows } => (cells, cols, rows),
+        Frame::Scene(scene) => {
+            scene.render(pixels, width, height, surface.scale)?;
+            // The buffer no longer holds the cells, so a later text frame must draw in full.
+            surface.rendered_cells.clear();
+            surface.rendered_grid = (0, 0);
+            return Ok(Some(Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }));
+        }
+    };
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -461,15 +492,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,

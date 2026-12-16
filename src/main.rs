@@ -1,7 +1,15 @@
-use std::{env, process::ExitCode};
+use std::{
+    env, fs,
+    io::Write,
+    path::Path,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use omarchy_launch_screensaver::{engine::Animation, launch, options, options::Options, wayland};
+use omarchy_launch_screensaver::{
+    engine::Animation, launch, options, options::Options, skyfall, wayland,
+};
 
 fn main() -> ExitCode {
     let parsed = match options::parse() {
@@ -65,7 +73,11 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     let cols = if options.cols > 0 { options.cols } else { 80 };
     let rows = if options.rows > 0 { options.rows } else { 24 };
     let frame_count = options.frames;
+    let size = options.size;
     let mut animation = Animation::new(input, options, cols, rows)?;
+    if animation.is_scene() {
+        return run_headless_scene(animation, frame_count, size);
+    }
     let mut frames = 0;
     while frames < frame_count {
         animation.advance()?;
@@ -96,4 +108,64 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Steps and renders a scene `frame_count` times at `size`, one render per engine tick, then
+/// reports the last frame's luminance and the render times.
+fn run_headless_scene(
+    mut animation: Animation,
+    frame_count: usize,
+    (width, height): (i32, i32),
+) -> Result<i32> {
+    let mut canvas = vec![0u8; width as usize * height as usize * 4];
+    let mut times = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count {
+        animation.advance()?;
+        let scene = animation
+            .scene_mut()
+            .context("the animation stopped being a scene")?;
+        let started = Instant::now();
+        scene.render(&mut canvas, width, height, 1)?;
+        times.push(started.elapsed());
+    }
+    if frame_count == 0 {
+        let scene = animation
+            .scene_mut()
+            .context("the animation stopped being a scene")?;
+        scene.render(&mut canvas, width, height, 1)?;
+    }
+    let (mean_luma, peak_luma) = skyfall::palette::luma_stats(&canvas);
+    let (avg_ms, p99_ms) = render_times(&mut times);
+    println!(
+        "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} effect={} backend=skyfall",
+        mean_luma * 100.0,
+        peak_luma * 100.0,
+        animation.effect_name(),
+    );
+    if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
+        write_ppm(Path::new(&path), &canvas, width, height)?;
+    }
+    Ok(0)
+}
+
+/// The mean and 99th-percentile render time in milliseconds; zero for no frames.
+fn render_times(times: &mut [Duration]) -> (f64, f64) {
+    if times.is_empty() {
+        return (0.0, 0.0);
+    }
+    times.sort_unstable();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let avg = times.iter().copied().map(ms).sum::<f64>() / times.len() as f64;
+    let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+    (avg, ms(p99))
+}
+
+/// A little-endian ARGB8888 canvas as a binary PPM (P6).
+fn write_ppm(path: &Path, canvas: &[u8], width: i32, height: i32) -> Result<()> {
+    let mut out = Vec::with_capacity(32 + canvas.len() / 4 * 3);
+    write!(out, "P6\n{width} {height}\n255\n")?;
+    for pixel in canvas.chunks_exact(4) {
+        out.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
