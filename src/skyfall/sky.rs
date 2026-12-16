@@ -8,18 +8,6 @@ use super::{
     palette::hex,
 };
 
-/// The sky from the top of the frame (0) to the horizon (1), as sRGB.
-pub const SKY: [(f32, u32); 8] = [
-    (0.0, 0x040207),
-    (0.30, 0x0a0413),
-    (0.55, 0x130822),
-    (0.74, 0x1c0c2c),
-    (0.86, 0x260e28),
-    (0.93, 0x331216),
-    (0.975, 0x4a1a0c),
-    (1.0, 0x5c220a),
-];
-
 /// `stops` sampled at `at`, interpolated in sRGB as a CSS gradient is.
 pub fn gradient(stops: &[(f32, u32)], at: f32) -> [f32; 3] {
     let at = at.clamp(0.0, 1.0);
@@ -42,8 +30,9 @@ pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The sun: a dim disc just above the horizon, right of centre. Its direction is the scene's
-/// light.
+/// The sun: a disc low over the sea, right of centre. Its direction is the scene's light;
+/// each mood places and colours it.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sun {
     /// World azimuth in radians.
     pub azimuth: f32,
@@ -52,17 +41,6 @@ pub struct Sun {
     /// Angular radius in radians.
     pub radius: f32,
 }
-
-pub const SUN: Sun = Sun {
-    // 17.5% of the width right of centre at a 70-degree field of view and no yaw.
-    azimuth: 0.240,
-    elevation: 0.040,
-    radius: 0.0185,
-};
-/// The disc deepens from ember gold at its limb to this at its core.
-const SUN_CORE: u32 = 0x7a3a12;
-const SUN_LIMB: u32 = 0x6a3010;
-const HALO: u32 = 0x5a2410;
 /// How far the halo reaches, in disc radii.
 pub const HALO_REACH: f32 = 14.0;
 const HALO_LUT: usize = 1024;
@@ -74,22 +52,12 @@ impl Sun {
         let (se, ce) = self.elevation.sin_cos();
         [sa * ce, se, ca * ce]
     }
-
-    /// The disc's colour at `r` disc radii from its centre, and its coverage there.
-    pub fn disc(&self, r: f32, pixel_radius: f32) -> ([f32; 3], f32) {
-        let (core, limb) = (hex(SUN_CORE), hex(SUN_LIMB));
-        let t = (r * r).min(1.0);
-        let colour = std::array::from_fn(|i| core[i] + (limb[i] - core[i]) * t);
-        // Antialias the edge over one pixel.
-        let coverage = ((1.0 - r) * pixel_radius + 0.5).clamp(0.0, 1.0);
-        (colour, coverage)
-    }
 }
 
-/// The halo's additive colour by squared distance from the sun's centre, in units of
-/// `HALO_REACH` disc radii: index `r² / reach² * (HALO_LUT - 1)`.
-pub fn halo_table() -> Vec<[f32; 3]> {
-    let halo = hex(HALO);
+/// The halo's additive colour, `halo` at full strength, by squared distance from the sun's
+/// centre in units of `HALO_REACH` disc radii: index `r² / reach² * (HALO_LUT - 1)`.
+pub fn halo_table(halo: u32) -> Vec<[f32; 3]> {
+    let halo = hex(halo);
     (0..HALO_LUT)
         .map(|i| {
             let r = (i as f32 / (HALO_LUT - 1) as f32).sqrt() * HALO_REACH;
@@ -107,14 +75,6 @@ pub fn halo_at(table: &[[f32; 3]], r2_over_reach2: f32) -> [f32; 3] {
         return [0.0; 3];
     }
     table[(r2_over_reach2 * (table.len() - 1) as f32) as usize]
-}
-
-/// Stars fade out between these positions down the sky gradient (0 top, 1 horizon), before
-/// the horizon glow starts.
-pub const STAR_FADE: (f32, f32) = (0.48, 0.74);
-
-pub fn star_visibility(sky_pos: f32) -> f32 {
-    1.0 - smoothstep(STAR_FADE.0, STAR_FADE.1, sky_pos)
 }
 
 pub struct StarLayer {
@@ -219,15 +179,16 @@ pub fn twinkle(star: &Star, time: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::skyfall::palette::{LUMA_CAP, luma};
+    use crate::skyfall::{mood::NIGHT, palette::luma};
 
     #[test]
     fn gradient_hits_its_stops() {
-        for (pos, rgb) in SKY {
-            assert_eq!(gradient(&SKY, pos), hex(rgb), "{pos}");
+        let sky = NIGHT.sky;
+        for &(pos, rgb) in sky {
+            assert_eq!(gradient(sky, pos), hex(rgb), "{pos}");
         }
-        assert_eq!(gradient(&SKY, -1.0), hex(0x040207));
-        assert_eq!(gradient(&SKY, 2.0), hex(0x5c220a));
+        assert_eq!(gradient(sky, -1.0), hex(0x040207));
+        assert_eq!(gradient(sky, 2.0), hex(0x5c220a));
     }
 
     #[test]
@@ -244,7 +205,7 @@ mod tests {
 
     #[test]
     fn stars_stay_dim() {
-        let top = hex(SKY[0].1);
+        let top = hex(NIGHT.sky[0].1);
         for star in stars(1) {
             let lit: [f32; 3] = std::array::from_fn(|i| top[i] + star.colour[i]);
             let limit = if star.layer == 2 { 0.25 } else { 0.15 };
@@ -263,20 +224,5 @@ mod tests {
                 assert!((1.0 - star.depth - 1e-6..=1.0 + 1e-6).contains(&a));
             }
         }
-    }
-
-    #[test]
-    fn the_sun_is_low_dim_and_lights_from_the_right() {
-        let light = SUN.light();
-        assert!((light.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
-        assert!(light[0] > 0.0 && light[1] > 0.0 && light[1] < 0.1);
-        let (core, _) = SUN.disc(0.0, 10.0);
-        assert!(luma(core) <= LUMA_CAP);
-        // The disc's bottom clears the horizon.
-        const { assert!(SUN.elevation - SUN.radius > 0.0) };
-        let table = halo_table();
-        assert!(luma(halo_at(&table, 0.0)) < 0.25);
-        assert_eq!(halo_at(&table, 1.0), [0.0; 3]);
-        assert!(luma(table[HALO_LUT - 1]) < 1e-4);
     }
 }

@@ -23,6 +23,8 @@ pub struct Options {
     pub seed: Option<u64>,
     pub include_effects: Vec<String>,
     pub exclude_effects: Vec<String>,
+    /// skyfall's mood: night, dawn, gloaming, or auto by the local hour.
+    pub mood: String,
 }
 
 impl Default for Options {
@@ -46,6 +48,7 @@ impl Default for Options {
             seed: None,
             include_effects: Vec::new(),
             exclude_effects: Vec::new(),
+            mood: "auto".into(),
         }
     }
 }
@@ -107,6 +110,13 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                 );
             }
             "--headless" => out.headless = true,
+            "--mood" => {
+                let mood = take("--mood")?;
+                if !["night", "dawn", "gloaming", "auto"].contains(&mood.as_str()) {
+                    bail!("--mood expects night, dawn, gloaming or auto, got '{mood}'");
+                }
+                out.mood = mood;
+            }
             "--frames" => {
                 let value = int("--frames", take("--frames")?)?;
                 out.frames = value.max(0) as usize;
@@ -187,6 +197,8 @@ Frames are committed only after content invalidation and compositor readiness.
   --no-eol                omit trailing newline (default on)
   --no-restore-cursor     leave cursor hidden (default on)
   --seed N                deterministic RNG
+  --mood NAME             skyfall: night, dawn, gloaming, or auto by the
+                          local hour (default auto)
   --headless              no Wayland; for tests
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)

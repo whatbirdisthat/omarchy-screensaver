@@ -346,6 +346,7 @@ dependencies = [
  "clap",
  "fontdue",
  "fs2",
+ "libc",
  "signal-hook",
  "smithay-client-toolkit",
  "ttfx",

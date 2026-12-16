@@ -179,7 +179,10 @@ fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running
         &mut rng,
     )?;
     Ok(match pick {
-        Pick::Scene => Running::Scene(Box::new(Scene::new(options.seed.unwrap_or(rng.state()[0])))),
+        Pick::Scene => Running::Scene(Box::new(Scene::with_mood(
+            options.seed.unwrap_or(rng.state()[0]),
+            crate::skyfall::mood::by_name(&options.mood)?,
+        ))),
         Pick::Text(name, command) => Running::Text(Box::new(build_effect(
             input, options, cols, rows, rng, name, *command,
         )?)),

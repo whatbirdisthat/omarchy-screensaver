@@ -10,6 +10,7 @@ use super::{
     camera::Projector,
     fb::costed_bands,
     fft::{Fft2, spectral_pair},
+    mood::Mood,
     noise::Rng,
     profile::BandClock,
     sky::{gradient, smoothstep},
@@ -18,14 +19,6 @@ use super::{
 const FIELD: usize = 256;
 const WARP: usize = 64;
 const RAMP_LUT: usize = 256;
-
-const CLOUD_DARK: [(f32, u32); 4] = [
-    (0.0, 0x030205),
-    (0.45, 0x08040c),
-    (0.8, 0x0e0610),
-    (1.0, 0x14080c),
-];
-const CLOUD_LIT: [(f32, u32); 3] = [(0.0, 0x2a1424), (0.45, 0x44190f), (1.0, 0x6e2c0c)];
 
 /// One cloud layer's look and motion.
 pub struct Layer {
@@ -378,7 +371,7 @@ impl Clouds {
     }
 
     /// Synthesises the fields. This is the startup cost: three 256x256 spectra and their mips.
-    pub fn new(seed: u64) -> Self {
+    pub fn new(seed: u64, mood: &Mood) -> Self {
         let mut rng = Rng::new(seed ^ 0x434c_4f55);
         let mut fft = Fft2::new(FIELD);
         let mut textures = Vec::with_capacity(BETA.len());
@@ -413,8 +406,8 @@ impl Clouds {
         Self {
             textures,
             warp,
-            dark: ramp(&CLOUD_DARK),
-            lit: ramp(&CLOUD_LIT),
+            dark: ramp(mood.cloud_dark),
+            lit: ramp(mood.cloud_lit),
         }
     }
 
@@ -708,7 +701,7 @@ mod tests {
 
     #[test]
     fn all_rows_draws_every_sky_row_and_alternate_rows_skip_half() {
-        let clouds = Clouds::new(1);
+        let clouds = Clouds::new(1, &crate::skyfall::mood::NIGHT);
         let view = crate::skyfall::camera::View::provisional(5.0);
         let (width, height) = (48, 27);
         let projector = Projector::new(&view, width, height);
@@ -773,7 +766,7 @@ mod tests {
         assert_eq!(quantise(100.0), i16::MAX);
         assert_eq!(quantise(-100.0), i16::MIN);
         // A real field stays inside the range: nothing clamps.
-        let clouds = Clouds::new(3);
+        let clouds = Clouds::new(3, &crate::skyfall::mood::NIGHT);
         for texture in &clouds.textures {
             for level in &texture.levels {
                 assert!(

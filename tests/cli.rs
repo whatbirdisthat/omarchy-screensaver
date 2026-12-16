@@ -92,6 +92,8 @@ fn headless_skyfall_stays_dim() {
             "320x180",
             "--seed",
             "1",
+            "--mood",
+            "night",
         ])
         .env("SSAVER_DUMP_PPM", &ppm)
         .output()
@@ -118,6 +120,61 @@ fn headless_skyfall_stays_dim() {
     let header = b"P6\n320 180\n255\n";
     assert_eq!(&image[..header.len()], header);
     assert_eq!(image.len(), header.len() + 320 * 180 * 3);
+}
+
+/// Headless skyfall stats for a mood: mean, 99.99th percentile and brightest Y', in percent.
+/// Ten seconds in, past the fade-in, where the brief's bands apply.
+fn mood_luma(mood: &str) -> (f64, f64, f64) {
+    let output = binary()
+        .args([
+            "--headless",
+            "--effect",
+            "skyfall",
+            "--frames",
+            "600",
+            "--size",
+            "320x180",
+            "--seed",
+            "1",
+            "--mood",
+            mood,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    (
+        stat(&stdout, "mean_luma"),
+        stat(&stdout, "peak_luma"),
+        stat(&stdout, "max_luma"),
+    )
+}
+
+#[test]
+fn dawn_and_gloaming_land_in_their_luma_bands() {
+    let (mean, peak, max) = mood_luma("dawn");
+    assert!((18.0..=25.0).contains(&mean), "dawn mean {mean}");
+    assert!(peak <= 65.0 && max <= 65.5, "dawn peak {peak} max {max}");
+    let (mean, peak, max) = mood_luma("gloaming");
+    assert!((12.0..=18.0).contains(&mean), "gloaming mean {mean}");
+    assert!(
+        peak <= 55.0 && max <= 55.5,
+        "gloaming peak {peak} max {max}"
+    );
+}
+
+#[test]
+fn an_unknown_mood_is_a_usage_error() {
+    let output = binary()
+        .args(["--headless", "--mood", "noon"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--mood"));
 }
 
 #[test]

@@ -10,6 +10,7 @@ pub mod camera;
 pub mod clouds;
 pub mod fb;
 pub mod fft;
+pub mod mood;
 pub mod noise;
 pub mod palette;
 pub mod profile;
@@ -32,9 +33,10 @@ use self::{
     camera::{Projector, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
     fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows},
-    palette::{LUMA_CAP, bayer_threshold, cap_luma, dither_pixel},
+    mood::{Mood, NIGHT},
+    palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
-    sky::{SKY, STAR_LAYERS, SUN, Star, gradient, halo_at, halo_table, twinkle},
+    sky::{STAR_LAYERS, Star, gradient, halo_at, twinkle},
     terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
 };
@@ -54,6 +56,8 @@ const CROSS_ARM: f32 = 0.45;
 const CLOUD_PHASES: usize = 4;
 /// How fast a row's cost estimate follows the latest frame's measurement.
 const ROW_COST_SMOOTHING: f32 = 0.3;
+/// The least of the light behind the clouds that shows through them over the sun's disc.
+const SUN_THROUGH: f32 = 0.45;
 
 pub struct Scene {
     seed: u64,
@@ -74,6 +78,8 @@ pub struct Scene {
     /// Each terrain level's recent preparation time, in nanoseconds, smoothed: the costliest
     /// are handed out first.
     level_cost: [f32; LEVELS],
+    /// Every colour, and the sun.
+    mood: &'static Mood,
 }
 
 /// Everything rendering one canvas size needs.
@@ -117,11 +123,16 @@ struct SunSpot {
 }
 
 impl Scene {
+    /// A night scene: today's look.
     pub fn new(seed: u64) -> Self {
+        Self::with_mood(seed, &NIGHT)
+    }
+
+    pub fn with_mood(seed: u64, mood: &'static Mood) -> Self {
         let started = Instant::now();
-        let clouds = Clouds::new(seed);
+        let clouds = Clouds::new(seed, mood);
         let stars = sky::stars(seed);
-        let halo = halo_table();
+        let halo = mood.halo_table();
         let terrain = Terrain::new(seed);
         terrain.warm(0.0);
         Self {
@@ -143,7 +154,12 @@ impl Scene {
             fixed_view: None,
             terrain_on: true,
             level_cost: [0.0; LEVELS],
+            mood,
         }
+    }
+
+    pub fn mood(&self) -> &'static Mood {
+        self.mood
     }
 
     pub fn seed(&self) -> u64 {
@@ -221,6 +237,7 @@ impl Scene {
         let view = self.fixed_view.unwrap_or_else(|| View::provisional(time));
         let terrain_on = self.terrain_on;
         let level_cost = self.level_cost;
+        let mood = self.mood;
         let index = self.target_index(width, height);
         let (stars, clouds, halo) = (&self.stars, &self.clouds, &self.halo);
         let terrain_store = &self.terrain;
@@ -241,21 +258,22 @@ impl Scene {
             cos_pitch: full.cos_pitch,
             wedge_tan: full.half_width_tan(height as f32),
             impacts: self.impacts,
+            mood,
         };
         let target = &mut self.targets[index];
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
         let projector = Projector::new(&view, fb_width, fb_height);
-        let sun = sun_spot(&projector);
+        let sun = sun_spot(&projector, mood);
 
         let started = Instant::now();
-        sky_rows(&mut target.rows, projector.horizon, projector.focal);
+        sky_rows(&mut target.rows, projector.horizon, projector.focal, mood);
         sample[Stage::Gradient as usize] = ms(started);
         let started = Instant::now();
-        target.collect_stars(stars, &view, projector.horizon, time);
+        target.collect_stars(stars, &view, projector.horizon, time, mood);
         sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = projector.scaled(2.0);
-        let (sun_sin, sun_cos) = SUN.azimuth.sin_cos();
+        let (sun_sin, sun_cos) = mood.sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
             projector: quarter_projector,
@@ -290,6 +308,7 @@ impl Scene {
             horizon: projector.horizon,
             focal: projector.focal,
             gain,
+            mood,
         };
         // One scope for the frame. Each band draws its share of cloud rows, cut by cost, into
         // its own band of the quarter buffer; once every band is done, each composes its share
@@ -542,7 +561,7 @@ impl Target {
     }
 
     /// Projects every star for this frame and sorts the pixels they light by row.
-    fn collect_stars(&mut self, stars: &[Star], view: &View, horizon: f32, time: f64) {
+    fn collect_stars(&mut self, stars: &[Star], view: &View, horizon: f32, time: f64, mood: &Mood) {
         let (width, height) = (self.fb.width, self.fb.height);
         let layers = STAR_LAYERS.map(|layer| StarView::new(view, layer.parallax, width, height));
         self.star_pixels.clear();
@@ -555,7 +574,7 @@ impl Target {
                 continue;
             }
             let (x, y) = ((x as u32) as f32, (y as u32) as f32);
-            let visible = sky::star_visibility((y + 0.5) / horizon);
+            let visible = mood.star_visibility((y + 0.5) / horizon);
             if visible <= 0.0 {
                 continue;
             }
@@ -628,13 +647,13 @@ impl StarView {
 }
 
 /// Every half-resolution row's base colour: sky down to the horizon, ocean below it.
-fn sky_rows(rows: &mut [[f32; 3]], horizon: f32, focal: f32) {
+fn sky_rows(rows: &mut [[f32; 3]], horizon: f32, focal: f32, mood: &Mood) {
     for (y, colour) in rows.iter_mut().enumerate() {
         let yc = y as f32 + 0.5;
         *colour = if (y as f32) < horizon {
-            gradient(&SKY, yc / horizon)
+            gradient(mood.sky, yc / horizon)
         } else {
-            terrain::sea_colour(yc, horizon, focal, 2.0)
+            terrain::sea_colour(yc, horizon, focal, 2.0, mood)
         };
     }
 }
@@ -656,14 +675,14 @@ fn sky_cover(y: usize, horizon: f32) -> f32 {
     (horizon - y as f32).clamp(0.0, 1.0)
 }
 
-fn sun_spot(projector: &Projector) -> SunSpot {
+fn sun_spot(projector: &Projector, mood: &Mood) -> SunSpot {
     let (x, y) = projector
-        .project(SUN.azimuth, SUN.elevation.tan())
+        .project(mood.sun.azimuth, mood.sun.elevation.tan())
         .unwrap_or((f32::NAN, f32::NAN));
     SunSpot {
         x,
         y,
-        radius: projector.focal * SUN.radius.tan(),
+        radius: projector.focal * mood.sun.radius.tan(),
     }
 }
 
@@ -710,6 +729,7 @@ struct Compose<'a> {
     /// The scenery's focal length, for the sea's distance at each row.
     focal: f32,
     gain: f32,
+    mood: &'static Mood,
 }
 
 impl Compose<'_> {
@@ -728,7 +748,8 @@ impl Compose<'_> {
             self.finish_ground(out, y, base, terrain_depth, terrain_colour);
             return;
         }
-        let ocean = terrain::sea_colour(yc, self.horizon, self.focal, 2.0);
+        let ocean = terrain::sea_colour(yc, self.horizon, self.focal, 2.0, self.mood);
+        let (face_scale, luma_cap) = (self.mood.face_scale(), self.mood.luma_cap);
         let stars =
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;
@@ -755,6 +776,9 @@ impl Compose<'_> {
             }
             let cloud = &mut cloud[..end - start];
             clouds_row.fill(start, cloud);
+            if sun_row {
+                self.sun_through(cloud, start, sun_dy);
+            }
             // Segments start on a multiple of 8, so in groups of 8 pixels the dither threshold of
             // each lane is a constant, which lets the loop vectorise.
             // Terrain in front replaces sky and cloud; a multiply, not a branch, so the loop
@@ -772,12 +796,12 @@ impl Compose<'_> {
                     ocean[1] + (colour[1] * transmit + cg - ocean[1]) * cover,
                     ocean[2] + (colour[2] * transmit + cb - ocean[2]) * cover,
                 ];
-                let ground = terrain::unpack(packed);
+                let ground = terrain::unpack(packed, face_scale);
                 let on = terrain::coverage(packed);
                 let _ = depth;
                 let lit: [f32; 3] =
                     std::array::from_fn(|i| (sky[i] + (ground[i] - sky[i]) * on) * self.gain);
-                *pixel = dither_pixel(cap_luma(lit, LUMA_CAP), threshold);
+                *pixel = dither_pixel(cap_luma(lit, luma_cap), threshold);
             };
             let (depths, packs) = (&terrain_depth[start..end], &terrain_colour[start..end]);
             let out = &mut out[start..end];
@@ -831,10 +855,39 @@ impl Compose<'_> {
             }
             let r = r2.sqrt() / self.sun.radius;
             if r < 1.0 + 1.0 / self.sun.radius {
-                let (disc, cover) = SUN.disc(r, self.sun.radius);
+                let (disc, cover) = self.mood.sun_disc(r, self.sun.radius);
                 for (c, d) in c.iter_mut().zip(disc) {
                     *c += (d - *c) * cover;
                 }
+            }
+        }
+    }
+
+    /// Lets the sun's disc show through cloud: over the disc, cloud keeps at least
+    /// `SUN_THROUGH` of the light behind it, so the low band can cross the sun without burying
+    /// it.
+    fn sun_through(&self, cloud: &mut [[f32; 4]], start: usize, dy: f32) {
+        let radius = self.sun.radius;
+        if dy.abs() >= radius + 1.0 {
+            return;
+        }
+        let half = (radius * radius - dy * dy).max(0.0).sqrt() + 1.0;
+        let end = start + cloud.len();
+        let x0 = ((self.sun.x - half).max(start as f32) as usize).min(end);
+        let x1 = ((self.sun.x + half + 1.0).max(0.0) as usize).clamp(x0, end);
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - self.sun.x;
+            let r = (dx * dx + dy * dy).sqrt() / radius;
+            let (_, cover) = self.mood.sun_disc(r, radius);
+            let least = SUN_THROUGH * cover;
+            let c = &mut cloud[x - start];
+            if c[3] < least {
+                // Thin the cloud's own light by as much as its cover drops.
+                let keep = (1.0 - least) / (1.0 - c[3]).max(1e-6);
+                for v in &mut c[..3] {
+                    *v *= keep;
+                }
+                c[3] = least;
             }
         }
     }
@@ -868,13 +921,14 @@ impl Compose<'_> {
         terrain_colour: &[u32],
     ) {
         let thresholds: [f32; 8] = std::array::from_fn(|x| bayer_threshold(x, y));
+        let (face_scale, luma_cap) = (self.mood.face_scale(), self.mood.luma_cap);
         let finish = |pixel: &mut u32, threshold: f32, depth: u16, packed: u32| {
-            let ground = terrain::unpack(packed);
+            let ground = terrain::unpack(packed, face_scale);
             let on = terrain::coverage(packed);
             let _ = depth;
             let lit: [f32; 3] =
                 std::array::from_fn(|i| (colour[i] + (ground[i] - colour[i]) * on) * self.gain);
-            *pixel = dither_pixel(cap_luma(lit, LUMA_CAP), threshold);
+            *pixel = dither_pixel(cap_luma(lit, luma_cap), threshold);
         };
         let whole = out.len() / 8 * 8;
         for ((pixels, depths), packs) in out[..whole]
@@ -972,10 +1026,10 @@ mod tests {
             let time = f64::from(i) * 1.7;
             let view = View::provisional(time);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.stars, &view, horizon, time);
+            target.collect_stars(&scene.stars, &view, horizon, time, &NIGHT);
             for pixel in &target.star_pixels {
                 assert!(
-                    (pixel.y as f32 + 0.5) / horizon < sky::STAR_FADE.1 + 0.01,
+                    (pixel.y as f32 + 0.5) / horizon < NIGHT.star_fade.1 + 0.01,
                     "a star at row {} under a horizon at {horizon}",
                     pixel.y
                 );
@@ -1000,7 +1054,7 @@ mod tests {
             let mut target = Target::new(1920, 1080, scene.stars.len());
             let view = View::provisional(12.0);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.stars, &view, horizon, 12.0);
+            target.collect_stars(&scene.stars, &view, horizon, 12.0, &NIGHT);
             target.star_pixels.clone()
         };
         assert_eq!(collect(9), collect(9));

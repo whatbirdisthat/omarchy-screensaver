@@ -16,9 +16,10 @@ use std::{
 };
 
 use super::{
+    mood::{Mood, NIGHT},
     noise::Perlin,
     palette::hex,
-    sky::{SUN, gradient, smoothstep},
+    sky::{gradient, smoothstep},
     vector::{Band, End, ceil, floor, line},
 };
 
@@ -62,24 +63,9 @@ const PRAIRIE: (f32, f32) = (3800.0, 5000.0);
 const FOOTHILL: f32 = 180.0;
 const PEAK: f32 = 950.0;
 
-const LAND_DARK: u32 = 0x010201;
-const LAND_LIT: u32 = 0x172206;
 /// How far light wraps past a slope's edge-on angle to the sun, as a share of a right angle's
 /// cosine: flanks turned towards a low sun catch it even when they face away a little.
 const WRAP: f32 = 0.5;
-const OCEAN_DARK: u32 = 0x010406;
-const OCEAN_LIT: u32 = 0x031014;
-const HAZE: u32 = 0x22091a;
-const HAZE_STRENGTH: f32 = 0.25;
-const LAND_LINES: [(f32, u32); 5] = [
-    (0.0, 0x000402),
-    (0.30, 0x010b05),
-    (0.55, 0x03160a),
-    (0.80, 0x072914),
-    (1.0, 0x0f4524),
-];
-const OCEAN_LINES: [(f32, u32); 3] = [(0.0, 0x000303), (0.55, 0x02120f), (1.0, 0x063530)];
-const PULSE: u32 = 0x1a5c34;
 /// Lines fade out between these on-screen gaps to their neighbours, in canvas pixels.
 const THIN_GAP: (f32, f32) = (4.0, 10.0);
 const PULSE_STRENGTH: f32 = 0.5;
@@ -193,6 +179,8 @@ pub struct TerrainFrame {
     /// The tangent of the widest horizontal angle off the view centre the frame shows.
     pub wedge_tan: f32,
     pub impacts: [Option<Impact>; MAX_IMPACTS],
+    /// The palette and sun.
+    pub mood: &'static Mood,
 }
 
 /// The view wedge on the ground: the two half-planes inside the field of view, as normals on
@@ -270,6 +258,8 @@ pub struct LevelData {
     wedge: Wedge,
     /// Sub-pixel top edges only where a cell touches a crest.
     crest_only: bool,
+    /// The frame's palette and sun, for filling and drawing.
+    mood: &'static Mood,
 }
 
 impl LevelData {
@@ -295,6 +285,7 @@ impl LevelData {
             step: 1,
             wedge: Wedge::default(),
             crest_only: false,
+            mood: &NIGHT,
         }
     }
 
@@ -469,6 +460,7 @@ impl Terrain {
         let toward = if data.rows_major { along_k } else { along_i };
         data.step = if toward >= 0.0 { 1 } else { -1 };
         data.crest_only = self.crest_only;
+        data.mood = frame.mood;
         spans(&mut data);
         self.vertices(l, &mut data, frame);
     }
@@ -593,10 +585,10 @@ impl Terrain {
                 data.heights[hr * STORE + hc] = wave + (ground - wave) * land;
             }
         }
-        let light = SUN.light();
+        let light = frame.mood.sun.light();
         let last_level = l + 1 == LEVELS;
         let morph_range = (0.72 * data.half as f32, 0.9 * data.half as f32);
-        let sun_tan = (SUN.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
+        let sun_tan = (frame.mood.sun.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
         let inv_2s = 1.0 / (2.0 * s);
         let c = std::f32::consts::FRAC_1_SQRT_2;
         let (camera_col, camera_row) = data.camera;
@@ -681,7 +673,7 @@ impl Terrain {
                         let toward = (-off * off).exp();
                         let shimmer =
                             0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
-                        bright += 0.3 * toward * shimmer * (1.0 - land);
+                        bright += frame.mood.glint * toward * shimmer * (1.0 - land);
                     }
                 }
                 let lift = frame
@@ -813,18 +805,15 @@ fn spans(data: &mut LevelData) {
     }
 }
 /// The relief of a flat sea under the sun.
-fn flat_relief() -> f32 {
-    let shade = (SUN.light()[1].max(0.0) * 6.0).min(1.0);
+fn flat_relief(mood: &Mood) -> f32 {
+    let shade = (mood.sun.light()[1].max(0.0) * 6.0).min(1.0);
     shade * shade.sqrt()
 }
 
 /// How much haze lies over ground at `distance` metres along the view.
-fn haze(distance: f32) -> f32 {
-    HAZE_STRENGTH * (1.0 - (-distance / 7000.0).exp())
+fn haze(distance: f32, mood: &Mood) -> f32 {
+    mood.haze_strength * (1.0 - (-distance / 7000.0).exp())
 }
-
-/// The most of a pixel the dissolved grid's sheen covers.
-const SHEEN: f32 = 0.35;
 
 /// Line brightness at `distance` metres along the view, before glints and fading.
 fn line_bright(distance: f32, shade: f32) -> f32 {
@@ -837,9 +826,9 @@ fn line_bright(distance: f32, shade: f32) -> f32 {
 /// than the canvas with focal length `focal`: a flat sea face at the distance the row looks
 /// to, under the average ink of the grid lines that thinning took away there. Far off, the
 /// grid's two families run nearly level, closer together on screen than lines are drawn.
-pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32) -> [f32; 3] {
+pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32, mood: &Mood) -> [f32; 3] {
     let distance = focal * CAMERA_HEIGHT / (y - horizon).max(1e-3);
-    let base = face_colour(flat_relief(), 0.0, haze(distance));
+    let base = face_colour(flat_relief(mood), 0.0, haze(distance, mood), mood);
     // The level whose square reaches this far along the view's diagonal, and its spacing.
     let reach = f64::from(distance) * FRAC_1_SQRT_2;
     let spacing = (0..LEVELS)
@@ -851,22 +840,25 @@ pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32) -> [f32; 
     let gap = focal * canvas_scale * CAMERA_HEIGHT * spacing * std::f32::consts::SQRT_2
         / (distance * distance);
     let removed = 1.0 - smoothstep(THIN_GAP.0, THIN_GAP.1, gap);
-    let ink = (2.0 / gap.max(1e-3)).min(SHEEN) * removed;
-    let flat_shade = (SUN.light()[1].max(0.0) * 6.0).min(1.0);
-    let line = line_colour(line_bright(distance, flat_shade), 0.0, 0.0);
+    let ink = (2.0 / gap.max(1e-3)).min(mood.sheen) * removed;
+    let flat_shade = (mood.sun.light()[1].max(0.0) * 6.0).min(1.0);
+    let line = line_colour(line_bright(distance, flat_shade), 0.0, 0.0, mood);
     std::array::from_fn(|i| base[i] + (line[i] - base[i]) * ink)
 }
 
 /// A filled face's colour as sRGB values: dark, lit in relief by the sun, hazed with distance.
 /// `relief` is the shade curved by [`Vertex::relief`], `haze` from [`haze`].
-pub fn face_colour(relief: f32, land: f32, haze: f32) -> [f32; 3] {
+pub fn face_colour(relief: f32, land: f32, haze: f32, mood: &Mood) -> [f32; 3] {
     let lift = relief;
     let mix = |dark: u32, lit: u32| -> [f32; 3] {
         let (a, b) = (hex(dark), hex(lit));
         std::array::from_fn(|i| a[i] + (b[i] - a[i]) * lift)
     };
-    let (sea, ground) = (mix(OCEAN_DARK, OCEAN_LIT), mix(LAND_DARK, LAND_LIT));
-    let haze_colour = hex(HAZE);
+    let (sea, ground) = (
+        mix(mood.ocean_dark, mood.ocean_lit),
+        mix(mood.land_dark, mood.land_lit),
+    );
+    let haze_colour = hex(mood.haze);
     std::array::from_fn(|i| {
         let c = sea[i] + (ground[i] - sea[i]) * land;
         c + (haze_colour[i] - c) * haze
@@ -874,12 +866,12 @@ pub fn face_colour(relief: f32, land: f32, haze: f32) -> [f32; 3] {
 }
 
 /// A wireframe line's colour as sRGB values at brightness `bright`.
-pub fn line_colour(bright: f32, land: f32, lift: f32) -> [f32; 3] {
+pub fn line_colour(bright: f32, land: f32, lift: f32, mood: &Mood) -> [f32; 3] {
     let (sea, ground) = (
-        gradient(&OCEAN_LINES, bright),
-        gradient(&LAND_LINES, bright),
+        gradient(mood.ocean_lines, bright),
+        gradient(mood.land_lines, bright),
     );
-    let pulse = hex(PULSE);
+    let pulse = hex(mood.pulse);
     let k = (lift * PULSE_STRENGTH).clamp(0.0, PULSE_STRENGTH);
     std::array::from_fn(|i| {
         let c = sea[i] + (ground[i] - sea[i]) * land;
@@ -889,17 +881,18 @@ pub fn line_colour(bright: f32, land: f32, lift: f32) -> [f32; 3] {
 
 /// A face colour packed for the half-resolution terrain buffer: sRGB values times 8 in the
 /// low three bytes, so dark shades keep eighth-of-a-step precision until the dither.
-pub fn pack(colour: [f32; 3]) -> u32 {
+pub fn pack(colour: [f32; 3], scale: f32) -> u32 {
     // Adding a half and truncating rounds these non-negative values without a libm call.
-    let q = |c: f32| (c * 8.0 + 0.5).clamp(0.0, 255.0) as u32;
+    let q = |c: f32| (c * scale + 0.5).clamp(0.0, 255.0) as u32;
     q(colour[0]) << 16 | q(colour[1]) << 8 | q(colour[2])
 }
 
-pub fn unpack(packed: u32) -> [f32; 3] {
+pub fn unpack(packed: u32, scale: f32) -> [f32; 3] {
+    let inv = 1.0 / scale;
     [
-        ((packed >> 16) & 0xff) as f32 / 8.0,
-        ((packed >> 8) & 0xff) as f32 / 8.0,
-        (packed & 0xff) as f32 / 8.0,
+        ((packed >> 16) & 0xff) as f32 * inv,
+        ((packed >> 8) & 0xff) as f32 * inv,
+        (packed & 0xff) as f32 * inv,
     ]
 }
 
@@ -973,11 +966,16 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
         return;
     }
     let avg = |f: fn(&Vertex) -> f32| q.iter().map(|v| f(v)).sum::<f32>() / 4.0;
-    let colour = pack(face_colour(
-        avg(|v| v.relief),
-        avg(|v| v.land),
-        haze(avg(|v| v.depth)),
-    ));
+    let mood = data.mood;
+    let colour = pack(
+        face_colour(
+            avg(|v| v.relief),
+            avg(|v| v.land),
+            haze(avg(|v| v.depth), mood),
+            mood,
+        ),
+        mood.face_scale(),
+    );
     let code = depth_code(avg(|v| v.depth));
     let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
     let edges = !data.crest_only || q.iter().any(|v| v.crest);
@@ -1282,6 +1280,7 @@ pub fn draw_lines(
     let hidden = |x: f32, y: f32, d: f32| {
         (0.0..width).contains(&x) && rows.contains(&y) && !visible(x as usize, y as usize, d)
     };
+    let mood = levels.first().map_or(&NIGHT, |data| data.mood);
     let segment = |band: &mut Band, a: &Vertex, b: &Vertex, fade: f32| {
         if !a.visible || !b.visible || fade <= 0.0 {
             return;
@@ -1312,7 +1311,7 @@ pub fn draw_lines(
             x: v.sx,
             y: v.sy,
             depth: v.depth,
-            colour: line_colour(bright, v.land, v.lift).map(|c| c * gain),
+            colour: line_colour(bright, v.land, v.lift, mood).map(|c| c * gain),
         };
         line(band, end(a, ba), end(b, bb), &visible);
     };
@@ -1364,6 +1363,7 @@ mod tests {
             cos_pitch: 1.0,
             wedge_tan: 960.0 / 1371.0,
             impacts: [None; MAX_IMPACTS],
+            mood: &NIGHT,
         }
     }
 
@@ -1804,31 +1804,76 @@ mod tests {
         use crate::skyfall::palette::luma;
         // Half-resolution rows from just under the horizon to the bottom of a 1080p frame.
         let (horizon, focal) = (378.0f32, 685.5f32);
-        let lumas: Vec<f32> = (0..160)
-            .map(|y| luma(sea_colour(horizon + 0.5 + y as f32, horizon, focal, 2.0)))
-            .collect();
-        let brightest = lumas.iter().copied().fold(0.0f32, f32::max);
-        assert!(brightest < 0.12, "sheen luma {brightest}");
-        // Brighter where the grid has dissolved than right under the ship.
-        assert!(lumas[8] > lumas[150], "{} vs {}", lumas[8], lumas[150]);
-        // Right under the horizon each row spans thousands of metres; below, no steps.
-        for (y, pair) in lumas.windows(2).enumerate().skip(3) {
-            assert!((pair[1] - pair[0]).abs() < 0.004, "row {y}: {:?}", pair);
+        for mood in crate::skyfall::mood::MOODS {
+            let lumas: Vec<f32> = (0..160)
+                .map(|y| {
+                    luma(sea_colour(
+                        horizon + 0.5 + y as f32,
+                        horizon,
+                        focal,
+                        2.0,
+                        mood,
+                    ))
+                })
+                .collect();
+            let brightest = lumas.iter().copied().fold(0.0f32, f32::max);
+            assert!(
+                brightest < mood.luma_cap * 0.6,
+                "{} sheen luma {brightest}",
+                mood.name
+            );
+            // Right under the horizon each row spans kilometres; below, no steps.
+            for (y, pair) in lumas.windows(2).enumerate().skip(5) {
+                assert!(
+                    (pair[1] - pair[0]).abs() < (0.015 * pair[0]).max(0.004),
+                    "{} row {y}: {pair:?}",
+                    mood.name
+                );
+            }
         }
+        // At night the dissolved grid is brighter than the sea right under the ship.
+        let night: Vec<f32> = [8.0f32, 150.0]
+            .map(|y| luma(sea_colour(horizon + 0.5 + y, horizon, focal, 2.0, &NIGHT)))
+            .to_vec();
+        assert!(night[0] > night[1], "{night:?}");
+        assert!(night[0] < 0.12, "{night:?}");
     }
 
     #[test]
     fn faces_and_lines_stay_dark() {
         use crate::skyfall::palette::luma;
-        for shade in [0.0, 0.5, 1.0] {
+        // Faces stay well under each mood's sky, lines under its cap, and every face fits
+        // its packing scale.
+        for mood in crate::skyfall::mood::MOODS {
+            let face_limit = mood.luma_cap * 0.75;
+            let scale = mood.face_scale();
+            for shade in [0.0, 0.5, 1.0] {
+                for land in [0.0, 1.0] {
+                    for haze in [0.0, mood.haze_strength] {
+                        let face = face_colour(shade, land, haze, mood);
+                        assert!(luma(face) < face_limit, "{} face {face:?}", mood.name);
+                        assert!(face.iter().all(|&c| c * scale <= 255.5), "{}", mood.name);
+                    }
+                }
+            }
+            // Lines are drawn over the capped scene, so they hold to the cap themselves.
             for land in [0.0, 1.0] {
-                assert!(luma(face_colour(shade, land, 0.0)) < 0.12);
-                assert!(luma(face_colour(shade, land, HAZE_STRENGTH)) < 0.12);
+                for lift in [0.0, 1.0] {
+                    let line = luma(line_colour(1.0, land, lift, mood));
+                    assert!(
+                        line <= mood.luma_cap,
+                        "{} line {line} on land {land}",
+                        mood.name
+                    );
+                }
             }
         }
-        assert!(luma(line_colour(1.0, 1.0, 0.0)) < 0.25);
-        assert!(luma(line_colour(1.0, 1.0, 1.0)) < 0.35);
-        assert_eq!(unpack(pack([3.125, 0.5, 31.0])), [3.125, 0.5, 31.0]);
+        // Night keeps quarter-step precision or finer until the dither.
+        assert!(NIGHT.face_scale() >= 4.0);
+        assert_eq!(
+            unpack(pack([3.125, 0.5, 31.0], 8.0), 8.0),
+            [3.125, 0.5, 31.0]
+        );
     }
 
     #[test]
