@@ -76,6 +76,7 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     let size = options.size;
     let mut animation = Animation::new(input, options, cols, rows)?;
     impact_from_env(&mut animation, frame_count);
+    look_from_env(&mut animation);
     if animation.is_scene() {
         return run_headless_scene(animation, frame_count, size);
     }
@@ -168,6 +169,30 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
     let avg = times.iter().copied().map(ms).sum::<f64>() / times.len() as f64;
     let p99 = times[(times.len() * 99).div_ceil(100) - 1];
     (avg, ms(p99))
+}
+
+/// `SKYFALL_LOOK=yaw,elevation,until`: a development hook until meteors draw the eye, turning
+/// it from the start of a headless run to `yaw` degrees off the ship's heading and `elevation`
+/// degrees up, held until `until` seconds, so a profile or dump shows a gaze move.
+fn look_from_env(animation: &mut Animation) {
+    let Some(spec) = env::var_os("SKYFALL_LOOK") else {
+        return;
+    };
+    let parts: Vec<f64> = spec
+        .to_string_lossy()
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    let (Some(scene), &[yaw, elevation, until]) = (animation.scene_mut(), &parts[..]) else {
+        eprintln!("SKYFALL_LOOK wants yaw,elevation,until");
+        return;
+    };
+    let heading = skyfall::terrain::ship_heading(scene.time());
+    scene.look(
+        (heading + yaw.to_radians()) as f32,
+        elevation.to_radians() as f32,
+        until,
+    );
 }
 
 /// `SKYFALL_IMPACT=x,ahead,age`: a development hook until meteors land, a skyfall impact `x`

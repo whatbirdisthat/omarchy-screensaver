@@ -340,6 +340,37 @@ impl CloudFrame {
     }
 }
 
+/// Moves a `width`-wide buffer's contents `dx` pixels right and `dy` down; what comes into
+/// view at an edge repeats the old edge until its row is next redrawn.
+pub fn scroll(buffer: &mut [[f32; 4]], width: usize, dx: i32, dy: i32) {
+    let height = buffer.len() / width.max(1);
+    if dx == 0 && dy == 0 || width == 0 {
+        return;
+    }
+    let (adx, ady) = (dx.unsigned_abs() as usize, dy.unsigned_abs() as usize);
+    if adx >= width || ady >= height {
+        return;
+    }
+    if dy > 0 {
+        buffer.copy_within(..(height - ady) * width, ady * width);
+    } else if dy < 0 {
+        buffer.copy_within(ady * width.., 0);
+    }
+    if dx != 0 {
+        for row in buffer.chunks_exact_mut(width) {
+            if dx > 0 {
+                row.copy_within(..width - adx, adx);
+                let edge = row[adx];
+                row[..adx].fill(edge);
+            } else {
+                row.copy_within(adx.., 0);
+                let edge = row[width - adx - 1];
+                row[width - adx..].fill(edge);
+            }
+        }
+    }
+}
+
 /// Clouds change by a fraction of a quarter pixel per frame, so each frame may redraw only
 /// every Nth row and leave the others up to N - 1 frames old.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -874,6 +905,31 @@ mod tests {
         let a = texture.sample_lod(1.3, 10.25, 77.5);
         let b = texture.sample_lod(1.3, 10.25 + FIELD as f32, 77.5 - FIELD as f32);
         assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-4));
+    }
+
+    #[test]
+    fn scrolling_moves_the_buffer_and_repeats_its_edges() {
+        let (w, h) = (5usize, 4usize);
+        let cell = |x: usize, y: usize| [x as f32, y as f32, 0.0, 1.0];
+        let fresh = || (0..w * h).map(|i| cell(i % w, i / w)).collect::<Vec<_>>();
+        // Two right, one down: each pixel shows what was up and to the left of it.
+        let mut b = fresh();
+        scroll(&mut b, w, 2, 1);
+        assert_eq!(b[3 * w + 4], cell(2, 2));
+        assert_eq!(b[w + 2], cell(0, 0));
+        // Columns that came in repeat the old edge.
+        assert_eq!(b[w], b[w + 2]);
+        // One left, two up.
+        let mut b = fresh();
+        scroll(&mut b, w, -1, -2);
+        assert_eq!(b[0], cell(1, 2));
+        assert_eq!(b[w + 3], cell(4, 3));
+        assert_eq!(b[w + 4], b[w + 3]);
+        // No move, or a move past the edge, leaves it alone.
+        let mut b = fresh();
+        scroll(&mut b, w, 0, 0);
+        scroll(&mut b, w, 9, 0);
+        assert_eq!(b, fresh());
     }
 
     #[test]
