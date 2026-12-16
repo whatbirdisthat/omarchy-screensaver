@@ -34,7 +34,7 @@ use self::{
     fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows},
     palette::{LUMA_CAP, bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
-    sky::{OCEAN, SKY, STAR_LAYERS, SUN, Star, gradient, halo_at, halo_table, twinkle},
+    sky::{SKY, STAR_LAYERS, SUN, Star, gradient, halo_at, halo_table, twinkle},
     terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
 };
@@ -221,8 +221,11 @@ impl Scene {
         let terrain_store = &self.terrain;
         let full = Projector::new(&view, width, height);
         let (sin_yaw, cos_yaw) = view.yaw.sin_cos();
+        let (camera_x, camera_z) = terrain::ship_position(time);
         let terrain_frame = TerrainFrame {
-            camera_z: terrain::SPEED * time,
+            camera_x,
+            camera_z,
+            camera_height: terrain::CAMERA_HEIGHT,
             time,
             sin_yaw,
             cos_yaw,
@@ -237,7 +240,7 @@ impl Scene {
         let sun = sun_spot(&projector);
 
         let started = Instant::now();
-        sky_rows(&mut target.rows, projector.horizon);
+        sky_rows(&mut target.rows, projector.horizon, projector.focal);
         sample[Stage::Gradient as usize] = ms(started);
         let started = Instant::now();
         target.collect_stars(stars, &view, projector.horizon, time);
@@ -282,6 +285,7 @@ impl Scene {
             halo,
             sun,
             horizon: projector.horizon,
+            focal: projector.focal,
             gain,
         };
         // One scope for the frame. Each band draws its share of cloud rows, cut by cost, into
@@ -609,14 +613,13 @@ impl StarView {
 }
 
 /// Every half-resolution row's base colour: sky down to the horizon, ocean below it.
-fn sky_rows(rows: &mut [[f32; 3]], horizon: f32) {
-    let height = rows.len() as f32;
+fn sky_rows(rows: &mut [[f32; 3]], horizon: f32, focal: f32) {
     for (y, colour) in rows.iter_mut().enumerate() {
         let yc = y as f32 + 0.5;
         *colour = if (y as f32) < horizon {
             gradient(&SKY, yc / horizon)
         } else {
-            ocean_at(yc, horizon, height)
+            terrain::sea_colour(yc, horizon, focal)
         };
     }
 }
@@ -630,14 +633,6 @@ fn cloud_rows(frames_drawn: u64) -> Rows {
             of: CLOUD_PHASES,
         },
     }
-}
-
-/// The placeholder ocean's colour at row centre `yc`, from the horizon down.
-fn ocean_at(yc: f32, horizon: f32, height: f32) -> [f32; 3] {
-    gradient(
-        &OCEAN,
-        ((yc - horizon) / (height - horizon).max(1.0)).max(0.0),
-    )
 }
 
 /// How much of scenery row `y` lies above the horizon, 0 to 1: the boundary row is drawn as
@@ -697,6 +692,8 @@ struct Compose<'a> {
     halo: &'a [[f32; 3]],
     sun: SunSpot,
     horizon: f32,
+    /// The scenery's focal length, for the sea's distance at each row.
+    focal: f32,
     gain: f32,
 }
 
@@ -716,7 +713,7 @@ impl Compose<'_> {
             self.finish_ground(out, y, base, terrain_depth, terrain_colour);
             return;
         }
-        let ocean = ocean_at(yc, self.horizon, self.rows.len() as f32);
+        let ocean = terrain::sea_colour(yc, self.horizon, self.focal);
         let stars =
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;

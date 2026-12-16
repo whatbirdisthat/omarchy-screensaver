@@ -171,8 +171,9 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
 }
 
 /// `SKYFALL_IMPACT=x,ahead,age`: a development hook until meteors land, a skyfall impact `x`
-/// metres across and `ahead` metres in front of where the camera is on the last frame, `age`
-/// seconds before it, so a headless dump shows the shockwave through the wireframe.
+/// metres right of and `ahead` metres beyond where the ship is on the last frame, along the
+/// world's axes (the view's resting direction is ahead), `age` seconds before it, so a
+/// headless dump shows the shockwave through the wireframe.
 fn impact_from_env(animation: &mut Animation, frame_count: usize) {
     let Some(spec) = env::var_os("SKYFALL_IMPACT") else {
         return;
@@ -187,9 +188,10 @@ fn impact_from_env(animation: &mut Animation, frame_count: usize) {
         return;
     };
     let last = frame_count as f64 / f64::from(omarchy_launch_screensaver::engine::FRAME_RATE);
+    let (ship_x, ship_z) = skyfall::terrain::ship_position(last);
     scene.add_impact(skyfall::terrain::Impact {
-        x: x as f32,
-        z: skyfall::terrain::SPEED * last + ahead,
+        x: ship_x + x,
+        z: ship_z + ahead,
         time: last - age,
     });
 }

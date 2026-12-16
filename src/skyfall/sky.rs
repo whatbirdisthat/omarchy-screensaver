@@ -19,10 +19,6 @@ pub const SKY: [(f32, u32); 8] = [
     (0.975, 0x4a1a0c),
     (1.0, 0x5c220a),
 ];
-/// The sea from the horizon (0) to the bottom of the frame (1), as sRGB, where no terrain
-/// face covers it: at the horizon, the far ocean faces' hazed colour, so the sliver beyond the
-/// last terrain row meets them without a seam.
-pub const OCEAN: [(f32, u32); 2] = [(0.0, 0x090511), (1.0, 0x04080a)];
 
 /// `stops` sampled at `at`, interpolated in sRGB as a CSS gradient is.
 pub fn gradient(stops: &[(f32, u32)], at: f32) -> [f32; 3] {

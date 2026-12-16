@@ -45,3 +45,19 @@ The default x86-64 target has no SSE4.1, so `f32::floor`, `round`, `trunc` and `
 A `std::thread::scope` allocates even when it spawns nothing, and each spawn allocates, so a frame uses one scope (cloud bands, a barrier, then compose bands under shared locks), and a single-band frame uses none. `tests/alloc.rs` holds steady frames to zero allocations on one thread. Waking the scoped threads each frame is the p99 tail: about 1.6 ms on the i5-2400S.
 
 Clouds redraw one row in four each frame. The staleness this leaves came mostly from the domain warp's drift, then the camera's pitch near the horizon, and least from the wind. This was measured by comparing a frame drawn interlaced at a 60 Hz present rate with a fresh scene drawing every row at the same moment. Measure it again that way before changing any cloud speed or the phase count.
+
+## skyfall: what the terrain costs
+
+From a low eye, far ground cells are slivers a fraction of a pixel tall, so a clipmap sized by
+lateral detail puts most of its cells where nobody can see their shape. Per-cell overhead,
+not pixels, is the fill's cost: give the levels near the ship a small reach.
+
+Measure a knockout before keeping a change. Filling the open sea changed the frame by at most
+3 levels in 255, yet it was a third of the fill, so compose paints the sea with a flat sea
+face's colour instead. Sub-pixel top edges were half of what was left. Precomputed edge slopes,
+the occlusion line skipping whole grid rows, and culling lines behind ridges each bought little.
+
+The front-to-back test compares depth codes with a painter's reference, scored from the
+painter's side, so holes count. Colours blend at sub-pixel edges by design and cannot match.
+A view must put land where rays cross several cells of a walked line, or the order within a
+line goes untested.

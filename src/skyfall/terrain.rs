@@ -1,15 +1,19 @@
-//! The ground: an ocean in front, a coast, mountains behind it and prairie beyond, flown over
-//! at a calm speed. Faces are filled darkly at half resolution, lit by the sun, and a bottle
-//! green wireframe is drawn over them at full resolution.
+//! The ground, seen from a ship's bridge: the sea all round, and a coast to starboard with
+//! foothills, mountains and prairie behind them. Faces are filled darkly at half resolution,
+//! lit by the sun, and a bottle green wireframe is drawn over them at full resolution.
 //!
-//! The zones sit at fixed distances ahead of the camera, a treadmill the ground scrolls
-//! through, so the mountains always stay in the background. The grid is world-fixed, so its
-//! lines flow with the ground rather than swimming over it. It is eight nested levels, each a
-//! ring of rows twice as far apart as the one before and covering twice the distance. Rows are
-//! made once, when they come into range; near each level's far edge its in-between vertices
-//! morph onto the next level's, so the levels meet without seams or popping.
+//! Everything is world-fixed: the ship sails along the coast and the land slides past with
+//! true parallax. The grid is a geometry clipmap, `LEVELS` nested squares centred on the
+//! ship, each with twice the spacing of the one inside it. It is turned 45 degrees from the
+//! view's resting direction, so neither family of lines converges on screen. Each level keeps
+//! its ground in a toroidal store, made once as squares come into range. Near each level's
+//! outer edge its in-between vertices morph onto the next level's, so the levels meet without
+//! seams or popping. Each frame works out only the part of each level inside the view wedge.
 
-use std::sync::RwLock;
+use std::{
+    f64::consts::{FRAC_1_SQRT_2, PI, TAU},
+    sync::RwLock,
+};
 
 use super::{
     noise::Perlin,
@@ -18,27 +22,51 @@ use super::{
     vector::{Band, End, ceil, floor, line},
 };
 
-/// Eye height over the sea, and flying speed, in metres and metres a second.
-pub const CAMERA_HEIGHT: f32 = 40.0;
-pub const SPEED: f64 = 30.0;
-pub const LEVELS: usize = 8;
-/// Columns per level; column `j` sits at `(j - HALF) * spacing` across the view.
-const COLS: usize = 113;
-const HALF: i64 = 56;
-/// Rows a level's ring holds: its drawn rows plus one either side for normals and morphs.
-const RING: usize = 26;
-const NEAR: f64 = 128.0;
-const SPACING: f64 = 8.0;
+/// Eye height over the sea on the ship's bridge, in metres, and the ship's speed in metres a
+/// second.
+pub const CAMERA_HEIGHT: f32 = 30.0;
+pub const SPEED: f64 = 10.0;
+pub const LEVELS: usize = 5;
+/// How many cells each level reaches either way from its centre. The sea levels near the
+/// ship are small, since a low eye sees their far cells as slivers; level 2, at 64 metres,
+/// holds the mountains. `SIDE` and `STORE` are the largest level's, as array strides.
+const HALVES: [i64; LEVELS] = [64, 64, 96, 128, 128];
+const MAX_HALF: i64 = 128;
+const SIDE: usize = 2 * MAX_HALF as usize + 1;
+/// The store and the heights keep one more vertex all round, for normals and morphs.
+const STORE: usize = SIDE + 2;
+const SPACING: f64 = 16.0;
+/// A row or column with no visible vertex: it spans no canvas rows.
+const EMPTY_Y: (f32, f32) = (f32::MAX, f32::MIN);
+/// How far the worked-out wedge reaches past the field of view: an angle in radians, and
+/// vertices either side.
+const WEDGE_MARGIN: f64 = 0.05;
+const INDEX_MARGIN: i64 = 2;
 
-/// Zone edges, in metres ahead of the camera.
-const COAST: (f32, f32) = (1100.0, 1500.0);
-const MOUNTAINS_IN: (f32, f32) = (2500.0, 3500.0);
-const MOUNTAINS_OUT: (f32, f32) = (6000.0, 8000.0);
-const PRAIRIE: (f32, f32) = (6500.0, 9000.0);
-const PEAK: f32 = 420.0;
+/// The ship's course as a world azimuth: the view rests 50 degrees to port of it, towards the
+/// coast. The ranges then stand left of the low sun, so their sun-facing flanks turn partly
+/// towards the ship, and the sun sets over open sea.
+const HEADING: f64 = 50.0 * PI / 180.0;
+/// Which side the coast lies: -1 to port, 1 to starboard.
+const COAST_SIDE: f64 = -1.0;
+/// How far off the course line the coast lies, before it meanders.
+const COAST_OFFSET: f64 = 2400.0;
+/// The ship follows this share of the coast's meander: gentle course corrections.
+const SHIP_FOLLOWS: f64 = 0.45;
+/// Zone edges, in metres inland from the shore.
+const FOOTHILLS_IN: (f32, f32) = (0.0, 700.0);
+const FOOTHILLS_OUT: (f32, f32) = (2500.0, 3500.0);
+const MOUNTAINS_IN: (f32, f32) = (700.0, 1600.0);
+const MOUNTAINS_OUT: (f32, f32) = (4300.0, 5400.0);
+const PRAIRIE: (f32, f32) = (3800.0, 5000.0);
+const FOOTHILL: f32 = 180.0;
+const PEAK: f32 = 950.0;
 
 const LAND_DARK: u32 = 0x010201;
-const LAND_LIT: u32 = 0x121a08;
+const LAND_LIT: u32 = 0x172206;
+/// How far light wraps past a slope's edge-on angle to the sun, as a share of a right angle's
+/// cosine: flanks turned towards a low sun catch it even when they face away a little.
+const WRAP: f32 = 0.5;
 const OCEAN_DARK: u32 = 0x010406;
 const OCEAN_LIT: u32 = 0x031014;
 const HAZE: u32 = 0x22091a;
@@ -52,44 +80,71 @@ const LAND_LINES: [(f32, u32); 5] = [
 ];
 const OCEAN_LINES: [(f32, u32); 3] = [(0.0, 0x000303), (0.55, 0x02120f), (1.0, 0x063530)];
 const PULSE: u32 = 0x1a5c34;
+/// The finest level's in-between sea lines fade out between these distances, in metres: the
+/// sea grid is 16 metres near the ship and 32 beyond, as on the next level.
+const SEA_THIN: (f32, f32) = (250.0, 400.0);
 /// Lines fade out between these on-screen gaps to their neighbours, in canvas pixels.
 const THIN_GAP: (f32, f32) = (4.0, 10.0);
 const PULSE_STRENGTH: f32 = 0.5;
 /// A shockwave's ring speed, width and life, in metres, metres and seconds.
-const SHOCK_SPEED: f32 = 350.0;
-const SHOCK_WIDTH: f32 = 90.0;
+const SHOCK_SPEED: f32 = 1400.0;
+const SHOCK_WIDTH: f32 = 220.0;
 const SHOCK_LIFE: f32 = 6.0;
 pub const MAX_IMPACTS: usize = 4;
 
-/// Each level's spacing, and the distances its rows cover.
-fn level(l: usize) -> (f64, f64, f64) {
-    let scale = (1u64 << l) as f64;
-    (SPACING * scale, NEAR * scale, 2.0 * NEAR * scale)
-}
-
-/// A meteor strike on the prairie, for the shockwave through the wireframe.
+/// A meteor strike, for the shockwave through the wireframe, at a world position in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Impact {
-    pub x: f32,
-    /// World distance along the flight, in metres.
+    pub x: f64,
     pub z: f64,
     pub time: f64,
 }
 
 /// How much a shockwave lifts line brightness at world point (x, z) at `time`: a ring
 /// spreading from the impact and fading over its life.
-pub fn shock_lift(impact: &Impact, time: f64, x: f32, z: f64) -> f32 {
+pub fn shock_lift(impact: &Impact, time: f64, x: f64, z: f64) -> f32 {
     let age = (time - impact.time) as f32;
     if !(0.0..SHOCK_LIFE).contains(&age) {
         return 0.0;
     }
-    let dz = (z - impact.z) as f32;
-    let dist = ((x - impact.x).powi(2) + dz * dz).sqrt();
+    let (dx, dz) = ((x - impact.x) as f32, (z - impact.z) as f32);
+    let dist = (dx * dx + dz * dz).sqrt();
     let off = (dist - SHOCK_SPEED * age) / SHOCK_WIDTH;
     if off.abs() > 3.0 {
         return 0.0;
     }
     (-off * off).exp() * (1.0 - age / SHOCK_LIFE)
+}
+
+/// The coast's slow meander, in metres to starboard, at `u` metres along the course.
+fn meander(u: f64) -> f64 {
+    450.0 * (u * TAU / 23_000.0 + 1.3).sin() + 250.0 * (u * TAU / 9_100.0 + 0.4).sin()
+}
+
+/// A world point as metres along the course and to starboard of its line.
+fn course_frame(x: f64, z: f64) -> (f64, f64) {
+    let (s, c) = HEADING.sin_cos();
+    (x * s + z * c, x * c - z * s)
+}
+
+/// Where the ship is at `time`, in world metres (x, z).
+pub fn ship_position(time: f64) -> (f64, f64) {
+    let u = SPEED * time;
+    let v = COAST_SIDE * SHIP_FOLLOWS * meander(u);
+    let (s, c) = HEADING.sin_cos();
+    (u * s + v * c, u * c - v * s)
+}
+
+/// A world point in grid cells of `spacing` along the grid's axes. Vertex (i, k) sits at
+/// world (x, z) = spacing / √2 * (i + k, k - i).
+fn grid_position(x: f64, z: f64, spacing: f64) -> (f64, f64) {
+    let scale = FRAC_1_SQRT_2 / spacing;
+    ((x - z) * scale, (x + z) * scale)
+}
+
+/// The nearest even grid index, so a level's centre is always on the next level's grid.
+fn snap_even(g: f64) -> i64 {
+    2 * (g * 0.5).round() as i64
 }
 
 /// One grid vertex this frame.
@@ -110,8 +165,8 @@ pub struct Vertex {
     pub morph: f32,
     /// Shockwave brightness lift.
     pub lift: f32,
-    /// How much the lines through this vertex along its row, and down its column, show:
-    /// they thin out where neighbouring lines crowd closer than a few pixels on screen.
+    /// How much the lines through this vertex along `i`, and along `k`, show: they thin out
+    /// where the neighbouring parallel line comes within a few pixels on screen.
     pub thin_row: f32,
     pub thin_col: f32,
     /// The face shading curve and the haze, worked out here once rather than per face.
@@ -123,7 +178,10 @@ pub struct Vertex {
 /// What a frame's terrain needs from the scene.
 #[derive(Clone, Copy, Debug)]
 pub struct TerrainFrame {
+    /// The eye's world position, in metres, and its height over the sea.
+    pub camera_x: f64,
     pub camera_z: f64,
+    pub camera_height: f32,
     pub time: f64,
     pub sin_yaw: f32,
     pub cos_yaw: f32,
@@ -134,40 +192,191 @@ pub struct TerrainFrame {
     pub impacts: [Option<Impact>; MAX_IMPACTS],
 }
 
-/// One level's ring of rows and this frame's vertices.
+/// The view wedge on the ground: the two half-planes inside the field of view, as normals on
+/// world offsets from the camera.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wedge {
+    normals: [[f64; 2]; 2],
+    camera: (f64, f64),
+    /// A level's spacing over √2: world metres per grid index along x and z.
+    scale: f64,
+}
+
+impl Wedge {
+    /// The world indices inside the wedge along one grid axis, the other held at `fixed`:
+    /// along `i` at row `k = fixed`, or along `k` at column `i = fixed`. Inclusive; empty
+    /// when `lo > hi`.
+    fn span(&self, fixed: i64, along_i: bool) -> (i64, i64) {
+        let f = fixed as f64 * self.scale;
+        let (start, step) = if along_i {
+            (
+                [f - self.camera.0, f - self.camera.1],
+                [self.scale, -self.scale],
+            )
+        } else {
+            (
+                [f - self.camera.0, -f - self.camera.1],
+                [self.scale, self.scale],
+            )
+        };
+        let (mut lo, mut hi) = (i64::MIN / 4, i64::MAX / 4);
+        for n in self.normals {
+            let a = n[0] * step[0] + n[1] * step[1];
+            let b = -(n[0] * start[0] + n[1] * start[1]);
+            if a > 1e-12 {
+                lo = lo.max((b / a).ceil() as i64);
+            } else if a < -1e-12 {
+                hi = hi.min((b / a).floor() as i64);
+            } else if b > 0.0 {
+                return (1, 0);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// One level's store of ground and this frame's vertices.
 pub struct LevelData {
-    /// Per ring slot and column: mountain, prairie and coast noise.
-    base: Vec<[f32; 3]>,
-    /// Absolute rows `generated.0..generated.1` are in the ring.
-    generated: (i64, i64),
-    /// This frame's drawn rows, `first..=last`, and their vertices row by row.
-    pub first: i64,
-    pub last: i64,
+    spacing: f64,
+    /// How many cells the level reaches either way, its vertices a side, and its store's side.
+    half: i64,
+    side: usize,
+    store_size: usize,
+    /// The world grid index of local vertex (0, 0): the level's centre less `half` each way.
+    origin: (i64, i64),
+    /// The finer level's square in this level's world grid indices, inclusive, as
+    /// `[i_lo, i_hi, k_lo, k_hi]`; that level draws it.
+    hole: Option<[i64; 4]>,
+    /// Ground height and land share, toroidally by world index.
+    store: Vec<[f32; 2]>,
+    /// The world index of the store window's first vertex, once it holds one.
+    stored: Option<(i64, i64)>,
+    /// Per local row, the local columns worked out this frame, `lo..hi`.
+    spans: Vec<(i32, i32)>,
+    height_spans: Vec<(i32, i32)>,
     pub vertices: Vec<Vertex>,
     heights: Vec<f32>,
+    /// Per local row and column, the canvas rows its visible vertices span this frame.
+    row_y: Vec<(f32, f32)>,
+    col_y: Vec<(f32, f32)>,
+    /// The camera in local grid units, for walking the level front to back.
+    camera: (f64, f64),
+    /// Walk rows of constant `k` (true) or columns of constant `i`, stepping by `step`.
+    rows_major: bool,
+    step: i64,
+    wedge: Wedge,
 }
 
 impl LevelData {
-    pub fn rows(&self) -> usize {
-        (self.last - self.first + 1).max(0) as usize
+    fn new(spacing: f64, half: i64) -> Self {
+        let side = 2 * half as usize + 1;
+        Self {
+            spacing,
+            half,
+            side,
+            store_size: side + 2,
+            origin: (0, 0),
+            hole: None,
+            store: vec![[0.0; 2]; STORE * STORE],
+            stored: None,
+            spans: vec![(0, 0); SIDE],
+            height_spans: vec![(0, 0); STORE],
+            vertices: vec![Vertex::default(); SIDE * SIDE],
+            heights: vec![0.0; STORE * STORE],
+            row_y: vec![EMPTY_Y; SIDE],
+            col_y: vec![EMPTY_Y; SIDE],
+            camera: (0.0, 0.0),
+            rows_major: true,
+            step: 1,
+            wedge: Wedge::default(),
+        }
     }
 
     pub fn vertex(&self, row: usize, col: usize) -> &Vertex {
-        &self.vertices[row * COLS + col]
+        &self.vertices[row * SIDE + col]
     }
 
-    /// Whether absolute row `first + row` is in between the coarser level's rows.
-    pub fn odd_row(&self, row: usize) -> bool {
-        (self.first + row as i64).rem_euclid(2) == 1
+    /// Whether vertex (row, col) was worked out this frame.
+    fn has(&self, row: usize, col: usize) -> bool {
+        let (lo, hi) = self.spans[row];
+        (lo as usize..hi as usize).contains(&col)
     }
-}
 
-pub fn odd_col(col: usize) -> bool {
-    (col as i64 - HALF).rem_euclid(2) == 1
-}
+    /// Whether the cell from vertex (row, col) to (row + 1, col + 1) was worked out.
+    fn cell(&self, row: usize, col: usize) -> bool {
+        row + 1 < self.side && self.has(row, col + 1) && self.has(row, col) && {
+            let (lo, hi) = self.spans[row + 1];
+            lo as usize <= col && col + 1 < hi as usize
+        }
+    }
 
-pub const fn cols() -> usize {
-    COLS
+    /// Whether vertex (row, col) lies in or on the finer level's square.
+    fn in_hole(&self, row: usize, col: usize) -> bool {
+        self.hole.is_some_and(|[i0, i1, k0, k1]| {
+            let (i, k) = (self.origin.0 + col as i64, self.origin.1 + row as i64);
+            (i0..=i1).contains(&i) && (k0..=k1).contains(&k)
+        })
+    }
+
+    /// Calls `visit(row, col)` for every worked-out cell outside the hole, nearest first: a
+    /// face can only hide faces visited after it. Cells are walked in lines across the axis
+    /// nearer the view direction, from the camera's line outward, and each line from the
+    /// camera's cell outward either way. A vertical plane through the eye crosses cells in
+    /// that order, so the occlusion buffer stays exact. Lines whose vertices all lie outside
+    /// canvas rows `rows.0..rows.1` are passed over whole.
+    fn front_to_back(&self, rows: (f32, f32), mut visit: impl FnMut(usize, usize)) {
+        let misses = |a: (f32, f32), b: (f32, f32)| a.1.max(b.1) < rows.0 || a.0.min(b.0) >= rows.1;
+        let cells = self.side as i64 - 1;
+        let camera_col = (self.camera.0.floor() as i64).clamp(0, cells - 1);
+        let camera_row = (self.camera.1.floor() as i64).clamp(0, cells - 1);
+        let mut take = |row: i64, col: i64| {
+            let (row, col) = (row as usize, col as usize);
+            if self.cell(row, col) && !(self.in_hole(row, col) && self.in_hole(row + 1, col + 1)) {
+                visit(row, col);
+            }
+        };
+        if self.rows_major {
+            let mut row = camera_row;
+            while (0..cells).contains(&row) {
+                let r = row as usize;
+                if misses(self.row_y[r], self.row_y[r + 1]) {
+                    row += self.step;
+                    continue;
+                }
+                let ((a0, b0), (a1, b1)) = (self.spans[r], self.spans[r + 1]);
+                let (lo, hi) = (i64::from(a0.max(a1)), i64::from(b0.min(b1)) - 1);
+                for col in camera_col.max(lo)..hi {
+                    take(row, col);
+                }
+                for col in (lo..camera_col.min(hi)).rev() {
+                    take(row, col);
+                }
+                row += self.step;
+            }
+        } else {
+            let mut col = camera_col;
+            while (0..cells).contains(&col) {
+                if misses(self.col_y[col as usize], self.col_y[col as usize + 1]) {
+                    col += self.step;
+                    continue;
+                }
+                let world = self.origin.0 + col;
+                let ((a0, b0), (a1, b1)) = (
+                    self.wedge.span(world, false),
+                    self.wedge.span(world + 1, false),
+                );
+                let lo = (a0.min(a1) - self.origin.1 - INDEX_MARGIN).clamp(0, cells);
+                let hi = (b0.max(b1) - self.origin.1 + INDEX_MARGIN).clamp(0, cells);
+                for row in camera_row.max(lo)..hi {
+                    take(row, col);
+                }
+                for row in (lo..camera_row.min(hi)).rev() {
+                    take(row, col);
+                }
+                col += self.step;
+            }
+        }
+    }
 }
 
 pub struct Terrain {
@@ -179,8 +388,8 @@ pub struct Terrain {
 }
 
 const SINE: usize = 1024;
-/// Ocean swell: wave numbers across and along the view, in radians a metre, and angular
-/// speed in radians a second; and how much each adds.
+/// Ocean swell: wave numbers along world x and z, in radians a metre, and angular speed in
+/// radians a second; and how much each adds.
 const WAVES: [(f32, f32, f32); 3] = [(0.11, 0.093, 0.9), (-0.071, 0.137, 1.3), (0.19, -0.05, 0.7)];
 const WAVE_WEIGHTS: [f32; 3] = [1.0, 0.6, 0.4];
 
@@ -192,16 +401,7 @@ fn time_phase(time: f32, speed: f32) -> f32 {
 impl Terrain {
     pub fn new(seed: u64) -> Self {
         let levels = (0..LEVELS)
-            .map(|_| {
-                RwLock::new(LevelData {
-                    base: vec![[0.0; 3]; RING * COLS],
-                    generated: (0, 0),
-                    first: 0,
-                    last: -1,
-                    vertices: vec![Vertex::default(); RING * COLS],
-                    heights: vec![0.0; RING * COLS],
-                })
-            })
+            .map(|l| RwLock::new(LevelData::new(SPACING * (1u64 << l) as f64, HALVES[l])))
             .collect();
         Self {
             levels,
@@ -214,62 +414,106 @@ impl Terrain {
         }
     }
 
-    /// Makes every level's rows for a camera at `camera_z`: the startup cost.
-    pub fn warm(&self, camera_z: f64) {
-        for l in 0..LEVELS {
-            let mut data = self.levels[l].write().expect("terrain level lock");
-            let (first, last) = drawn_rows(l, camera_z);
-            self.generate(l, &mut data, first - 1, last + 1);
+    /// Fills every level's store for the ship at `time`: the startup cost.
+    pub fn warm(&self, time: f64) {
+        let (x, z) = ship_position(time);
+        for level in &self.levels {
+            let mut data = level.write().expect("terrain level lock");
+            let (gi, gk) = grid_position(x, z, data.spacing);
+            data.origin = (snap_even(gi) - data.half, snap_even(gk) - data.half);
+            self.generate(&mut data);
         }
     }
 
-    /// Brings level `l` up to this frame: new rows into its ring, then its vertices.
+    /// Brings level `l` up to this frame: new ground into its store, then the vertices inside
+    /// the view wedge.
     pub fn prepare(&self, l: usize, frame: &TerrainFrame) {
         let mut data = self.levels[l].write().expect("terrain level lock");
-        let (first, last) = drawn_rows(l, frame.camera_z);
-        self.generate(l, &mut data, first - 1, last + 1);
-        data.first = first;
-        data.last = last;
+        let spacing = data.spacing;
+        let (gi, gk) = grid_position(frame.camera_x, frame.camera_z, spacing);
+        data.origin = (snap_even(gi) - data.half, snap_even(gk) - data.half);
+        data.hole = (l > 0).then(|| {
+            let (fi, fk) = grid_position(frame.camera_x, frame.camera_z, spacing / 2.0);
+            let (ci, ck) = (snap_even(fi) / 2, snap_even(fk) / 2);
+            let reach = HALVES[l - 1] / 2;
+            [ci - reach, ci + reach, ck - reach, ck + reach]
+        });
+        self.generate(&mut data);
+        data.camera = (gi - data.origin.0 as f64, gk - data.origin.1 as f64);
+        let (sy, cy) = (f64::from(frame.sin_yaw), f64::from(frame.cos_yaw));
+        let t = ((f64::from(frame.cx) / f64::from(frame.focal)).atan() + WEDGE_MARGIN).tan();
+        data.wedge = Wedge {
+            normals: [[t * sy - cy, t * cy + sy], [t * sy + cy, t * cy - sy]],
+            camera: (frame.camera_x, frame.camera_z),
+            scale: spacing * FRAC_1_SQRT_2,
+        };
+        // The view direction along the grid's axes.
+        let (along_i, along_k) = (FRAC_1_SQRT_2 * (sy - cy), FRAC_1_SQRT_2 * (sy + cy));
+        data.rows_major = along_k.abs() >= along_i.abs();
+        let toward = if data.rows_major { along_k } else { along_i };
+        data.step = if toward >= 0.0 { 1 } else { -1 };
+        spans(&mut data);
         self.vertices(l, &mut data, frame);
     }
 
-    fn generate(&self, l: usize, data: &mut LevelData, lo: i64, hi: i64) {
-        let (spacing, _, _) = level(l);
-        let (old_lo, old_hi) = data.generated;
-        for k in lo..=hi {
-            if (old_lo..old_hi).contains(&k) {
-                continue;
-            }
-            let slot = k.rem_euclid(RING as i64) as usize;
-            let z = k as f64 * spacing;
-            for j in 0..COLS {
-                let x = (j as i64 - HALF) as f64 * spacing;
-                data.base[slot * COLS + j] = self.noise(x, z);
+    /// Makes the ground for every vertex that came into the store's window since last time.
+    fn generate(&self, data: &mut LevelData) {
+        let lo = (data.origin.0 - 1, data.origin.1 - 1);
+        let old = data.stored;
+        let size = data.store_size as i64;
+        let scale = data.spacing * FRAC_1_SQRT_2;
+        for k in lo.1..lo.1 + size {
+            let row_kept = old.is_some_and(|(_, ok)| (ok..ok + size).contains(&k));
+            let slot_k = k.rem_euclid(size) as usize * STORE;
+            for i in lo.0..lo.0 + size {
+                if row_kept && old.is_some_and(|(oi, _)| (oi..oi + size).contains(&i)) {
+                    continue;
+                }
+                let (x, z) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                data.store[slot_k + i.rem_euclid(size) as usize] = self.ground(x, z);
             }
         }
-        data.generated = (lo, hi + 1);
+        data.stored = Some(lo);
     }
 
-    /// Mountain, prairie and coast noise at a world point. Inputs are wrapped to the noise's
-    /// 256-unit period in f64, so they keep their precision however far the flight goes.
-    fn noise(&self, x: f64, z: f64) -> [f32; 3] {
+    /// Ground height and land share at a world point. Noise inputs are wrapped to the noise's
+    /// 256-unit period in f64, so they keep their precision however far the ship sails.
+    fn ground(&self, x: f64, z: f64) -> [f32; 2] {
         let at = |scale: f64| {
             (
                 (x / scale).rem_euclid(256.0) as f32,
                 (z / scale).rem_euclid(256.0) as f32,
             )
         };
-        let (rx, rz) = at(900.0);
-        let (mx, mz) = at(4000.0);
-        let (px, pz) = at(1500.0);
+        let (u, v) = course_frame(x, z);
         let (cx, cz) = at(300.0);
-        let ridge = self.ridges.ridged2(rx, rz, 5, 2.0, 0.5);
-        let ranges = smoothstep(-0.25, 0.35, self.rolling.fbm2(mx, mz, 2, 2.0, 0.5));
-        [
-            ridge.powf(1.6) * ranges,
-            self.rolling.fbm2(px + 91.0, pz - 37.0, 3, 2.0, 0.5),
-            self.shore.fbm2(cx, cz, 3, 2.0, 0.5),
-        ]
+        let shore = self.shore.fbm2(cx, cz, 3, 2.0, 0.5);
+        let inland = (COAST_SIDE * v - COAST_OFFSET - meander(u)) as f32 + 160.0 * shore;
+        let land = smoothstep(-40.0, 60.0, inland);
+        if land <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let mut height = (3.0 + 9.0 * shore).max(0.5);
+        let foothills = smoothstep(FOOTHILLS_IN.0, FOOTHILLS_IN.1, inland)
+            * (1.0 - smoothstep(FOOTHILLS_OUT.0, FOOTHILLS_OUT.1, inland));
+        let mountains = smoothstep(MOUNTAINS_IN.0, MOUNTAINS_IN.1, inland)
+            * (1.0 - smoothstep(MOUNTAINS_OUT.0, MOUNTAINS_OUT.1, inland));
+        let prairie = smoothstep(PRAIRIE.0, PRAIRIE.1, inland);
+        if foothills > 0.0 || prairie > 0.0 {
+            let (px, pz) = at(1500.0);
+            let rolling = self.rolling.fbm2(px + 91.0, pz - 37.0, 3, 2.0, 0.5);
+            height +=
+                foothills * FOOTHILL * (0.5 + rolling).max(0.0) + prairie * (25.0 + 20.0 * rolling);
+        }
+        if mountains > 0.0 {
+            let (rx, rz) = at(700.0);
+            let (mx, mz) = at(2500.0);
+            let ridge = self.ridges.ridged2(rx, rz, 5, 2.0, 0.5);
+            // Massifs with passes between, so the prairie shows through the gaps.
+            let ranges = smoothstep(-0.15, 0.3, self.rolling.fbm2(mx, mz, 2, 2.0, 0.5));
+            height += mountains * PEAK * ridge.powf(1.3) * ranges;
+        }
+        [height, land]
     }
 
     /// sin from the table. Truncation stands in for floor: no libm call on CPUs without SSE4.1.
@@ -283,96 +527,107 @@ impl Terrain {
     }
 
     fn vertices(&self, l: usize, data: &mut LevelData, frame: &TerrainFrame) {
-        let (spacing, near, far) = level(l);
-        let rows = data.rows();
+        let spacing = data.spacing;
+        let s = spacing as f32;
+        let scale = spacing * FRAC_1_SQRT_2;
+        let (oi, ok) = data.origin;
+        let size = data.store_size as i64;
         let time = frame.time as f32;
-        let wave_amp = 1.1 * (1.0 - smoothstep(16.0, 48.0, spacing as f32));
-        // The same for every vertex this frame.
+        let wave_amp = 1.1 * (1.0 - smoothstep(16.0, 48.0, s));
+        // The same for every vertex this frame: each wave's phase in time and at the camera,
+        // in f64 and wrapped to a turn; vertices add their offsets from the camera.
         let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
+        let wave_base = WAVES.map(|(kx, kz, _)| {
+            (frame.camera_x * f64::from(kx) + frame.camera_z * f64::from(kz)).rem_euclid(TAU) as f32
+        });
+        let shimmer_base = (frame.camera_x * 0.05 + frame.camera_z * 0.04).rem_euclid(TAU) as f32;
         let shimmer_time = time_phase(time, 0.6);
-        // Heights for the drawn rows and one either side.
-        let height_rows = rows + 2;
-        for r in 0..height_rows {
-            let k = data.first - 1 + r as i64;
-            let slot = k.rem_euclid(RING as i64) as usize;
-            let z = k as f64 * spacing;
-            let d = (z - frame.camera_z) as f32;
-            let land = smoothstep(COAST.0, COAST.1, d);
-            let mountains = smoothstep(MOUNTAINS_IN.0, MOUNTAINS_IN.1, d)
-                * (1.0 - smoothstep(MOUNTAINS_OUT.0, MOUNTAINS_OUT.1, d));
-            let prairie = smoothstep(PRAIRIE.0, PRAIRIE.1, d);
-            // Each wave's phase along z, in f64 and wrapped to a turn, so it never seams.
-            let zp = WAVES
-                .map(|(_, kz, _)| (z * f64::from(kz)).rem_euclid(std::f64::consts::TAU) as f32);
-            for j in 0..COLS {
-                let x = (j as i64 - HALF) as f32 * spacing as f32;
-                let [ridge, rolling, shore] = data.base[slot * COLS + j];
+        let offset = |i: i64, k: i64| -> (f32, f32) {
+            (
+                (scale * (i + k) as f64 - frame.camera_x) as f32,
+                (scale * (k - i) as f64 - frame.camera_z) as f32,
+            )
+        };
+        for hr in 0..data.store_size {
+            let (lo, hi) = data.height_spans[hr];
+            let k = ok - 1 + hr as i64;
+            let slot_k = k.rem_euclid(size) as usize * STORE;
+            for hc in lo as usize..hi as usize {
+                let i = oi - 1 + hc as i64;
+                let [ground, land] = data.store[slot_k + i.rem_euclid(size) as usize];
                 let wave = if wave_amp > 0.0 && land < 1.0 {
+                    let (x, z) = offset(i, k);
                     wave_amp
-                        * WAVES
-                            .iter()
-                            .zip(zp)
-                            .zip(WAVE_WEIGHTS)
-                            .zip(wave_time)
-                            .map(|((((kx, _, _), zp), weight), wt)| {
-                                weight * self.sin(x * kx + zp - wt)
+                        * (0..WAVES.len())
+                            .map(|w| {
+                                let (kx, kz, _) = WAVES[w];
+                                WAVE_WEIGHTS[w]
+                                    * self.sin(kx * x + kz * z + wave_base[w] - wave_time[w])
                             })
                             .sum::<f32>()
                 } else {
                     0.0
                 };
-                let ground = (3.0 + 9.0 * shore).max(0.5)
-                    + mountains * PEAK * ridge
-                    + prairie * (8.0 + 14.0 * rolling);
-                data.heights[r * COLS + j] = wave + (ground - wave) * land;
+                data.heights[hr * STORE + hc] = wave + (ground - wave) * land;
             }
         }
         let light = SUN.light();
-        let morph_from = (far - 0.4 * (far - near)) as f32;
         let last_level = l + 1 == LEVELS;
+        let morph_range = (0.72 * data.half as f32, 0.9 * data.half as f32);
         let sun_tan = (SUN.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
-        let inv_2s = 1.0 / (2.0 * spacing as f32);
-        for r in 0..rows {
+        let inv_2s = 1.0 / (2.0 * s);
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        let (camera_col, camera_row) = data.camera;
+        data.row_y.fill(EMPTY_Y);
+        data.col_y.fill(EMPTY_Y);
+        for r in 0..data.side {
+            let (lo, hi) = data.spans[r];
+            if lo >= hi {
+                continue;
+            }
+            let k = ok + r as i64;
+            let odd_k = k & 1 == 1;
             let hr = r + 1;
-            let k = data.first + r as i64;
-            let z = k as f64 * spacing;
-            let zr = (z - frame.camera_z) as f32;
-            let land = smoothstep(COAST.0, COAST.1, zr);
-            let morph = if last_level {
-                0.0
-            } else {
-                smoothstep(morph_from, far as f32, zr)
-            };
-            let odd_k = k.rem_euclid(2) == 1;
-            let shimmer_z = (z * 0.04).rem_euclid(std::f64::consts::TAU) as f32;
-            for j in 0..COLS {
-                let h = |rr: usize, jj: usize| data.heights[rr * COLS + jj];
-                let mut y = h(hr, j);
-                let odd_j = odd_col(j);
-                if morph > 0.0 && (odd_k || odd_j) {
-                    let target = match (odd_k, odd_j) {
+            let slot_k = k.rem_euclid(size) as usize * STORE;
+            let dk = (r as f64 - camera_row).abs() as f32;
+            for col in lo as usize..hi as usize {
+                let i = oi + col as i64;
+                let hc = col + 1;
+                let h = |rr: usize, cc: usize| data.heights[rr * STORE + cc];
+                let mut y = h(hr, hc);
+                let odd_i = i & 1 == 1;
+                let morph = if last_level {
+                    0.0
+                } else {
+                    let cheb = dk.max((col as f64 - camera_col).abs() as f32);
+                    smoothstep(morph_range.0, morph_range.1, cheb)
+                };
+                if morph > 0.0 && (odd_k || odd_i) {
+                    let target = match (odd_k, odd_i) {
                         (true, true) => {
-                            (h(hr - 1, j - 1)
-                                + h(hr - 1, j + 1)
-                                + h(hr + 1, j - 1)
-                                + h(hr + 1, j + 1))
+                            (h(hr - 1, hc - 1)
+                                + h(hr - 1, hc + 1)
+                                + h(hr + 1, hc - 1)
+                                + h(hr + 1, hc + 1))
                                 / 4.0
                         }
-                        (true, false) => (h(hr - 1, j) + h(hr + 1, j)) / 2.0,
-                        _ => (h(hr, j - 1) + h(hr, j + 1)) / 2.0,
+                        (true, false) => (h(hr - 1, hc) + h(hr + 1, hc)) / 2.0,
+                        _ => (h(hr, hc - 1) + h(hr, hc + 1)) / 2.0,
                     };
                     y += (target - y) * morph;
                 }
-                let (jl, jr) = (j.saturating_sub(1), (j + 1).min(COLS - 1));
-                let dhdx = (h(hr, jr) - h(hr, jl)) * inv_2s * 2.0 / (jr - jl) as f32;
-                let dhdz = (h(hr + 1, j) - h(hr - 1, j)) * inv_2s;
-                let n = [-dhdx, 1.0, -dhdz];
+                // The slope along each grid axis, turned into world x and z.
+                let gi = (h(hr, hc + 1) - h(hr, hc - 1)) * inv_2s;
+                let gk = (h(hr + 1, hc) - h(hr - 1, hc)) * inv_2s;
+                let n = [-(gi + gk) * c, 1.0, -(gk - gi) * c];
                 let len = (n[0] * n[0] + 1.0 + n[2] * n[2]).sqrt();
-                let lit = ((n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / len).max(0.0);
-                let shade = (lit * 6.0).min(1.0);
-                let x = (j as i64 - HALF) as f32 * spacing as f32;
-                let xc = x * frame.cos_yaw - zr * frame.sin_yaw;
-                let zc = x * frame.sin_yaw + zr * frame.cos_yaw;
+                let facing = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / len;
+                let lit = ((facing + WRAP) / (1.0 + WRAP)).max(0.0);
+                let shade = smoothstep(0.2, 0.65, lit);
+                let land = data.store[slot_k + i.rem_euclid(size) as usize][1];
+                let (x, z) = offset(i, k);
+                let xc = x * frame.cos_yaw - z * frame.sin_yaw;
+                let zc = x * frame.sin_yaw + z * frame.cos_yaw;
                 let visible = zc > 1.0;
                 let inv = 1.0 / zc.max(1.0);
                 let distance = zc.max(1.0);
@@ -384,18 +639,29 @@ impl Terrain {
                     // waves rather than flickering.
                     let off = (xc * inv - sun_tan) / 0.08;
                     let toward = (-off * off).exp();
-                    let shimmer = 0.5 + 0.5 * self.sin(x * 0.05 + shimmer_z - shimmer_time);
+                    let shimmer =
+                        0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
                     bright += 0.3 * toward * shimmer * (1.0 - land);
                 }
                 let lift = frame
                     .impacts
                     .iter()
                     .flatten()
-                    .map(|impact| shock_lift(impact, frame.time, x, z))
+                    .map(|impact| {
+                        let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                        shock_lift(impact, frame.time, wx, wz)
+                    })
                     .fold(0.0f32, f32::max);
-                data.vertices[r * COLS + j] = Vertex {
+                let sy = frame.horizon - frame.focal * (y - frame.camera_height) * inv;
+                if visible {
+                    let widen =
+                        |range: &mut (f32, f32)| *range = (range.0.min(sy), range.1.max(sy));
+                    widen(&mut data.row_y[r]);
+                    widen(&mut data.col_y[col]);
+                }
+                data.vertices[r * SIDE + col] = Vertex {
                     sx: frame.cx + frame.focal * xc * inv,
-                    sy: frame.horizon - frame.focal * (y - CAMERA_HEIGHT) * inv,
+                    sy,
                     depth: distance,
                     shade,
                     bright: bright.clamp(0.0, 1.0),
@@ -404,55 +670,99 @@ impl Terrain {
                     lift,
                     thin_row: 1.0,
                     thin_col: 1.0,
-                    relief: shade * shade.sqrt(),
-                    haze: HAZE_STRENGTH * (1.0 - (-distance / 7000.0).exp()),
+                    relief: shade,
+                    haze: haze(distance),
                     visible,
                 };
             }
         }
-        // Thin crowded lines: a row line fades as the next row closes to within a few pixels
-        // on screen, a column line as the next column does.
+        // Thin crowded lines: a line fades as the next line parallel to it comes within a few
+        // pixels on screen. The gap is the cell's screen area over the line's length.
         let thin = |gap: f32| smoothstep(THIN_GAP.0, THIN_GAP.1, gap);
-        for r in 0..rows {
-            let next_r = if r + 1 < rows {
-                r + 1
+        for r in 0..data.side {
+            let (lo, hi) = data.spans[r];
+            if hi - lo < 2 {
+                continue;
+            }
+            let next_r = if r + 1 < data.side && data.has(r + 1, lo as usize) {
+                Some(r + 1)
             } else {
-                r.saturating_sub(1)
+                r.checked_sub(1)
             };
-            for j in 0..COLS {
-                let next_j = if j + 1 < COLS { j + 1 } else { j - 1 };
-                let v = data.vertices[r * COLS + j];
-                let below = data.vertices[next_r * COLS + j];
-                let beside = data.vertices[r * COLS + next_j];
-                let gap_y = (v.sy - below.sy).abs();
-                let gap_x = (v.sx - beside.sx).abs();
-                let out = &mut data.vertices[r * COLS + j];
-                out.thin_row = thin(gap_y);
-                out.thin_col = thin(gap_x);
+            for col in lo as usize..hi as usize {
+                let next_c = if col + 1 < hi as usize {
+                    col + 1
+                } else {
+                    col - 1
+                };
+                let row_ok = |rr: usize| data.has(rr, col);
+                let nr = match next_r {
+                    Some(nr) if row_ok(nr) => nr,
+                    _ if r + 1 < data.side && row_ok(r + 1) => r + 1,
+                    _ if r > 0 && row_ok(r - 1) => r - 1,
+                    _ => continue,
+                };
+                let v = data.vertices[r * SIDE + col];
+                let beside = data.vertices[r * SIDE + next_c];
+                let below = data.vertices[nr * SIDE + col];
+                let e = (beside.sx - v.sx, beside.sy - v.sy);
+                let w = (below.sx - v.sx, below.sy - v.sy);
+                let area = (e.0 * w.1 - e.1 * w.0).abs();
+                let along_i = (e.0 * e.0 + e.1 * e.1).sqrt().max(1e-3);
+                let along_k = (w.0 * w.0 + w.1 * w.1).sqrt().max(1e-3);
+                let out = &mut data.vertices[r * SIDE + col];
+                out.thin_row = thin(area / along_i);
+                out.thin_col = thin(area / along_k);
             }
         }
     }
 }
 
-/// The absolute rows level `l` draws for a camera at `camera_z`. Each level ends where the
-/// next begins, on a row of the coarser grid.
-pub fn drawn_rows(l: usize, camera_z: f64) -> (i64, i64) {
-    let (spacing, _, far) = level(l);
-    let start = if l == 0 {
-        camera_z + NEAR
-    } else {
-        let (prev_spacing, _, prev_far) = level(l - 1);
-        ((camera_z + prev_far) / (2.0 * prev_spacing)).ceil() * 2.0 * prev_spacing
-    };
-    let end = if l + 1 == LEVELS {
-        camera_z + far
-    } else {
-        ((camera_z + far) / (2.0 * spacing)).ceil() * 2.0 * spacing
-    };
-    (
-        (start / spacing).floor() as i64,
-        (end / spacing).ceil() as i64,
-    )
+/// This frame's spans: per row, the columns inside the view wedge and a margin; per height row,
+/// the columns its own and its neighbouring rows' vertices need.
+fn spans(data: &mut LevelData) {
+    let (oi, ok) = data.origin;
+    let side = data.side as i64;
+    for r in 0..data.side {
+        let (lo, hi) = data.wedge.span(ok + r as i64, true);
+        let lo = (lo.max(i64::MIN / 8) - oi - INDEX_MARGIN).clamp(0, side);
+        let hi = (hi.min(i64::MAX / 8) - oi + INDEX_MARGIN + 1).clamp(0, side);
+        data.spans[r] = (lo as i32, hi.max(lo) as i32);
+    }
+    // Height row `hr` is vertex row `hr - 1`, and vertex rows `hr - 2 ..= hr` need it; height
+    // column `c + 1` is vertex column `c`, and each vertex needs one column either side.
+    for hr in 0..data.store_size {
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        for r in (hr as i64 - 2).max(0)..=(hr as i64).min(side - 1) {
+            let (a, b) = data.spans[r as usize];
+            if a < b {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        data.height_spans[hr] = if lo < hi {
+            (lo, (hi + 2).min(data.store_size as i32))
+        } else {
+            (0, 0)
+        };
+    }
+}
+/// The relief of a flat sea under the sun.
+fn flat_relief() -> f32 {
+    let shade = (SUN.light()[1].max(0.0) * 6.0).min(1.0);
+    shade * shade.sqrt()
+}
+
+/// How much haze lies over ground at `distance` metres along the view.
+fn haze(distance: f32) -> f32 {
+    HAZE_STRENGTH * (1.0 - (-distance / 7000.0).exp())
+}
+
+/// Open sea's colour at row `y` below the horizon, in any resolution whose focal length is
+/// `focal`: a flat sea face at the distance the row looks to.
+pub fn sea_colour(y: f32, horizon: f32, focal: f32) -> [f32; 3] {
+    let distance = focal * CAMERA_HEIGHT / (y - horizon).max(1e-3);
+    face_colour(flat_relief(), 0.0, haze(distance))
 }
 
 /// A filled face's colour as sRGB values: dark, lit in relief by the sun, hazed with distance.
@@ -519,53 +829,148 @@ pub struct FillBand<'a> {
     pub rows: usize,
 }
 
-/// Fills every visible face, far to near so nearer faces paint over farther ones, into the
-/// band. Vertex positions are full-resolution; the band is half.
+/// Fills every visible face into the band, nearest first: nearer faces claim each column's
+/// lower rows, and farther faces only show above them, so every ground pixel is written once
+/// and hidden faces are skipped. Vertex positions are full-resolution; the band is half.
 pub fn fill(levels: &[&LevelData], band: &mut FillBand) {
     band.depth.fill(SKY);
     band.colour.fill(0);
+    let mut occlusion = Occlusion::new(band.width, band.first_row + band.rows);
+    // Inner levels first: a ray from the eye leaves each square for good.
+    for data in levels {
+        let rows = (
+            band.first_row as f32 * 2.0,
+            (band.first_row + band.rows) as f32 * 2.0,
+        );
+        data.front_to_back(rows, |r, c| cell(data, r, c, band, &mut occlusion));
+    }
+}
+
+/// Fills one cell's two triangles, then lets it hide what lies beyond it.
+fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &mut Occlusion) {
+    let q = [
+        data.vertex(r, c),
+        data.vertex(r, c + 1),
+        data.vertex(r + 1, c + 1),
+        data.vertex(r + 1, c),
+    ];
+    if !q.iter().all(|v| v.visible) {
+        return;
+    }
+    // Compose paints open sea, as a flat sea face would look: the waves' relief on near faces
+    // changed the frame by at most 3 levels, and filling it was a third of the fill's work.
+    if q.iter().all(|v| v.land == 0.0) {
+        return;
+    }
     let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
-    for data in levels.iter().rev() {
-        let rows = data.rows();
-        for r in (0..rows.saturating_sub(1)).rev() {
-            for j in 0..COLS - 1 {
-                let q = [
-                    data.vertex(r, j),
-                    data.vertex(r, j + 1),
-                    data.vertex(r + 1, j + 1),
-                    data.vertex(r + 1, j),
-                ];
-                if !q.iter().all(|v| v.visible) {
-                    continue;
-                }
-                let ys = q.map(|v| v.sy * 0.5);
-                let (ymin, ymax) = ys
-                    .iter()
-                    .fold((f32::MAX, f32::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)));
-                if ymax < top || ymin >= bottom {
-                    continue;
-                }
-                let xs = q.map(|v| v.sx * 0.5);
-                if xs.iter().all(|&x| x < 0.0) || xs.iter().all(|&x| x >= band.width as f32) {
-                    continue;
-                }
-                let avg = |f: fn(&Vertex) -> f32| q.iter().map(|v| f(v)).sum::<f32>() / 4.0;
-                let depth = avg(|v| v.depth);
-                let colour = pack(face_colour(
-                    avg(|v| v.relief),
-                    avg(|v| v.land),
-                    avg(|v| v.haze),
-                ));
-                let code = depth_code(depth);
-                let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
-                triangle(band, [p[0], p[1], p[2]], code, colour);
-                triangle(band, [p[0], p[2], p[3]], code, colour);
-            }
+    let ys = q.map(|v| v.sy * 0.5);
+    let (ymin, ymax) = ys
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)));
+    if ymax < top || ymin >= bottom {
+        return;
+    }
+    let xs = q.map(|v| v.sx * 0.5);
+    let (xmin, xmax) = xs
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    if xmax < 0.0 || xmin >= band.width as f32 {
+        return;
+    }
+    if occlusion.hides(xmin, xmax, ymin) {
+        return;
+    }
+    let avg = |f: fn(&Vertex) -> f32| q.iter().map(|v| f(v)).sum::<f32>() / 4.0;
+    let colour = pack(face_colour(
+        avg(|v| v.relief),
+        avg(|v| v.land),
+        avg(|v| v.haze),
+    ));
+    let code = depth_code(avg(|v| v.depth));
+    let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
+    face(band, occlusion, [p[0], p[1], p[2]], code, colour);
+    face(band, occlusion, [p[0], p[2], p[3]], code, colour);
+    occlusion.commit();
+}
+
+/// Columns the occlusion buffer tracks; wider bands draw their extra columns unoccluded.
+const OCCLUSION_COLUMNS: usize = 4096;
+const TILE: usize = 16;
+
+/// Per column, the first row from which nearer faces have covered everything below: a farther
+/// face can only show above it. Updates collect in `next` and apply once a grid row is done,
+/// so a face never hides its own lower rows.
+struct Occlusion {
+    covered: [u16; OCCLUSION_COLUMNS],
+    next: [u16; OCCLUSION_COLUMNS],
+    /// The highest `covered` row in each run of `TILE` columns, for skipping hidden faces.
+    tiles: [u16; OCCLUSION_COLUMNS / TILE],
+    width: usize,
+    /// The band's full width; columns past `width` are never covered.
+    band_width: usize,
+    touched: (usize, usize),
+}
+
+impl Occlusion {
+    fn new(width: usize, bottom: usize) -> Self {
+        let bottom = bottom.min(u16::MAX as usize) as u16;
+        Self {
+            covered: [bottom; OCCLUSION_COLUMNS],
+            next: [bottom; OCCLUSION_COLUMNS],
+            tiles: [bottom; OCCLUSION_COLUMNS / TILE],
+            width: width.min(OCCLUSION_COLUMNS),
+            band_width: width,
+            touched: (usize::MAX, 0),
         }
+    }
+
+    /// Notes that columns `lo..hi` may have new covered rows, for the next commit.
+    fn touch(&mut self, lo: usize, hi: usize) {
+        let hi = hi.min(self.width);
+        if lo < hi {
+            self.touched = (self.touched.0.min(lo), self.touched.1.max(hi));
+        }
+    }
+
+    /// Whether everything a face spanning columns `xmin..xmax` from row `ymin` down would
+    /// touch is already covered.
+    fn hides(&self, xmin: f32, xmax: f32, ymin: f32) -> bool {
+        self.tile_range(xmin, xmax)
+            .is_some_and(|tiles| self.covers(tiles, floor(ymin).max(0) as u16))
+    }
+
+    /// The tiles under canvas columns `xmin..=xmax`, clamped to the band; none when the span
+    /// reaches columns the buffer does not track, which nothing ever covers.
+    fn tile_range(&self, xmin: f32, xmax: f32) -> Option<(usize, usize)> {
+        if xmax >= self.width as f32 && self.band_width > self.width {
+            return None;
+        }
+        let last = self.width.checked_sub(1)?;
+        let (lo, hi) = (xmin.max(0.0) as usize, (xmax.max(0.0) as usize).min(last));
+        Some((lo.min(last) / TILE, hi / TILE))
+    }
+
+    /// Whether nearer faces cover everything from row `y` down in these tiles.
+    fn covers(&self, (t0, t1): (usize, usize), y: u16) -> bool {
+        self.tiles[t0..=t1].iter().all(|&covered| covered <= y)
+    }
+
+    fn commit(&mut self) {
+        let (lo, hi) = self.touched;
+        if lo >= hi {
+            return;
+        }
+        self.covered[lo..hi].copy_from_slice(&self.next[lo..hi]);
+        for tile in lo / TILE..=(hi - 1) / TILE {
+            let span = tile * TILE..((tile + 1) * TILE).min(self.width);
+            self.tiles[tile] = self.covered[span].iter().copied().max().unwrap_or(0);
+        }
+        self.touched = (usize::MAX, 0);
     }
 }
 
 /// The columns `start..end` whose centres lie inside a triangle at height `y`.
+#[cfg(test)]
 fn span_at(p: &[(f32, f32); 3], y: f32, width: i64) -> (i64, i64) {
     let (mut xl, mut xr) = (f32::MAX, f32::MIN);
     for e in 0..3 {
@@ -585,81 +990,169 @@ fn span_at(p: &[(f32, f32); 3], y: f32, width: i64) -> (i64, i64) {
     )
 }
 
-/// Where a pixel column's centre line first meets a triangle, from the top.
-fn top_at(p: &[(f32, f32); 3], xc: f32) -> f32 {
-    let mut top = f32::MAX;
-    for e in 0..3 {
-        let (a, b) = (p[e], p[(e + 1) % 3]);
-        if (a.0 <= xc && b.0 > xc) || (b.0 <= xc && a.0 > xc) {
-            top = top.min(a.1 + (xc - a.0) / (b.0 - a.0) * (b.1 - a.1));
-        }
-    }
-    top
+/// Fills a triangle into an empty terrain buffer: [`face`] with nothing nearer.
+#[cfg(test)]
+fn triangle(band: &mut FillBand, p: [(f32, f32); 3], depth: u16, colour: u32) {
+    let mut occlusion = Occlusion::new(band.width, band.first_row + band.rows);
+    face(band, &mut occlusion, p, depth, colour);
 }
 
-/// Fills a triangle row by row. A pixel whose column meets the triangle at or above the row's
-/// top is solid; one whose column meets it within the row takes the covered share of the row,
-/// so silhouettes move by fractions of a pixel. Bottom edges are left full: a nearer face always
-/// paints over them, and leaving them full lets no sky show through between faces.
-fn triangle(band: &mut FillBand, p: [(f32, f32); 3], depth: u16, colour: u32) {
+/// A triangle's edges with their slopes worked out once: for crossing rows, each edge's end
+/// rows, starting column and columns per row; for crossing columns, its end columns, starting
+/// row and rows per column. An edge that never crosses gets a slope of zero.
+struct Edges {
+    rows: [(f32, f32, f32, f32); 3],
+    cols: [(f32, f32, f32, f32); 3],
+}
+
+impl Edges {
+    fn new(p: &[(f32, f32); 3]) -> Self {
+        let edge = |e: usize| (p[e], p[(e + 1) % 3]);
+        Self {
+            rows: std::array::from_fn(|e| {
+                let (a, b) = edge(e);
+                let slope = if b.1 != a.1 {
+                    (b.0 - a.0) / (b.1 - a.1)
+                } else {
+                    0.0
+                };
+                (a.1, b.1, a.0, slope)
+            }),
+            cols: std::array::from_fn(|e| {
+                let (a, b) = edge(e);
+                let slope = if b.0 != a.0 {
+                    (b.1 - a.1) / (b.0 - a.0)
+                } else {
+                    0.0
+                };
+                (a.0, b.0, a.1, slope)
+            }),
+        }
+    }
+
+    /// As [`span_at`]: the columns `start..end` whose centres lie inside at height `y`.
+    fn span(&self, y: f32, width: i64) -> (i64, i64) {
+        let (mut xl, mut xr) = (f32::MAX, f32::MIN);
+        for &(ya, yb, xa, slope) in &self.rows {
+            if (ya <= y && yb > y) || (yb <= y && ya > y) {
+                let x = xa + (y - ya) * slope;
+                xl = xl.min(x);
+                xr = xr.max(x);
+            }
+        }
+        if xr < xl {
+            return (0, 0);
+        }
+        (
+            ceil(xl - 0.5).clamp(0, width),
+            ceil(xr - 0.5).clamp(0, width),
+        )
+    }
+
+    /// As [`top_at`]: where column centre `xc` first meets the triangle, from the top.
+    fn top(&self, xc: f32) -> f32 {
+        let mut top = f32::MAX;
+        for &(xa, xb, ya, slope) in &self.cols {
+            if (xa <= xc && xb > xc) || (xb <= xc && xa > xc) {
+                top = top.min(ya + (xc - xa) * slope);
+            }
+        }
+        top
+    }
+}
+
+/// Fills a triangle row by row, behind whatever nearer faces have drawn. A pixel whose column
+/// meets the triangle at or above the row's top is solid; one whose column meets it within
+/// the row takes the covered share of the row, so silhouettes move by fractions of a pixel.
+/// Bottom edges count as full: a nearer face, drawn before, already covers them.
+fn face(
+    band: &mut FillBand,
+    occlusion: &mut Occlusion,
+    p: [(f32, f32); 3],
+    depth: u16,
+    colour: u32,
+) {
     let ymin = p.iter().map(|v| v.1).fold(f32::MAX, f32::min);
     let ymax = p.iter().map(|v| v.1).fold(f32::MIN, f32::max);
     let first = floor(ymin).max(band.first_row as i64);
     let last = floor(ymax).min((band.first_row + band.rows) as i64 - 1);
+    if first > last {
+        return;
+    }
+    let edges = Edges::new(&p);
     let width = band.width as i64;
-    let solid = colour | 0xff00_0000;
+    let tracked = occlusion.width;
+    let xmin = p.iter().map(|v| v.0).fold(f32::MAX, f32::min);
+    let xmax = p.iter().map(|v| v.0).fold(f32::MIN, f32::max);
+    let tiles = occlusion.tile_range(xmin, xmax);
+    // The upper hull runs from the leftmost vertex to the rightmost, and dips lowest at one of
+    // them: below that, every column meets the triangle above the row.
+    let side_y = |x: f32| p.iter().find(|v| v.0 == x).map_or(ymax, |v| v.1);
+    let partial_until = side_y(xmin).max(side_y(xmax));
     for y in first..=last {
+        let yu = y as u16;
+        // Nearer faces cover everything from here down: the rest of the triangle is hidden.
+        if tiles.is_some_and(|tiles| occlusion.covers(tiles, yu)) {
+            break;
+        }
         let top = y as f32;
-        let (s0, s1) = span_at(&p, top, width);
-        // At the row's bottom, or just above the triangle's lowest point in its last row.
-        let (b0, b1) = span_at(&p, (top + 1.0).min(ymax - 1e-4), width);
+        let (s0, s1) = edges.span(top, width);
         let row = (y as usize - band.first_row) * band.width;
         if s1 > s0 {
-            band.depth[row + s0 as usize..row + s1 as usize].fill(depth);
-            band.colour[row + s0 as usize..row + s1 as usize].fill(solid);
-        }
-        // Over terrain already drawn solid, the edge takes the pixel-centre rule; only where
-        // sky still shows does it take its exact share, which is the silhouette that moves.
-        let (c0, c1) = span_at(&p, top + 0.5, width);
-        let (lo, hi) = (b0.min(s0.max(b0)), b1.max(s1.min(b1)));
-        for x in lo.min(b0)..hi.max(b1) {
-            if (s0..s1).contains(&x) && s1 > s0 {
-                continue;
-            }
-            let i = row + x as usize;
-            if band.colour[i] >> 24 == 0xff {
-                if (c0..c1).contains(&x) {
-                    band.depth[i] = depth;
-                    band.colour[i] = solid;
+            for x in s0 as usize..s1 as usize {
+                if x >= tracked {
+                    under(band, row + x, 1.0, depth, colour);
+                } else if yu < occlusion.covered[x] {
+                    under(band, row + x, 1.0, depth, colour);
+                    occlusion.next[x] = occlusion.next[x].min(yu);
                 }
+            }
+            occlusion.touch(s0 as usize, s1 as usize);
+        }
+        // Partial pixels: columns the triangle reaches within this row but not at its top.
+        if top >= partial_until {
+            continue;
+        }
+        let (b0, b1) = edges.span((top + 1.0).min(ymax - 1e-4), width);
+        let (gap0, gap1) = if s1 > s0 { (s0, s1) } else { (b1, b1) };
+        for x in (b0..gap0.min(b1)).chain(gap1.max(b0)..b1) {
+            let xu = x as usize;
+            if xu < tracked && yu >= occlusion.covered[xu] {
                 continue;
             }
-            let share = top + 1.0 - top_at(&p, x as f32 + 0.5);
+            let share = top + 1.0 - edges.top(x as f32 + 0.5);
             if share > 0.0 {
-                cover(band, i, share.min(1.0), depth, colour);
+                under(band, row + xu, share.min(1.0), depth, colour);
             }
         }
     }
 }
 
-/// Lays a face over a terrain pixel at partial coverage `alpha`, in integers.
-fn cover(band: &mut FillBand, i: usize, alpha: f32, depth: u16, colour: u32) {
-    let a = (alpha * 255.0 + 0.5) as u32;
+/// Lays a face's share `alpha` of a pixel behind what nearer faces already left there, in
+/// integers. The first face to bring a pixel past half coverage gives it its depth.
+fn under(band: &mut FillBand, i: usize, alpha: f32, depth: u16, colour: u32) {
     let old = band.colour[i];
     let old_a = old >> 24;
-    // Coverage composes as a + old_a (1 - a); colour as the face over what was there, weighted
-    // by how much of each shows.
-    let out_a = a + old_a * (255 - a) / 255;
-    if out_a == 0 {
+    if old_a == 0 {
+        let a = (alpha * 255.0 + 0.5) as u32;
+        band.colour[i] = (colour & 0x00ff_ffff) | (a.min(255) << 24);
+        if a >= 128 {
+            band.depth[i] = depth;
+        }
         return;
     }
-    let under = old_a * (255 - a) / 255;
+    if old_a >= 255 {
+        return;
+    }
+    // What still shows through the nearer faces takes this face's colour.
+    let shows = ((255 - old_a) as f32 * alpha + 0.5) as u32;
+    let out_a = (old_a + shows).min(255);
     let channel = |shift: u32| {
-        let (f, u) = ((colour >> shift) & 0xff, (old >> shift) & 0xff);
-        ((f * a + u * under + out_a / 2) / out_a).min(255) << shift
+        let (near, far) = ((old >> shift) & 0xff, (colour >> shift) & 0xff);
+        ((near * old_a + far * shows + out_a / 2) / out_a.max(1)).min(255) << shift
     };
-    band.colour[i] = channel(16) | channel(8) | channel(0) | (out_a.min(255) << 24);
-    if alpha >= 0.5 {
+    band.colour[i] = channel(16) | channel(8) | channel(0) | (out_a << 24);
+    if old_a < 128 && out_a >= 128 {
         band.depth[i] = depth;
     }
 }
@@ -689,6 +1182,11 @@ pub fn draw_lines(
     let top = band.first_row as f32 - 2.0;
     let bottom = (band.first_row + band.rows) as f32 + 2.0;
     let width = band.width as f32;
+    let rows = band.first_row as f32..(band.first_row + band.rows) as f32;
+    // Whether a canvas point lies in this band, behind nearer faces.
+    let hidden = |x: f32, y: f32, d: f32| {
+        (0.0..width).contains(&x) && rows.contains(&y) && !visible(x as usize, y as usize, d)
+    };
     let segment = |band: &mut Band, a: &Vertex, b: &Vertex, fade: f32| {
         if !a.visible || !b.visible || fade <= 0.0 {
             return;
@@ -703,6 +1201,18 @@ pub fn draw_lines(
         if ba.max(bb) < 0.02 {
             return;
         }
+        // Behind a ridge at both ends and in the middle: not worth stepping.
+        let middle = (
+            (a.sx + b.sx) * 0.5,
+            (a.sy + b.sy) * 0.5,
+            (a.depth + b.depth) * 0.5,
+        );
+        if hidden(a.sx, a.sy, a.depth)
+            && hidden(b.sx, b.sy, b.depth)
+            && hidden(middle.0, middle.1, middle.2)
+        {
+            return;
+        }
         let end = |v: &Vertex, bright: f32| End {
             x: v.sx,
             y: v.sy,
@@ -712,25 +1222,34 @@ pub fn draw_lines(
         line(band, end(a, ba), end(b, bb), &visible);
     };
     for data in levels {
-        let rows = data.rows();
-        for r in 0..rows {
-            let odd_row = data.odd_row(r);
-            for j in 0..COLS {
-                let a = data.vertex(r, j);
-                if j + 1 < COLS {
-                    let b = data.vertex(r, j + 1);
-                    // Lines between the coarser level's rows fade out as their vertices morph.
-                    let fade = if odd_row {
-                        1.0 - (a.morph + b.morph) / 2.0
-                    } else {
-                        1.0
-                    };
+        // Lines between the coarser level's rows fade out as their vertices morph, and on the
+        // finest level's open sea, with distance.
+        let finest = data.spacing == SPACING;
+        let between = |a: &Vertex, b: &Vertex| {
+            let unmorphed = 1.0 - (a.morph + b.morph) / 2.0;
+            if finest {
+                let sea = 1.0 - (a.land + b.land) / 2.0;
+                let far = smoothstep(SEA_THIN.0, SEA_THIN.1, (a.depth + b.depth) / 2.0);
+                unmorphed * (1.0 - sea * far)
+            } else {
+                unmorphed
+            }
+        };
+        for r in 0..data.side {
+            let (lo, hi) = data.spans[r];
+            let odd_row = (data.origin.1 + r as i64) & 1 == 1;
+            for c in lo as usize..hi as usize {
+                let a = data.vertex(r, c);
+                let a_hole = data.in_hole(r, c);
+                if c + 1 < hi as usize && !(a_hole && data.in_hole(r, c + 1)) {
+                    let b = data.vertex(r, c + 1);
+                    let fade = if odd_row { between(a, b) } else { 1.0 };
                     segment(band, a, b, fade * a.thin_row.min(b.thin_row));
                 }
-                if r + 1 < rows {
-                    let b = data.vertex(r + 1, j);
-                    let fade = if odd_col(j) {
-                        1.0 - (a.morph + b.morph) / 2.0
+                if r + 1 < data.side && data.has(r + 1, c) && !(a_hole && data.in_hole(r + 1, c)) {
+                    let b = data.vertex(r + 1, c);
+                    let fade = if (data.origin.0 + c as i64) & 1 == 1 {
+                        between(a, b)
                     } else {
                         1.0
                     };
@@ -745,10 +1264,13 @@ pub fn draw_lines(
 mod tests {
     use super::*;
 
-    fn frame(camera_z: f64) -> TerrainFrame {
+    fn frame(time: f64) -> TerrainFrame {
+        let (camera_x, camera_z) = ship_position(time);
         TerrainFrame {
+            camera_x,
             camera_z,
-            time: camera_z / SPEED,
+            camera_height: CAMERA_HEIGHT,
+            time,
             sin_yaw: 0.0,
             cos_yaw: 1.0,
             focal: 1371.0,
@@ -758,117 +1280,138 @@ mod tests {
         }
     }
 
+    fn prepared(seed: u64, f: &TerrainFrame) -> Terrain {
+        let terrain = Terrain::new(seed);
+        terrain.warm(f.time);
+        for l in 0..LEVELS {
+            terrain.prepare(l, f);
+        }
+        terrain
+    }
+
     #[test]
-    fn levels_meet_on_a_shared_row_and_fit_their_rings() {
-        for camera_z in [0.0, 123.4, 9_876.5, 3.6e6] {
-            let mut previous_end: Option<f64> = None;
+    fn each_level_is_centred_on_the_ship_and_its_hole_is_the_finer_level() {
+        for time in [0.0, 12.3, 987.6, 3.6e4] {
+            let f = frame(time);
+            let terrain = prepared(1, &f);
             for l in 0..LEVELS {
-                let (first, last) = drawn_rows(l, camera_z);
-                let (spacing, _, _) = level(l);
+                let data = terrain.levels[l].read().unwrap();
+                let (ci, ck) = data.camera;
+                let half = data.half as f64;
                 assert!(
-                    (last - first + 3) as usize <= RING,
-                    "level {l} needs {} rows",
-                    last - first + 3
+                    (ci - half).abs() <= 1.0 && (ck - half).abs() <= 1.0,
+                    "level {l}"
                 );
-                if let Some(end) = previous_end {
-                    let start = first as f64 * spacing;
-                    assert!(
-                        (start - end).abs() < 1e-6,
-                        "level {l} starts at {start}, not {end}"
-                    );
+                if l == 0 {
+                    assert!(data.hole.is_none());
+                    continue;
                 }
-                previous_end = Some(last as f64 * spacing);
-                if l + 1 < LEVELS {
-                    // A level ends on the next level's grid.
-                    assert_eq!(last.rem_euclid(2), 0, "level {l}");
-                }
+                let finer = terrain.levels[l - 1].read().unwrap();
+                let (fi, fk) = finer.origin;
+                assert_eq!(fi % 2, 0);
+                assert_eq!(fk % 2, 0);
+                assert_eq!(
+                    data.hole,
+                    Some([fi / 2, fi / 2 + finer.half, fk / 2, fk / 2 + finer.half]),
+                    "level {l} at {time}"
+                );
             }
         }
     }
 
     #[test]
-    fn rows_come_into_the_ring_once_and_stay_put() {
-        let terrain = Terrain::new(1);
+    fn the_store_keeps_what_it_made_and_makes_what_comes_into_range() {
+        let terrain = Terrain::new(2);
         terrain.warm(0.0);
-        let before = terrain.levels[0].read().unwrap().base.clone();
-        let (first, _) = drawn_rows(0, 0.0);
-        // Fly one row: a new row appears, the others keep their bytes.
-        let f = frame(SPACING);
+        // Sail on for a minute: the level-0 centre moves many cells.
+        let f = frame(60.0);
         terrain.prepare(0, &f);
-        let data = terrain.levels[0].read().unwrap();
-        let slot = |k: i64| k.rem_euclid(RING as i64) as usize;
-        for k in first..first + 10 {
-            let s = slot(k);
-            assert_eq!(
-                &data.base[s * COLS..(s + 1) * COLS],
-                &before[s * COLS..(s + 1) * COLS]
-            );
+        let fresh = Terrain::new(2);
+        fresh.warm(60.0);
+        let (a, b) = (
+            terrain.levels[0].read().unwrap(),
+            fresh.levels[0].read().unwrap(),
+        );
+        assert_ne!(a.stored, Some((-HALVES[0] - 1, -HALVES[0] - 1)));
+        assert_eq!(a.stored, b.stored);
+        assert!(a.store == b.store, "the stores differ");
+    }
+
+    #[test]
+    fn the_sea_lies_round_the_ship_and_mountains_and_prairie_rise_inland() {
+        let terrain = Terrain::new(3);
+        let (s, c) = HEADING.sin_cos();
+        // A world point `along` metres down the course from the ship and `across` towards the
+        // coast.
+        let at = |time: f64, along: f64, across: f64| {
+            let (x, z) = ship_position(time);
+            let across = across * COAST_SIDE;
+            terrain.ground(x + along * s + across * c, z + along * c - across * s)
+        };
+        let mut nearest_shore = f64::MAX;
+        let mut farthest_shore: f64 = 0.0;
+        let (mut peak, mut prairie_max): (f32, f32) = (0.0, 0.0);
+        for step in 0..60 {
+            let time = step as f64 * 97.0;
+            // The side away from the coast and dead ahead are open sea.
+            assert_eq!(at(time, 0.0, -1500.0)[1], 0.0);
+            assert_eq!(at(time, 1500.0, 0.0)[1], 0.0);
+            let shore = (0..400)
+                .map(|n| n as f64 * 10.0)
+                .find(|&across| at(time, 0.0, across)[1] >= 0.5)
+                .expect("no shore within 4 km");
+            nearest_shore = nearest_shore.min(shore);
+            farthest_shore = farthest_shore.max(shore);
+            for n in 0..60 {
+                let inland = n as f64 * 100.0;
+                let h = at(time, 0.0, shore + inland)[0];
+                if (1500.0..4500.0).contains(&inland) {
+                    peak = peak.max(h);
+                }
+                if inland >= 5600.0 {
+                    prairie_max = prairie_max.max(h);
+                }
+            }
         }
-        let fresh = Terrain::new(1);
-        fresh.warm(SPACING);
-        let fresh_data = fresh.levels[0].read().unwrap();
-        let (_, last) = drawn_rows(0, SPACING);
-        let s = slot(last + 1);
-        assert_eq!(
-            &data.base[s * COLS..(s + 1) * COLS],
-            &fresh_data.base[s * COLS..(s + 1) * COLS]
+        assert!(
+            nearest_shore >= 1700.0 && farthest_shore <= 3100.0,
+            "shore {nearest_shore}..{farthest_shore} m off"
+        );
+        assert!((600.0..=1000.0).contains(&peak), "tallest peak {peak} m");
+        assert!(
+            prairie_max > 10.0 && prairie_max < 80.0,
+            "prairie {prairie_max} m"
         );
     }
 
     #[test]
-    fn mountains_rise_in_the_background_and_the_foreground_is_sea() {
-        let terrain = Terrain::new(2);
-        let f = frame(5000.0);
-        terrain.warm(f.camera_z);
-        let mut sea_max: f32 = 0.0;
-        let mut mountain_max: f32 = 0.0;
-        for l in 0..LEVELS {
-            terrain.prepare(l, &f);
-            let data = terrain.levels[l].read().unwrap();
-            let (spacing, _, _) = level(l);
-            for r in 0..data.rows() {
-                let d = (data.first + r as i64) as f64 * spacing - f.camera_z;
-                for j in 0..COLS {
-                    let v = data.vertex(r, j);
-                    let y = CAMERA_HEIGHT - (v.sy - f.horizon) * v.depth / f.focal;
-                    if d < 900.0 {
-                        sea_max = sea_max.max(y.abs());
-                        assert!(v.land < 0.01);
-                    }
-                    if (2500.0..4500.0).contains(&d) {
-                        mountain_max = mountain_max.max(y);
-                    }
-                }
-            }
-        }
-        assert!(sea_max < 3.0, "sea swell {sea_max}");
-        assert!(mountain_max > 150.0, "tallest mountain {mountain_max}");
-    }
-
-    #[test]
-    fn levels_morph_onto_the_coarser_grid_at_their_far_edge() {
-        let terrain = Terrain::new(3);
-        let f = frame(777.0);
-        terrain.warm(f.camera_z);
-        terrain.prepare(1, &f);
+    fn a_level_morphs_onto_the_coarser_grid_at_its_outer_edge() {
+        let f = frame(77.7);
+        let terrain = prepared(3, &f);
         let data = terrain.levels[1].read().unwrap();
-        let last = data.rows() - 1;
-        assert!(!data.odd_row(last));
-        // On the far row, an in-between column sits exactly between its neighbours.
-        for j in 1..COLS - 1 {
-            if odd_col(j) {
-                let (a, b, c) = (
-                    data.vertex(last, j - 1),
-                    data.vertex(last, j),
-                    data.vertex(last, j + 1),
+        // Looking along world z is looking towards +k and -i: the far edge is the last row.
+        let r = data.side - 1;
+        let (lo, hi) = data.spans[r];
+        let mut checked = 0;
+        for c in lo as usize + 1..hi as usize - 1 {
+            if (data.origin.0 + c as i64) & 1 == 1 {
+                let (a, b, d) = (
+                    data.vertex(r, c - 1),
+                    data.vertex(r, c),
+                    data.vertex(r, c + 1),
                 );
                 assert!((b.morph - 1.0).abs() < 1e-6);
-                let mid = (a.sy + c.sy) / 2.0;
-                assert!((b.sy - mid).abs() < 0.05, "column {j}: {} vs {mid}", b.sy);
+                // Back to world heights: perspective moves the screen midpoint.
+                let y = |v: &Vertex| f.camera_height - (v.sy - f.horizon) * v.depth / f.focal;
+                let mid = (y(a) + y(d)) / 2.0;
+                assert!((y(b) - mid).abs() < 0.05, "column {c}: {} vs {mid}", y(b));
+                checked += 1;
             }
         }
-        // Near rows don't morph.
-        assert!(data.vertex(0, 1).morph == 0.0);
+        assert!(checked > 10, "only {checked} edge vertices in view");
+        // Vertices near the ship don't morph.
+        let near = data.vertex(data.half as usize + 8, data.half as usize - 8);
+        assert_eq!(near.morph, 0.0);
     }
 
     #[test]
@@ -878,52 +1421,261 @@ mod tests {
             z: 50_000.0,
             time: 10.0,
         };
-        // Two seconds on, the ring is 700 m out.
-        let at = |dist: f32, time: f64| shock_lift(&impact, time, 100.0 + dist, 50_000.0);
-        assert!(at(700.0, 12.0) > 0.6);
-        assert!(at(700.0, 12.0) > at(400.0, 12.0) * 5.0);
+        // Two seconds on, the ring is two seconds of SHOCK_SPEED out.
+        let ring = SHOCK_SPEED * 2.0;
+        let at =
+            |dist: f32, time: f64| shock_lift(&impact, time, 100.0 + f64::from(dist), 50_000.0);
+        assert!(at(ring, 12.0) > 0.6);
+        assert!(at(ring, 12.0) > at(ring - 3.0 * SHOCK_WIDTH, 12.0) * 5.0);
         assert_eq!(at(0.0, 9.0), 0.0, "before the impact");
         assert_eq!(
-            at(700.0, 10.0 + f64::from(SHOCK_LIFE)),
+            at(ring, 10.0 + f64::from(SHOCK_LIFE)),
             0.0,
             "after its life"
         );
-        assert!(at(1400.0, 14.0) < at(700.0, 12.0), "it fades as it spreads");
-        // Through the terrain: an impact's ring brightens the vertices it passes.
-        let terrain = Terrain::new(4);
-        let mut f = frame(0.0);
-        terrain.warm(0.0);
+        assert!(
+            at(ring * 2.0, 14.0) < at(ring, 12.0),
+            "it fades as it spreads"
+        );
+        // Through the terrain: an impact 3 km ahead brightens the vertices its ring passes.
+        let mut f = frame(40.0);
         f.impacts[0] = Some(Impact {
-            x: 0.0,
-            z: 3000.0,
+            x: f.camera_x,
+            z: f.camera_z + 3000.0,
             time: f.time - 1.0,
         });
-        terrain.prepare(4, &f);
-        let data = terrain.levels[4].read().unwrap();
-        let lifted = data.vertices[..data.rows() * COLS]
-            .iter()
-            .filter(|v| v.lift > 0.5)
-            .count();
+        let terrain = prepared(4, &f);
+        let lifted: usize = (0..LEVELS)
+            .map(|l| {
+                let data = terrain.levels[l].read().unwrap();
+                (0..SIDE)
+                    .flat_map(|r| {
+                        let (lo, hi) = data.spans[r];
+                        (lo as usize..hi as usize).map(move |c| (r, c))
+                    })
+                    .filter(|&(r, c)| data.vertex(r, c).lift > 0.5)
+                    .count()
+            })
+            .sum();
         assert!(lifted > 0, "no vertex on the ring was lifted");
     }
 
     #[test]
     fn vertices_follow_the_float_horizon_exactly() {
         let terrain = Terrain::new(6);
-        let f = frame(2222.0);
-        terrain.warm(f.camera_z);
+        let f = frame(222.2);
+        terrain.warm(f.time);
         let at = |horizon: f32| {
             let frame = TerrainFrame { horizon, ..f };
             terrain.prepare(3, &frame);
             let data = terrain.levels[3].read().unwrap();
-            data.vertices[..data.rows() * COLS].to_vec()
+            (0..SIDE)
+                .flat_map(|r| {
+                    let (lo, hi) = data.spans[r];
+                    (lo as usize..hi as usize).map(move |c| (r, c))
+                })
+                .map(|(r, c)| *data.vertex(r, c))
+                .collect::<Vec<_>>()
         };
         let (a, b) = (at(756.0), at(756.37));
+        assert!(a.len() > 1000);
         for (u, v) in a.iter().zip(&b) {
             if u.visible {
                 assert!((v.sy - u.sy - 0.37).abs() < 1e-3, "{} -> {}", u.sy, v.sy);
                 assert_eq!(u.sx, v.sx);
             }
+        }
+    }
+
+    /// Fills the faces far to near, each overwriting the pixel centres it covers: the painter's
+    /// reference for the front-to-back fill.
+    fn painted(levels: &[&LevelData], width: usize, height: usize) -> Vec<u16> {
+        let mut faces = Vec::new();
+        for data in levels {
+            data.front_to_back((f32::MIN, f32::MAX), |r, c| {
+                let q = [
+                    *data.vertex(r, c),
+                    *data.vertex(r, c + 1),
+                    *data.vertex(r + 1, c + 1),
+                    *data.vertex(r + 1, c),
+                ];
+                // As fill: open sea is left to compose.
+                if q.iter().all(|v| v.visible) && q.iter().any(|v| v.land > 0.0) {
+                    let depth = q.iter().map(|v| v.depth).sum::<f32>() / 4.0;
+                    faces.push((depth, q.map(|v| (v.sx * 0.5, v.sy * 0.5))));
+                }
+            });
+        }
+        faces.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out = vec![SKY; width * height];
+        for (depth, p) in faces {
+            let code = depth_code(depth);
+            for tri in [[p[0], p[1], p[2]], [p[0], p[2], p[3]]] {
+                let ymin = tri.iter().map(|v| v.1).fold(f32::MAX, f32::min).max(0.0);
+                let ymax = tri.iter().map(|v| v.1).fold(f32::MIN, f32::max);
+                for y in ymin as usize..(ymax.max(0.0) as usize + 1).min(height) {
+                    // Where `face` samples a solid pixel: its column's centre, at the row's top.
+                    let (s0, s1) = span_at(&tri, y as f32, width as i64);
+                    for x in s0..s1 {
+                        out[y * width + x as usize] = code;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_front_to_back_fill_matches_a_painter_far_to_near() {
+        // The coast is to port. The last view turns to it: rays there cross several cells of
+        // a line, over land, so the order within a line counts.
+        for (time, yaw) in [(30.0, 0.0f32), (400.0, -0.3), (900.0, 0.35), (600.0, -1.2)] {
+            let f = TerrainFrame {
+                sin_yaw: yaw.sin(),
+                cos_yaw: yaw.cos(),
+                ..frame(time)
+            };
+            let terrain = prepared(7, &f);
+            let guards: Vec<_> = terrain.levels.iter().map(|l| l.read().unwrap()).collect();
+            let levels: Vec<&LevelData> = guards.iter().map(|g| &**g).collect();
+            let (width, height) = (960, 540);
+            let mut depth = vec![SKY; width * height];
+            let mut colour = vec![0u32; width * height];
+            fill(
+                &levels,
+                &mut FillBand {
+                    depth: &mut depth,
+                    colour: &mut colour,
+                    width,
+                    first_row: 0,
+                    rows: height,
+                },
+            );
+            let reference = painted(&levels, width, height);
+            // Every pixel the painter covers must be covered by the fill at a depth within 3% (or
+            // 16 m), within a pixel: the two rasterisers place shared edges a pixel apart and
+            // blend sub-pixel top edges differently. A face drawn in the wrong order, or a hole,
+            // disagrees over its whole area.
+            let (mut solid, mut same) = (0usize, 0usize);
+            for y in 1..height - 1 {
+                for x in 1..width - 1 {
+                    let want = reference[y * width + x];
+                    if want == SKY {
+                        continue;
+                    }
+                    solid += 1;
+                    let close = |d: u16| {
+                        let (a, b) = (f32::from(want), f32::from(d));
+                        d != SKY && (a - b).abs() <= (0.03 * a).max(8.0)
+                    };
+                    let near = (y - 1..=y + 1)
+                        .any(|yy| (x - 1..=x + 1).any(|xx| close(depth[yy * width + xx])));
+                    same += usize::from(near);
+                }
+            }
+            let share = same as f64 / solid as f64;
+            assert!(solid > 20_000, "only {solid} solid pixels");
+            assert!(share > 0.99, "yaw {yaw}: {share:.4} of solid pixels agree");
+        }
+    }
+
+    /// `cargo test --release --lib fill_bench -- --ignored --nocapture`: single-band fill and
+    /// line times at full half resolution, for tuning.
+    #[test]
+    #[ignore]
+    fn fill_bench() {
+        let (width, height) = (960usize, 540usize);
+        let mut depth = vec![SKY; width * height];
+        let mut colour = vec![0u32; width * height];
+        let mut canvas = vec![0u8; width * 2 * height * 2 * 4];
+        let (mut fills, mut lines) = (0.0f64, 0.0f64);
+        let frames = [100.0, 400.0, 700.0, 1000.0];
+        for time in frames {
+            let f = frame(time);
+            let terrain = prepared(1, &f);
+            let guards: Vec<_> = terrain.levels.iter().map(|l| l.read().unwrap()).collect();
+            let levels: Vec<&LevelData> = guards.iter().map(|g| &**g).collect();
+            for rep in 0..12 {
+                let started = std::time::Instant::now();
+                fill(
+                    &levels,
+                    &mut FillBand {
+                        depth: &mut depth,
+                        colour: &mut colour,
+                        width,
+                        first_row: 0,
+                        rows: height,
+                    },
+                );
+                let filled = started.elapsed().as_secs_f64();
+                let started = std::time::Instant::now();
+                draw_lines(
+                    &levels,
+                    &mut Band {
+                        pixels: &mut canvas,
+                        width: width * 2,
+                        first_row: 0,
+                        rows: height * 2,
+                    },
+                    &depth,
+                    width,
+                    0,
+                    1.0,
+                );
+                if rep >= 2 {
+                    fills += filled;
+                    lines += started.elapsed().as_secs_f64();
+                }
+            }
+        }
+        let n = (frames.len() * 10) as f64;
+        eprintln!(
+            "BENCH fill {:.3} ms, lines {:.3} ms",
+            fills / n * 1e3,
+            lines / n * 1e3
+        );
+    }
+
+    /// `cargo test --release --lib parallax_rates -- --ignored --nocapture`: how fast
+    /// world-fixed land straight ahead of the resting view slides across it, in degrees a
+    /// second, from the ship's own path; the camera's turning comes on top.
+    #[test]
+    #[ignore]
+    fn parallax_rates() {
+        let terrain = Terrain::new(1);
+        for (name, inland) in [
+            ("shore", 0.0),
+            ("foothills", 800.0),
+            ("mid-hills", 1500.0),
+            ("peaks", 3000.0),
+            ("far peaks", 4500.0),
+            ("prairie", 6000.0),
+        ] {
+            let (mut sum, mut n, mut distance) = (0.0f64, 0, 0.0f64);
+            for step in 0..20 {
+                let time = 40.0 + step as f64 * 61.0;
+                let (x, z) = ship_position(time);
+                // March along azimuth 0 until `inland` metres past the shore.
+                let shore = (0..2000)
+                    .map(|i| i as f64 * 10.0)
+                    .find(|&d| terrain.ground(x, z + d)[1] >= 0.5)
+                    .expect("no shore ahead");
+                let target = (x, z + shore + inland / (40.0f64.to_radians().cos()));
+                let azimuth = |t: f64| {
+                    let (sx, sz) = ship_position(t);
+                    (target.0 - sx).atan2(target.1 - sz)
+                };
+                sum += (azimuth(time + 0.5) - azimuth(time - 0.5))
+                    .abs()
+                    .to_degrees();
+                distance += (target.1 - z).hypot(target.0 - x);
+                n += 1;
+            }
+            eprintln!(
+                "RATE {name}: {:.3} deg/s at {:.1} km",
+                sum / f64::from(n),
+                distance / f64::from(n) / 1000.0
+            );
         }
     }
 
@@ -939,6 +1691,69 @@ mod tests {
         assert!(luma(line_colour(1.0, 1.0, 0.0)) < 0.25);
         assert!(luma(line_colour(1.0, 1.0, 1.0)) < 0.35);
         assert_eq!(unpack(pack([3.125, 0.5, 31.0])), [3.125, 0.5, 31.0]);
+    }
+
+    #[test]
+    fn nearer_faces_hide_farther_ones_and_hidden_faces_are_skipped() {
+        let (width, rows) = (32usize, 24usize);
+        let mut depth = vec![SKY; width * rows];
+        let mut colour = vec![0u32; width * rows];
+        let mut band = FillBand {
+            depth: &mut depth,
+            colour: &mut colour,
+            width,
+            first_row: 0,
+            rows,
+        };
+        let mut occlusion = Occlusion::new(width, rows);
+        // A near face covering rows 10 down, then a far face from row 4 down: the far one only
+        // shows in rows 4 to 9.
+        face(
+            &mut band,
+            &mut occlusion,
+            [(-1.0, 10.0), (40.0, 10.0), (-1.0, 60.0)],
+            100,
+            0x11,
+        );
+        face(
+            &mut band,
+            &mut occlusion,
+            [(40.0, 10.0), (40.0, 60.0), (-1.0, 60.0)],
+            100,
+            0x11,
+        );
+        occlusion.commit();
+        face(
+            &mut band,
+            &mut occlusion,
+            [(-1.0, 4.0), (40.0, 4.0), (-1.0, 60.0)],
+            900,
+            0x22,
+        );
+        face(
+            &mut band,
+            &mut occlusion,
+            [(40.0, 4.0), (40.0, 60.0), (-1.0, 60.0)],
+            900,
+            0x22,
+        );
+        occlusion.commit();
+        for y in 0..rows {
+            let c = colour[y * width + 16] & 0xff;
+            let want = if y < 4 {
+                0
+            } else if y < 10 {
+                0x22
+            } else {
+                0x11
+            };
+            assert_eq!(c, want, "row {y}");
+        }
+        assert_eq!(depth[12 * width + 16], 100);
+        assert_eq!(depth[6 * width + 16], 900);
+        // A face wholly below the covered rows is skipped outright.
+        assert!(occlusion.hides(0.0, 31.0, 5.0));
+        assert!(!occlusion.hides(0.0, 31.0, 3.0));
     }
 
     #[test]
