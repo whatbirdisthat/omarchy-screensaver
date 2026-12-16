@@ -315,7 +315,7 @@ impl Scene {
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
             projector: quarter_projector,
-            drift: Clouds::drift(time),
+            drift: Clouds::drift(time, (camera_x, camera_z)),
             sun: (sun.x / 2.0, sun.y / 2.0),
             sun_radius: sun.radius / 2.0,
             sun_heading: [sun_sin, sun_cos],

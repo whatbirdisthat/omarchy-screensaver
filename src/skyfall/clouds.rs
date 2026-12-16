@@ -49,6 +49,16 @@ pub struct Layer {
     pub field: usize,
 }
 
+/// World units are kilometres: the planes sit 0.6, 2 and 6 km over the eye.
+const METRES_PER_UNIT: f64 = 1000.0;
+/// The weather: a slow, broad field of humidity (the warp texture, sampled this coarsely, in
+/// warp texels per kilometre: about a 40 km cycle) that drifts across the wind at this
+/// speed, in kilometres a second, and shifts each layer's coverage threshold by this much per
+/// unit of the field, so clouds form and thin as it passes rather than only sliding.
+const WEATHER_SCALE: f32 = 1.6;
+const WEATHER_DRIFT: [f64; 2] = [-0.06, 0.1];
+const WEATHER_SWING: f32 = 0.16;
+
 /// A top edge far above any view, for layers that are not bands. Finite, so the fade
 /// arithmetic never meets infinity times zero.
 const NO_TOP: (f32, f32) = (1.0e3, 2.0e3);
@@ -357,16 +367,40 @@ impl Rows {
 pub struct Drift {
     pub wind: [f32; 2],
     pub warp: [f32; 2],
+    /// Where the weather field sits under this layer, in warp texels.
+    pub weather: [f32; 2],
 }
 
 impl Clouds {
-    /// Each layer's drift at `time`. The fields tile, so the offsets are wrapped to a tile in
-    /// f64 and keep full precision however long the scene runs.
-    pub fn drift(time: f64) -> [Drift; 3] {
-        let wrap = |rate: f32, tile: usize| (f64::from(rate) * time).rem_euclid(tile as f64) as f32;
-        LAYERS.map(|layer| Drift {
-            wind: layer.wind.map(|w| wrap(w, FIELD)),
-            warp: layer.warp_drift.map(|w| wrap(w * WARP as f32, WARP)),
+    /// Each layer's drift at `time` with the eye at world position `camera`, in metres: the
+    /// wind, and the ship's travel under planes fixed in the world. The fields tile, so the
+    /// offsets are wrapped to a tile in f64 and keep full precision however long the scene
+    /// runs.
+    pub fn drift(time: f64, camera: (f64, f64)) -> [Drift; 3] {
+        let eye = [camera.0 / METRES_PER_UNIT, camera.1 / METRES_PER_UNIT];
+        let wrap = |offset: f64, tile: usize| offset.rem_euclid(tile as f64) as f32;
+        let mut index = 0.0;
+        LAYERS.map(|layer| {
+            index += 1.0;
+            let wind: [f32; 2] = std::array::from_fn(|i| {
+                let offset = eye[i] * f64::from(layer.scale) + f64::from(layer.wind[i]) * time;
+                wrap(offset, FIELD)
+            });
+            let warp: [f32; 2] = std::array::from_fn(|i| {
+                let offset = eye[i] * f64::from(layer.warp_scale)
+                    + f64::from(layer.warp_drift[i]) * WARP as f64 * time;
+                wrap(offset, WARP)
+            });
+            // Each layer sees its own stretch of the weather, a little apart from the others.
+            let weather: [f32; 2] = std::array::from_fn(|i| {
+                let offset = (eye[i] + WEATHER_DRIFT[i] * time) * f64::from(WEATHER_SCALE);
+                wrap(offset + 17.0 * index, WARP)
+            });
+            Drift {
+                wind,
+                warp,
+                weather,
+            }
         })
     }
 
@@ -476,6 +510,7 @@ impl Clouds {
                 mip: self.textures[layer.field].mip(footprint.max(1.0).log2()),
                 wind: drift.wind,
                 warp: drift.warp,
+                weather: drift.weather,
                 cover_low: layer.threshold - layer.softness,
                 cover_inv: 0.5 / layer.softness,
                 fade_inv: 1.0 / (layer.fade.1 - layer.fade.0),
@@ -516,7 +551,16 @@ impl Clouds {
                 let u = wx * layer.scale + row_layer.wind[0] + warp[0] * layer.warp_push;
                 let v = wz * layer.scale + row_layer.wind[1] + warp[1] * layer.warp_push;
                 let [value, gx, gy] = row_layer.mip.sample(u, v);
-                let cover = unit_smooth((value - row_layer.cover_low) * row_layer.cover_inv);
+                // Humid air lowers the threshold, dry air raises it.
+                let [humid, _] = bilinear(
+                    &self.warp,
+                    WARP,
+                    wx * WEATHER_SCALE + row_layer.weather[0],
+                    wz * WEATHER_SCALE + row_layer.weather[1],
+                );
+                let cover = unit_smooth(
+                    (value - row_layer.cover_low + WEATHER_SWING * humid) * row_layer.cover_inv,
+                );
                 if cover <= 0.0 {
                     continue;
                 }
@@ -552,6 +596,7 @@ struct RowLayer<'a> {
     mip: Mip<'a>,
     wind: [f32; 2],
     warp: [f32; 2],
+    weather: [f32; 2],
     cover_low: f32,
     cover_inv: f32,
     fade_inv: f32,
@@ -671,9 +716,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_planes_stay_put_as_the_ship_sails_and_the_weather_moves_across_them() {
+        let wrapped = |a: f32, b: f32, tile: usize| (b - a).rem_euclid(tile as f32);
+        // A kilometre of travel moves each layer's field by its scale, in texels.
+        let (here, there) = (
+            Clouds::drift(30.0, (0.0, 0.0)),
+            Clouds::drift(30.0, (1000.0, 0.0)),
+        );
+        for (layer, (a, b)) in LAYERS.iter().zip(here.iter().zip(&there)) {
+            let moved = wrapped(a.wind[0], b.wind[0], FIELD);
+            assert!(
+                (moved - layer.scale).abs() < 1e-3,
+                "{moved} vs {}",
+                layer.scale
+            );
+            assert_eq!(a.wind[1], b.wind[1]);
+        }
+        // Over a minute the weather slides by its drift, not with the wind.
+        let (now, later) = (
+            Clouds::drift(0.0, (0.0, 0.0)),
+            Clouds::drift(60.0, (0.0, 0.0)),
+        );
+        let slid = wrapped(now[1].weather[1], later[1].weather[1], WARP);
+        let want = (WEATHER_DRIFT[1] * 60.0) as f32 * WEATHER_SCALE;
+        assert!((slid - want).abs() < 1e-3, "{slid} vs {want}");
+        // And each layer sees a different stretch of it.
+        assert_ne!(now[0].weather, now[1].weather);
+    }
+
+    #[test]
     fn drift_stays_within_a_tile_however_long_the_scene_runs() {
         for time in [0.0, 1.0, 95.5, 3600.0 * 24.0, 3600.0 * 24.0 * 365.0] {
-            for drift in Clouds::drift(time) {
+            for drift in Clouds::drift(time, (0.0, 0.0)) {
                 assert!(
                     drift.wind.iter().all(|w| (0.0..FIELD as f32).contains(w)),
                     "{time}"
@@ -686,7 +760,10 @@ mod tests {
         }
         // A frame later the drift has moved by about one frame of wind, a year in as on day one.
         let step = |time: f64| {
-            let (a, b) = (Clouds::drift(time)[1], Clouds::drift(time + 1.0 / 60.0)[1]);
+            let (a, b) = (
+                Clouds::drift(time, (0.0, 0.0))[1],
+                Clouds::drift(time + 1.0 / 60.0, (0.0, 0.0))[1],
+            );
             (b.wind[0] - a.wind[0]).rem_euclid(FIELD as f32)
         };
         let expected = LAYERS[1].wind[0] / 60.0;
@@ -708,7 +785,7 @@ mod tests {
         let sky = projector.horizon.ceil() as usize;
         let frame = |rows| CloudFrame {
             projector,
-            drift: Clouds::drift(5.0),
+            drift: Clouds::drift(5.0, (0.0, 0.0)),
             sun: (30.0, 18.0),
             sun_radius: 1.0,
             sun_heading: [0.2, 0.98],
