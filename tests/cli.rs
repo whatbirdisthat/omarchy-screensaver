@@ -104,9 +104,13 @@ fn headless_skyfall_stays_dim() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("frames=120 size=320x180"), "{stdout}");
     assert!(stdout.contains("backend=skyfall"), "{stdout}");
-    let (mean, peak) = (stat(&stdout, "mean_luma"), stat(&stdout, "peak_luma"));
+    // Y' in percent: the mean, the 99.99th percentile, and the brightest pixel.
+    let mean = stat(&stdout, "mean_luma");
+    let peak = stat(&stdout, "peak_luma");
+    let max = stat(&stdout, "max_luma");
     assert!(0.0 < mean && mean <= 8.0, "{stdout}");
     assert!(mean <= peak && peak <= 35.0, "{stdout}");
+    assert!(peak <= max && max <= 50.0, "{stdout}");
     assert!(stat(&stdout, "avg_ms") > 0.0, "{stdout}");
 
     let image = std::fs::read(&ppm).unwrap();

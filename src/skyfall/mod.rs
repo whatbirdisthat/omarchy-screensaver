@@ -7,11 +7,13 @@
 pub mod fb;
 pub mod palette;
 
+use std::thread;
+
 use anyhow::{Result, bail};
 
 use self::{
     fb::{Fb, bands},
-    palette::{LUMA_CAP, bayer_threshold, cap_luminance, dither_pixel, hex, to_linear, to_srgb},
+    palette::{LUMA_CAP, bayer_threshold, cap_luma, dither_pixel, hex, to_linear, to_srgb},
 };
 
 /// The name `--effect` and the random rotation know this scene by.
@@ -56,9 +58,11 @@ impl Scene {
         Self {
             seed,
             time: 0.0,
-            // One thread by default: each band thread std::thread::scope spawns allocates, which
-            // breaks zero allocations per frame. `make benchmark` measures both.
-            threads: 1,
+            // Spawning a scope's threads allocates a bounded, constant amount per frame; buffers
+            // and data allocate nothing. `make benchmark` measures 1 and 4 threads.
+            threads: thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(MAX_THREADS),
             targets: Vec::new(),
         }
     }
@@ -115,7 +119,7 @@ impl Scene {
                 for (offset, row) in band.chunks_exact_mut(fb_width).enumerate() {
                     let y = first_row + offset;
                     // A row is one colour, so its dithered pixels repeat every 8 columns.
-                    let srgb = to_srgb(cap_luminance(rows_linear[y].map(|c| c * fade), LUMA_CAP));
+                    let srgb = cap_luma(to_srgb(rows_linear[y].map(|c| c * fade)), LUMA_CAP);
                     let pattern: [u32; 8] =
                         std::array::from_fn(|x| dither_pixel(srgb, bayer_threshold(x, y)));
                     for (x, pixel) in row.iter_mut().enumerate() {
@@ -226,10 +230,10 @@ mod tests {
     fn the_first_frame_is_black_and_opaque_and_the_fade_brightens() {
         let first = frame(1, 0.0, 64, 36, 2);
         assert!(first.chunks(4).all(|px| px == [0, 0, 0, 255]));
-        let half = luma_stats(&frame(1, 0.75, 64, 36, 2)).0;
-        let full = luma_stats(&frame(1, 1.5, 64, 36, 2)).0;
+        let half = luma_stats(&frame(1, 0.75, 64, 36, 2)).mean;
+        let full = luma_stats(&frame(1, 1.5, 64, 36, 2)).mean;
         assert!(0.0 < half && half < full, "{half} {full}");
-        assert_eq!(full, luma_stats(&frame(1, 3.0, 64, 36, 2)).0);
+        assert_eq!(full, luma_stats(&frame(1, 3.0, 64, 36, 2)).mean);
     }
 
     #[test]

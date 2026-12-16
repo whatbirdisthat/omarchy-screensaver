@@ -478,8 +478,8 @@ fn raster_surface(
             }));
         }
     };
-    let can_update_incrementally =
-        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
+    let can_update_incrementally = surface.rendered_grid == (cols, rows)
+        && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -492,7 +492,15 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
+        rasterizer.render(
+            pixels,
+            width,
+            height,
+            cells,
+            cols,
+            rows,
+            surface.scale,
+        )?;
         Some(Damage {
             x: 0,
             y: 0,

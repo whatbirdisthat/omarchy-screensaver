@@ -134,12 +134,15 @@ fn run_headless_scene(
             .context("the animation stopped being a scene")?;
         scene.render(&mut canvas, width, height, 1)?;
     }
-    let (mean_luma, peak_luma) = skyfall::palette::luma_stats(&canvas);
+    // Luma is Y': Rec. 709 weights on the sRGB values, unlinearised. The peak is the 99.99th
+    // percentile, the max the brightest pixel.
+    let luma = skyfall::palette::luma_stats(&canvas);
     let (avg_ms, p99_ms) = render_times(&mut times);
     println!(
-        "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} effect={} backend=skyfall",
-        mean_luma * 100.0,
-        peak_luma * 100.0,
+        "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% max_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} effect={} backend=skyfall",
+        luma.mean * 100.0,
+        luma.peak * 100.0,
+        luma.max * 100.0,
         animation.effect_name(),
     );
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {

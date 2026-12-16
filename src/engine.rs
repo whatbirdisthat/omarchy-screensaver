@@ -90,7 +90,15 @@ impl Animation {
     pub fn advance_deferred(&mut self) -> Result<()> {
         if let Running::Scene(scene) = &mut self.running {
             scene.step(1.0 / f64::from(FRAME_RATE));
-            return Ok(());
+            let pinned = self.options.effect.as_deref() == Some(skyfall::NAME);
+            if pinned || scene.time() < SCENE_SECONDS {
+                return Ok(());
+            }
+            // A scene the rotation picked ends like a text effect does, and the rotation picks again.
+            self.running = build(&self.input, &self.options, self.cols, self.rows)?;
+            if self.is_scene() {
+                return Ok(());
+            }
         }
         self.pending_frame = Some(self.next_frame()?);
         Ok(())
@@ -267,6 +275,10 @@ fn pick_effect(
 /// ttfx steps and the overlay redraws at this rate.
 pub const FRAME_RATE: u32 = 120;
 
+/// How long a scene the random rotation picked runs before it picks again. A pinned scene runs
+/// until dismissed.
+const SCENE_SECONDS: f64 = 90.0;
+
 fn terminal_config(options: &Options, cols: i32, rows: i32) -> TerminalConfig {
     TerminalConfig {
         frame_rate: i64::from(FRAME_RATE),
@@ -340,5 +352,31 @@ mod tests {
         let scene = animation.scene_mut().unwrap();
         assert_eq!(scene.seed(), 3);
         assert!((scene.time() - 1.0).abs() < 1e-9, "{}", scene.time());
+    }
+
+    fn scene_time_after(options: Options, seconds: f64) -> f64 {
+        let mut animation = Animation::new("x".into(), options, 10, 5).unwrap();
+        for _ in 0..(seconds * f64::from(FRAME_RATE)).round() as usize {
+            animation.advance_deferred().unwrap();
+        }
+        animation.scene_mut().expect("still a scene").time()
+    }
+
+    #[test]
+    fn a_pinned_scene_runs_on_and_a_rotated_one_picks_again_after_90_s() {
+        let pinned = Options {
+            effect: Some("skyfall".into()),
+            seed: Some(3),
+            ..Options::default()
+        };
+        assert!(scene_time_after(pinned, 95.0) > 94.0);
+        // Only skyfall is in the rotation, so the new pick is a fresh skyfall.
+        let rotated = Options {
+            include_effects: vec!["skyfall".into()],
+            seed: Some(3),
+            ..Options::default()
+        };
+        let time = scene_time_after(rotated, 95.0);
+        assert!((4.0..6.0).contains(&time), "{time}");
     }
 }

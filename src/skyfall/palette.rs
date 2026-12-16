@@ -1,11 +1,15 @@
-//! Colour: sRGB transfer functions, the luminance cap, and ordered dithering.
+//! Colour: sRGB transfer functions, luma and its cap, and ordered dithering.
 //!
 //! Colours are `[f32; 3]` in one of two spaces, named by the function that takes them: sRGB
-//! values in 0..=255 (gradient stops and dither input), or linear light in 0..=1 (fades, the
-//! cap, and luminance).
+//! values in 0..=255 (gradients, compositing, the cap and dither input), or linear light in
+//! 0..=1 (fades).
+//!
+//! Brightness limits are in luma, Y': the Rec. 709 weights applied to the sRGB values / 255,
+//! with no linearising. That is how meteor-background's figures are measured.
 
-/// The brightest a scene pixel may be, as Rec. 709 relative luminance of linear light.
+/// The brightest a steady scene pixel may be, in Y'.
 pub const LUMA_CAP: f32 = 0.35;
+const LUMA_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// A colour written as `0xRRGGBB`, as sRGB values in 0..=255.
 pub const fn hex(rgb: u32) -> [f32; 3] {
@@ -45,41 +49,75 @@ pub fn to_srgb(rgb: [f32; 3]) -> [f32; 3] {
     rgb.map(linear_to_srgb)
 }
 
-/// Rec. 709 relative luminance of a linear-light colour.
-pub fn luminance(linear: [f32; 3]) -> f32 {
-    0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+/// The luma Y' of an sRGB colour in 0..=255, in 0..=1.
+pub fn luma(srgb: [f32; 3]) -> f32 {
+    (LUMA_WEIGHTS[0] * srgb[0] + LUMA_WEIGHTS[1] * srgb[1] + LUMA_WEIGHTS[2] * srgb[2]) / 255.0
 }
 
-/// The mean and the peak Rec. 709 luminance of a little-endian ARGB8888 canvas, each in 0..=1,
-/// from its sRGB-decoded pixels.
-pub fn luma_stats(canvas: &[u8]) -> (f64, f64) {
-    let decode: [f32; 256] = std::array::from_fn(|byte| srgb_to_linear(byte as f32));
-    let (mut sum, mut peak, mut count) = (0.0f64, 0.0f32, 0usize);
+/// The same sRGB colour, scaled down so its luma is at most `cap`. The channels keep their
+/// ratios; a colour already under the cap is returned unchanged.
+pub fn cap_luma(srgb: [f32; 3], cap: f32) -> [f32; 3] {
+    let y = luma(srgb);
+    if y <= cap || y <= 0.0 {
+        return srgb;
+    }
+    let k = cap / y;
+    srgb.map(|channel| channel * k)
+}
+
+/// A canvas's luma: the mean, the 99.99th percentile (`peak`) and the maximum, each in 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LumaStats {
+    pub mean: f64,
+    pub peak: f64,
+    pub max: f64,
+}
+
+/// [`LumaStats`] of a little-endian ARGB8888 canvas.
+pub fn luma_stats(canvas: &[u8]) -> LumaStats {
+    // Y' * 255 * 10000 is an integer for byte channels, so the histogram is exact.
+    const SCALE: u32 = 10_000;
+    let weights = LUMA_WEIGHTS.map(|w| (w * SCALE as f32).round() as u32);
+    let mut histogram = vec![0u32; 255 * SCALE as usize + 1];
+    let mut sum = 0u64;
+    let mut count = 0u64;
     for pixel in canvas.chunks_exact(4) {
-        let luma = luminance([
-            decode[usize::from(pixel[2])],
-            decode[usize::from(pixel[1])],
-            decode[usize::from(pixel[0])],
-        ]);
-        sum += f64::from(luma);
-        peak = peak.max(luma);
+        let y = weights[0] * u32::from(pixel[2])
+            + weights[1] * u32::from(pixel[1])
+            + weights[2] * u32::from(pixel[0]);
+        histogram[y as usize] += 1;
+        sum += u64::from(y);
         count += 1;
     }
     if count == 0 {
-        return (0.0, 0.0);
+        return LumaStats {
+            mean: 0.0,
+            peak: 0.0,
+            max: 0.0,
+        };
     }
-    (sum / count as f64, f64::from(peak))
-}
-
-/// The same colour, scaled down in linear light so its luminance is at most `cap`. Hue and
-/// saturation are kept; a colour already under the cap is returned unchanged.
-pub fn cap_luminance(linear: [f32; 3], cap: f32) -> [f32; 3] {
-    let luma = luminance(linear);
-    if luma <= cap || luma <= 0.0 {
-        return linear;
+    let full = f64::from(255 * SCALE);
+    // The smallest value at or above which only 0.01% of pixels lie.
+    let allowed_above = count / 10_000;
+    let mut above = 0u64;
+    let mut peak = 0;
+    let mut max = None;
+    for (y, &n) in histogram.iter().enumerate().rev() {
+        if n == 0 {
+            continue;
+        }
+        max.get_or_insert(y);
+        above += u64::from(n);
+        peak = y;
+        if above > allowed_above {
+            break;
+        }
     }
-    let k = cap / luma;
-    linear.map(|channel| channel * k)
+    LumaStats {
+        mean: sum as f64 / count as f64 / full,
+        peak: peak as f64 / full,
+        max: max.unwrap_or(0) as f64 / full,
+    }
 }
 
 /// The 8x8 Bayer matrix, values 0..64.
@@ -130,14 +168,15 @@ mod tests {
 
     #[test]
     fn the_cap_scales_bright_colours_down_to_it_and_leaves_dim_ones() {
-        let white = [1.0, 1.0, 1.0];
-        let capped = cap_luminance(white, 0.35);
-        assert!((luminance(capped) - 0.35).abs() < 1e-6);
-        assert!(capped.iter().all(|c| (c - 0.35).abs() < 1e-6));
+        let white = [255.0; 3];
+        assert!((luma(white) - 1.0).abs() < 1e-6);
+        let capped = cap_luma(white, 0.35);
+        assert!((luma(capped) - 0.35).abs() < 1e-6);
+        assert!(capped.iter().all(|c| (c - 0.35 * 255.0).abs() < 1e-3));
 
-        let orange = [0.9, 0.3, 0.05];
-        let capped = cap_luminance(orange, 0.2);
-        assert!((luminance(capped) - 0.2).abs() < 1e-6);
+        let orange = [230.0, 76.0, 13.0];
+        let capped = cap_luma(orange, 0.2);
+        assert!((luma(capped) - 0.2).abs() < 1e-6);
         let ratio = capped[0] / orange[0];
         assert!(
             capped
@@ -147,13 +186,15 @@ mod tests {
         );
 
         // Only just over the cap is still brought down to it.
-        let grey = [0.3, 0.3, 0.3];
-        let capped = cap_luminance(grey, 0.25);
-        assert!((luminance(capped) - 0.25).abs() < 1e-6, "{capped:?}");
+        let grey = [77.0; 3];
+        let capped = cap_luma(grey, 0.25);
+        assert!((luma(capped) - 0.25).abs() < 1e-6, "{capped:?}");
 
-        let dim = [0.01, 0.02, 0.03];
-        assert_eq!(cap_luminance(dim, 0.35), dim);
-        assert_eq!(cap_luminance([0.0; 3], 0.35), [0.0; 3]);
+        let dim = [3.0, 5.0, 8.0];
+        assert_eq!(cap_luma(dim, 0.35), dim);
+        assert_eq!(cap_luma([0.0; 3], 0.35), [0.0; 3]);
+        // Y' is not linear luminance: sRGB 128 grey is about 50% Y' but 22% luminance.
+        assert!((luma([128.0; 3]) - 0.502).abs() < 1e-3);
     }
 
     #[test]
@@ -194,12 +235,33 @@ mod tests {
     fn luma_stats_read_argb8888_pixels() {
         // Blue, green, red, alpha: one white pixel, one black, one pure red.
         let canvas = [255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 255];
-        let (mean, peak) = luma_stats(&canvas);
-        assert!((peak - 1.0).abs() < 1e-6);
-        assert!((mean - (1.0 + 0.2126) / 3.0).abs() < 1e-6, "{mean}");
-        let (mean, peak) = luma_stats(&[0, 0, 255, 255]);
-        assert!((mean - 0.2126).abs() < 1e-6 && (peak - 0.2126).abs() < 1e-6);
-        assert_eq!(luma_stats(&[]), (0.0, 0.0));
+        let stats = luma_stats(&canvas);
+        assert!((stats.max - 1.0).abs() < 1e-9);
+        assert!(
+            (stats.mean - (1.0 + 0.2126) / 3.0).abs() < 1e-9,
+            "{stats:?}"
+        );
+        let stats = luma_stats(&[0, 0, 255, 255]);
+        assert!((stats.mean - 0.2126).abs() < 1e-9 && (stats.peak - 0.2126).abs() < 1e-9);
+        // Mid grey is 128/255 in Y', with no linearising.
+        let stats = luma_stats(&[128, 128, 128, 255]);
+        assert!((stats.mean - 128.0 / 255.0).abs() < 1e-9, "{stats:?}");
+        let zero = luma_stats(&[]);
+        assert_eq!((zero.mean, zero.peak, zero.max), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_peak_ignores_the_brightest_hundredth_of_a_percent() {
+        // 10,001 pixels allow one above the 99.99th percentile: the white one, not the grey.
+        let mut canvas = vec![0u8; 10_001 * 4];
+        canvas[..4].copy_from_slice(&[255, 255, 255, 255]);
+        canvas[4..8].copy_from_slice(&[128, 128, 128, 255]);
+        let stats = luma_stats(&canvas);
+        assert!((stats.max - 1.0).abs() < 1e-9);
+        assert!((stats.peak - 128.0 / 255.0).abs() < 1e-9, "{stats:?}");
+        // With only the white pixel left, the peak skips it.
+        canvas[4..8].fill(0);
+        assert_eq!(luma_stats(&canvas).peak, 0.0);
     }
 
     #[test]
