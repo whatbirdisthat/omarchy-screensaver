@@ -44,7 +44,7 @@ const SEGMENT: usize = 256;
 const PIXELS_PER_STAR: usize = 5;
 const CROSS_ARM: f32 = 0.45;
 /// After a size's first frame each frame redraws one cloud row in this many.
-const CLOUD_PHASES: usize = 2;
+const CLOUD_PHASES: usize = 4;
 
 pub struct Scene {
     seed: u64,
