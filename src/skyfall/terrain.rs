@@ -918,6 +918,12 @@ pub fn unpack(packed: u32, scale: f32) -> [f32; 3] {
     ]
 }
 
+/// Whether a line point at `distance` metres shows over the face whose depth code is `face`:
+/// lines lie on their own faces, and a nearer face hides them.
+pub fn line_shows(face: u16, distance: f32) -> bool {
+    face == SKY || distance * 0.5 <= f32::from(face) * 1.15 + 6.0
+}
+
 /// No terrain at this half-resolution pixel.
 pub const SKY: u16 = u16::MAX;
 
@@ -1283,17 +1289,10 @@ pub fn coverage(packed: u32) -> f32 {
 pub fn draw_lines(
     levels: &[&LevelData],
     band: &mut Band,
-    depth: &[u16],
-    half_width: usize,
-    half_first: usize,
+    visible: &impl Fn(usize, usize, f32) -> bool,
+    place: &impl Fn(f32, f32) -> (f32, f32),
     gain: f32,
 ) {
-    let visible = |x: usize, y: usize, d: f32| {
-        let i = (y / 2 - half_first) * half_width + x / 2;
-        let face = depth[i];
-        // Lines lie on their own faces; a nearer face hides them.
-        face == SKY || d * 0.5 <= f32::from(face) * 1.15 + 6.0
-    };
     let top = band.first_row as f32 - 2.0;
     let bottom = (band.first_row + band.rows) as f32 + 2.0;
     let width = band.width as f32;
@@ -1307,6 +1306,12 @@ pub fn draw_lines(
         if !a.visible || !b.visible || fade <= 0.0 {
             return;
         }
+        // Where the ends land on the canvas: through the frame's roll, if any.
+        let moved = |v: &Vertex| {
+            let (sx, sy) = place(v.sx, v.sy);
+            Vertex { sx, sy, ..*v }
+        };
+        let (a, b) = (&moved(a), &moved(b));
         if (a.sy < top && b.sy < top) || (a.sy > bottom && b.sy > bottom) {
             return;
         }
@@ -1335,7 +1340,7 @@ pub fn draw_lines(
             depth: v.depth,
             colour: line_colour(bright, v.land, v.lift, mood).map(|c| c * gain),
         };
-        line(band, end(a, ba), end(b, bb), &visible);
+        line(band, end(a, ba), end(b, bb), visible);
     };
     for data in levels {
         // Lines between the coarser level's rows fade out as their vertices morph.
@@ -1726,9 +1731,8 @@ mod tests {
                         first_row: 0,
                         rows: height * 2,
                     },
-                    &depth,
-                    width,
-                    0,
+                    &|x: usize, y: usize, d: f32| line_shows(depth[(y / 2) * width + x / 2], d),
+                    &|x, y| (x, y),
                     1.0,
                 );
                 if rep >= 2 {

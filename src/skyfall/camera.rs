@@ -156,6 +156,69 @@ impl Projector {
     }
 }
 
+/// The most the finished frame turns, either way, in radians: the hull's roll as the eye
+/// sees it is held to this, so a fixed zoom keeps a turned frame's corners filled.
+pub const MAX_TILT: f32 = 3.0 * std::f32::consts::PI / 180.0;
+
+/// The zoom that keeps a `width` x `height` frame's corners filled when it turns by up to
+/// [`MAX_TILT`]: turning carries a corner's horizontal reach into the vertical.
+pub fn tilt_zoom(width: usize, height: usize) -> f32 {
+    let (s, c) = MAX_TILT.sin_cos();
+    c + s * width as f32 / height.max(1) as f32
+}
+
+/// The field of view to render at so that, after [`tilt_zoom`], the frame shows `fov`.
+pub fn widened_fov(fov: f32, zoom: f32) -> f32 {
+    2.0 * ((fov / 2.0).tan() * zoom).atan()
+}
+
+/// The finished frame's roll: a turn about the canvas centre, and a zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roll {
+    pub cos: f32,
+    pub sin: f32,
+    pub zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+    /// `1 / zoom`, so mapping back multiplies.
+    pub inv_zoom: f32,
+}
+
+impl Roll {
+    /// A turn by `roll` radians (positive turns the picture clockwise), clamped to
+    /// [`MAX_TILT`], with the zoom that keeps the corners filled.
+    pub fn new(roll: f32, width: usize, height: usize) -> Self {
+        let (sin, cos) = roll.clamp(-MAX_TILT, MAX_TILT).sin_cos();
+        let zoom = tilt_zoom(width, height);
+        Self {
+            cos,
+            sin,
+            zoom,
+            inv_zoom: 1.0 / zoom,
+            cx: width as f32 / 2.0,
+            cy: height as f32 / 2.0,
+        }
+    }
+
+    /// Where a point of the unturned frame lands on the canvas.
+    pub fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
+        let (dx, dy) = (x - self.cx, y - self.cy);
+        (
+            self.cx + self.zoom * (self.cos * dx - self.sin * dy),
+            self.cy + self.zoom * (self.sin * dx + self.cos * dy),
+        )
+    }
+
+    /// The point of the unturned frame a canvas point shows.
+    pub fn to_frame(&self, x: f32, y: f32) -> (f32, f32) {
+        let (dx, dy) = ((x - self.cx) * self.inv_zoom, (y - self.cy) * self.inv_zoom);
+        (
+            self.cx + self.cos * dx + self.sin * dy,
+            self.cy - self.sin * dx + self.cos * dy,
+        )
+    }
+}
+
 /// Directions this close to side-on, as depth per unit of horizontal reach, are left out:
 /// they would land far off any frame.
 pub const NEAR_DEPTH: f32 = 0.07;
@@ -230,6 +293,26 @@ mod tests {
             for x in [0.0, 333.0, 959.0] {
                 let (_, tan_el) = p.ray(x, p.horizon);
                 assert!(tan_el.abs() < 1e-4, "pitch {pitch}: {tan_el} at x {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_frame_maps_back_and_keeps_its_corners_filled() {
+        for roll in [-0.2f32, -0.03, 0.0, 0.02, MAX_TILT] {
+            let r = Roll::new(roll, 1920, 1080);
+            for (x, y) in [(0.0, 0.0), (1919.0, 1079.0), (400.5, 900.25)] {
+                let (fx, fy) = r.to_frame(x, y);
+                let (bx, by) = r.to_canvas(fx, fy);
+                assert!(
+                    (bx - x).abs() < 1e-2 && (by - y).abs() < 1e-2,
+                    "{roll}: {x},{y}"
+                );
+                // Every canvas pixel shows a point inside the frame.
+                assert!(
+                    (0.0..=1920.0).contains(&fx) && (0.0..=1080.0).contains(&fy),
+                    "{roll}: {fx},{fy}"
+                );
             }
         }
     }

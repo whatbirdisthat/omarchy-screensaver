@@ -31,9 +31,9 @@ use std::{
 use anyhow::{Result, bail};
 
 use self::{
-    camera::{Projector, View},
+    camera::{Projector, Roll, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
-    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows},
+    fb::{Fb, MAX_BANDS, Starts, costed_starts, gather_rows, split_bands, upscale_rows},
     mood::{Mood, NIGHT},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
@@ -58,6 +58,8 @@ const CROSS_ARM: f32 = 0.45;
 const CLOUD_PHASES: usize = 4;
 /// How fast a row's cost estimate follows the latest frame's measurement.
 const ROW_COST_SMOOTHING: f32 = 0.3;
+/// The tallest half-resolution frame a turned view gathers from: rows past it draw unturned.
+const MAX_HALF_ROWS: usize = 2048;
 /// The least of the light behind the clouds that shows through them over the sun's disc.
 const SUN_THROUGH: f32 = 0.45;
 
@@ -85,6 +87,8 @@ pub struct Scene {
     /// The hull's motion and where the eye looks.
     ship: Ship,
     gaze: Gaze,
+    /// `SKYFALL_ROLL=0` draws the frame unturned, for measuring what the roll costs.
+    roll_on: bool,
 }
 
 /// Everything rendering one canvas size needs.
@@ -162,6 +166,7 @@ impl Scene {
             mood,
             ship: Ship::default(),
             gaze: Gaze::default(),
+            roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
         }
     }
 
@@ -256,6 +261,18 @@ impl Scene {
         let threads = self.threads;
         let time = self.time;
         let view = self.fixed_view.unwrap_or_else(|| self.view());
+        // A turned frame is drawn wider and zoomed, so its corners stay filled and it still
+        // shows the view's field.
+        let rolled = self.roll_on && view.roll.abs() > 1e-5 && height / 2 < MAX_HALF_ROWS;
+        let view = if rolled {
+            View {
+                fov: camera::widened_fov(view.fov, camera::tilt_zoom(width, height)),
+                ..view
+            }
+        } else {
+            view
+        };
+        let roll = Roll::new(view.roll, width, height);
         let terrain_on = self.terrain_on;
         let level_cost = self.level_cost;
         let mood = self.mood;
@@ -348,10 +365,11 @@ impl Scene {
         let band_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
         let canvas_starts = half_starts.map(|row| (row * 2).min(height));
         let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
-        let half_bands = split_bands(&mut fb.pixels, fb_width, &half_starts);
+        let half_bands = split_bands(&mut fb.pixels, fb_width, &half_starts).map(RwLock::new);
         let canvas_bands =
             split_bands(&mut canvas[..width * 4 * height], width * 4, &canvas_starts);
-        let depth_bands = split_bands(terrain_depth, fb_width, &half_starts);
+        let depth_bands = split_bands(terrain_depth, fb_width, &half_starts).map(RwLock::new);
+        let roll_barrier = Barrier::new(bands);
         let colour_bands = split_bands(terrain_colour, fb_width, &half_starts);
         let barrier = Barrier::new(bands);
         let (vertex_clock, fill_clock, line_clock) = (
@@ -361,12 +379,7 @@ impl Scene {
         );
         let (cloud_clock, compose_clock) = (BandClock::new(profiling), BandClock::new(profiling));
         let band_work = |band: usize, half: BandSlices| -> Instant {
-            let BandSlices {
-                pixels: half,
-                canvas,
-                depth,
-                colour,
-            } = half;
+            let BandSlices { canvas, colour } = half;
             let (mut vertex_ns, mut cloud_ns) = (0u64, 0u64);
             let levels_queued = if terrain_on { LEVELS } else { 0 };
             loop {
@@ -393,6 +406,7 @@ impl Scene {
             barrier.wait();
             let clouds_done = Instant::now();
             let composing = Instant::now();
+            let mut waited = std::time::Duration::ZERO;
             compose_clock.band(|| {
                 let guards: [_; MAX_BANDS] =
                     std::array::from_fn(|b| cloud_bands[b].read().expect("cloud band lock"));
@@ -406,67 +420,131 @@ impl Scene {
                     terrain_store.levels[l].read().expect("terrain level lock")
                 });
                 let levels: [&LevelData; LEVELS] = std::array::from_fn(|l| &*level_guards[l]);
-                let rows = half.len() / fb_width.max(1);
-                fill_clock.band(|| {
-                    if !terrain_on {
-                        depth.fill(terrain::SKY);
-                        return;
+                {
+                    let mut half = half_bands[band].write().expect("half band lock");
+                    let mut depth = depth_bands[band].write().expect("depth band lock");
+                    let (half, depth): (&mut [u32], &mut [u16]) = (&mut half, &mut depth);
+                    let rows = half.len() / fb_width.max(1);
+                    fill_clock.band(|| {
+                        if !terrain_on {
+                            depth.fill(terrain::SKY);
+                            return;
+                        }
+                        terrain::fill(
+                            &levels,
+                            &mut FillBand {
+                                depth: &mut *depth,
+                                colour: &mut *colour,
+                                width: fb_width,
+                                first_row: first,
+                                rows,
+                            },
+                        );
+                    });
+                    for (offset, row) in half.chunks_exact_mut(fb_width).enumerate() {
+                        let span = offset * fb_width..(offset + 1) * fb_width;
+                        compose.row(
+                            row,
+                            first + offset,
+                            &view,
+                            &depth[span.clone()],
+                            &colour[span],
+                        );
                     }
-                    terrain::fill(
-                        &levels,
-                        &mut FillBand {
-                            depth: &mut *depth,
-                            colour: &mut *colour,
-                            width: fb_width,
-                            first_row: first,
-                            rows,
-                        },
-                    );
-                });
-                for (offset, row) in half.chunks_exact_mut(fb_width).enumerate() {
-                    let span = offset * fb_width..(offset + 1) * fb_width;
-                    compose.row(
-                        row,
-                        first + offset,
-                        &view,
-                        &depth[span.clone()],
-                        &colour[span],
-                    );
+                    if !rolled {
+                        // Unturned: double this band's rows while they are still in cache.
+                        upscale_rows(half, fb_width, canvas, width, 0);
+                        line_clock.band(|| {
+                            if !terrain_on {
+                                return;
+                            }
+                            let depth: &[u16] = depth;
+                            let visible = |x: usize, y: usize, d: f32| {
+                                terrain::line_shows(depth[(y / 2 - first) * fb_width + x / 2], d)
+                            };
+                            let canvas_rows = canvas.len() / (width * 4).max(1);
+                            terrain::draw_lines(
+                                &levels,
+                                &mut Band {
+                                    pixels: &mut *canvas,
+                                    width,
+                                    first_row: first * 2,
+                                    rows: canvas_rows,
+                                },
+                                &visible,
+                                &|x, y| (x, y),
+                                gain,
+                            );
+                        });
+                    }
                 }
-                upscale_rows(half, fb_width, canvas, width, 0);
-                line_clock.band(|| {
-                    if !terrain_on {
-                        return;
+                if rolled {
+                    // Turned: every band's rows are needed, so wait for all of them.
+                    let wait = Instant::now();
+                    roll_barrier.wait();
+                    waited = wait.elapsed();
+                    let halves: [_; MAX_BANDS] =
+                        std::array::from_fn(|b| half_bands[b].read().expect("half band lock"));
+                    let depths: [_; MAX_BANDS] =
+                        std::array::from_fn(|b| depth_bands[b].read().expect("depth band lock"));
+                    let mut half_rows: [&[u32]; MAX_HALF_ROWS] = [&[]; MAX_HALF_ROWS];
+                    let mut depth_rows: [&[u16]; MAX_HALF_ROWS] = [&[]; MAX_HALF_ROWS];
+                    for b in 0..bands {
+                        let at = half_starts[b];
+                        for (k, row) in halves[b].chunks_exact(fb_width).enumerate() {
+                            half_rows[at + k] = row;
+                        }
+                        for (k, row) in depths[b].chunks_exact(fb_width).enumerate() {
+                            depth_rows[at + k] = row;
+                        }
                     }
-                    let canvas_rows = canvas.len() / (width * 4).max(1);
-                    terrain::draw_lines(
-                        &levels,
-                        &mut Band {
-                            pixels: &mut *canvas,
-                            width,
-                            first_row: first * 2,
-                            rows: canvas_rows,
-                        },
-                        depth,
+                    gather_rows(
+                        &half_rows[..fb_height],
                         fb_width,
-                        first,
-                        gain,
+                        canvas,
+                        width,
+                        first * 2,
+                        &roll,
                     );
-                });
+                    line_clock.band(|| {
+                        if !terrain_on {
+                            return;
+                        }
+                        let (last_x, last_y) = (fb_width - 1, fb_height - 1);
+                        let visible = |x: usize, y: usize, d: f32| {
+                            let (fx, fy) = roll.to_frame(x as f32 + 0.5, y as f32 + 0.5);
+                            let (u, v) = (
+                                ((fx * 0.5) as usize).min(last_x),
+                                ((fy * 0.5) as usize).min(last_y),
+                            );
+                            terrain::line_shows(depth_rows[v][u], d)
+                        };
+                        let canvas_rows = canvas.len() / (width * 4).max(1);
+                        terrain::draw_lines(
+                            &levels,
+                            &mut Band {
+                                pixels: &mut *canvas,
+                                width,
+                                first_row: first * 2,
+                                rows: canvas_rows,
+                            },
+                            &visible,
+                            &|x, y| roll.to_canvas(x, y),
+                            gain,
+                        );
+                    });
+                }
             });
-            band_ns[band].store(composing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let work = composing.elapsed().saturating_sub(waited);
+            band_ns[band].store(work.as_nanos() as u64, Ordering::Relaxed);
             clouds_done
         };
         let started = Instant::now();
         let mut slices = {
-            let mut halves = half_bands.into_iter();
             let mut canvases = canvas_bands.into_iter();
-            let mut depths = depth_bands.into_iter();
             let mut colours = colour_bands.into_iter();
             std::array::from_fn::<_, MAX_BANDS, _>(|_| BandSlices {
-                pixels: halves.next().unwrap_or_default(),
                 canvas: canvases.next().unwrap_or_default(),
-                depth: depths.next().unwrap_or_default(),
                 colour: colours.next().unwrap_or_default(),
             })
         };
@@ -711,9 +789,7 @@ fn sun_spot(projector: &Projector, mood: &Mood) -> SunSpot {
 /// colour.
 #[derive(Default)]
 struct BandSlices<'a> {
-    pixels: &'a mut [u32],
     canvas: &'a mut [u8],
-    depth: &'a mut [u16],
     colour: &'a mut [u32],
 }
 

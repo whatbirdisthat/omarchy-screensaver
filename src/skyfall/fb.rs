@@ -1,6 +1,8 @@
 //! The half-resolution scenery buffer and its 2x nearest-neighbour upscale into the
 //! ARGB8888 canvas a wl_shm buffer holds, split into horizontal bands across threads.
 
+use super::camera::Roll;
+
 use std::thread;
 
 /// Opaque `0xAARRGGBB` pixels at half the output resolution, rounded up.
@@ -63,6 +65,60 @@ pub fn upscale_rows(
                 &src[y * src_width..(y + 1) * src_width],
                 &mut dst[start..start + row_bytes],
             );
+        }
+    }
+}
+
+/// The turned frame: canvas rows `first_row..` of `dst`, `dst_width` wide, each pixel showing
+/// the half-resolution frame (rows `src`, `src_width` wide) through `roll`, nearest. Steps
+/// along a row in 16.16 fixed point from the row's own start, so any band of rows draws the
+/// same bytes.
+pub fn gather_rows(
+    src: &[&[u32]],
+    src_width: usize,
+    dst: &mut [u8],
+    dst_width: usize,
+    first_row: usize,
+    roll: &Roll,
+) {
+    const ONE: f32 = 65536.0;
+    let row_bytes = dst_width * 4;
+    let rows = dst.len() / row_bytes;
+    let (max_x, max_y) = (src_width.saturating_sub(1), src.len().saturating_sub(1));
+    // One canvas pixel to the right moves this far through the half-resolution frame.
+    let step_x = (roll.cos * roll.inv_zoom * 0.5 * ONE) as i64;
+    let step_y = (-roll.sin * roll.inv_zoom * 0.5 * ONE) as i64;
+    // The row's starting sample, from the row's own position. The zoom keeps every sample
+    // inside the frame; the mins only guard rounding at the edge, and a start the zoom rules
+    // out saturates to the first column.
+    let start = |offset: usize| {
+        let (fx, fy) = roll.to_frame(0.5, (first_row + offset) as f32 + 0.5);
+        (
+            (fx * 0.5 * ONE).max(0.0) as i64,
+            (fy * 0.5 * ONE).max(0.0) as i64,
+        )
+    };
+    let at = |u: i64, v: i64| src[((v >> 16) as usize).min(max_y)][((u >> 16) as usize).min(max_x)];
+    // SAFETY: every bit pattern is a valid u32 and a valid u8; align_to_mut only hands back
+    // the aligned middle as u32s.
+    let (prefix, words, suffix) = unsafe { dst.align_to_mut::<u32>() };
+    if prefix.is_empty() && suffix.is_empty() {
+        for (offset, row) in words.chunks_exact_mut(dst_width).enumerate() {
+            let (mut u, mut v) = start(offset);
+            for word in row {
+                *word = at(u, v).to_le();
+                u += step_x;
+                v += step_y;
+            }
+        }
+        return;
+    }
+    for offset in 0..rows {
+        let (mut u, mut v) = start(offset);
+        for pixel in dst[offset * row_bytes..(offset + 1) * row_bytes].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&at(u, v).to_le_bytes());
+            u += step_x;
+            v += step_y;
         }
     }
 }
@@ -292,6 +348,40 @@ pub fn weighted_bands<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unturned_gather_is_the_doubling_upscale_and_any_band_split_matches() {
+        let (w, h) = (37usize, 21usize);
+        let src: Vec<u32> = (0..w * h).map(|i| 0x0100_0000 + i as u32 * 7919).collect();
+        let rows: Vec<&[u32]> = src.chunks_exact(w).collect();
+        let (dw, dh) = (w * 2, h * 2);
+        let mut plain = vec![0u8; dw * dh * 4];
+        upscale_rows(&src, w, &mut plain, dw, 0);
+        let flat = Roll {
+            cos: 1.0,
+            sin: 0.0,
+            zoom: 1.0,
+            cx: dw as f32 / 2.0,
+            cy: dh as f32 / 2.0,
+            inv_zoom: 1.0,
+        };
+        let mut gathered = vec![0u8; dw * dh * 4];
+        gather_rows(&rows, w, &mut gathered, dw, 0, &flat);
+        assert!(
+            plain == gathered,
+            "unturned gather differs from the upscale"
+        );
+        // Turned: one band, or several, draw the same bytes.
+        let turned = Roll::new(0.04, dw, dh);
+        let mut whole = vec![0u8; dw * dh * 4];
+        gather_rows(&rows, w, &mut whole, dw, 0, &turned);
+        let mut split = vec![0u8; dw * dh * 4];
+        let (top, bottom) = split.split_at_mut(dw * 4 * 13);
+        gather_rows(&rows, w, top, dw, 0, &turned);
+        gather_rows(&rows, w, bottom, dw, 13, &turned);
+        assert!(whole == split, "a band split changed the turned gather");
+        assert!(whole != plain, "the turn did nothing");
+    }
 
     fn pixel_at(canvas: &[u8], width: usize, x: usize, y: usize) -> u32 {
         let i = (y * width + x) * 4;
