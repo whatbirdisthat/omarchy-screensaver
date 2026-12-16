@@ -69,3 +69,23 @@ thread. Phase 1 is a queue now (levels costliest first, then cloud chunks), whic
 A grid turned away from the view keeps its lines from converging, but at a low eye both
 families then run nearly level and crowd below the thinning gap a few hundred metres out. The
 open sea carries the ink thinning removed, as a sheen, so the grid dissolves instead of ending.
+
+## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
+
+The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;
+its terrain runs about 3.7 times slower than the development box's). Candidates for after M5,
+each to be measured before it is kept:
+
+- Draw far land lines (beyond a few kilometres) into the half-resolution buffer, upscaled with
+  the scenery, instead of at full resolution.
+- If the ship's bow is ever drawn, skip the near-sea lines and faces it hides.
+- Merge sub-pixel-tall far cells: when a grid line's rows sit less than a pixel apart on
+  screen, fill two cells as one quad.
+- Reuse the far terrain's fills between frames when the view has moved less than a tenth of
+  a pixel, reprojecting by the pitch and roll change.
+- Crest-only sub-pixel edges by default, if the lateral crawl is acceptable.
+- Cut lines by depth earlier: test a whole grid line's span against the occlusion line
+  before stepping its segments.
+- Already measured and dropped: a branch-free loop for near-axis lines (no gain on either
+  machine); fills moved into phase 1 (phase 2 already balanced). Kept for the iMac's own
+  package: `-C target-cpu=x86-64-v2`, about 5% (more at p99).
