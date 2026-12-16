@@ -126,7 +126,18 @@ struct Level {
     size: usize,
     /// This level's texels per level-0 texel.
     density: f32,
-    texels: Vec<[f32; 3]>,
+    /// Value and gradient, each times [`TEXEL_SCALE`].
+    texels: Vec<[i16; 3]>,
+}
+
+/// Texel fixed point: steps of 1/4096 over ±8, enough for unit-variance fields and their
+/// gradients, at half the bytes of f32.
+const TEXEL_SCALE: f32 = 4096.0;
+
+fn quantise(value: f32) -> i16 {
+    (value * TEXEL_SCALE)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
 impl Texture {
@@ -203,7 +214,7 @@ impl Level {
                 // Central differences, per level-0 texel.
                 let gx = (at(x + 1, y) - at(x + size - 1, y)) / (2.0 * texel as f32);
                 let gy = (at(x, y + 1) - at(x, y + size - 1)) / (2.0 * texel as f32);
-                [at(x, y), gx, gy]
+                [quantise(at(x, y)), quantise(gx), quantise(gy)]
             })
             .collect();
         Self {
@@ -215,12 +226,34 @@ impl Level {
 
     /// Bilinear at (u, v) in level-0 texels, wrapping.
     fn sample(&self, u: f32, v: f32) -> [f32; 3] {
-        bilinear(
-            &self.texels,
-            self.size,
-            u * self.density - 0.5,
-            v * self.density - 0.5,
-        )
+        let size = self.size;
+        let (x, y) = (u * self.density - 0.5, v * self.density - 0.5);
+        let mask = size as i32 - 1;
+        let (ix, iy) = (fast_floor(x), fast_floor(y));
+        let (tx, ty) = (x - ix as f32, y - iy as f32);
+        let (x0, y0) = (ix & mask, iy & mask);
+        let (x1, y1) = ((x0 + 1) & mask, (y0 + 1) & mask);
+        let row0 = y0 as usize * size;
+        let row1 = y1 as usize * size;
+        let (a, b) = (
+            self.texels[row0 + x0 as usize],
+            self.texels[row0 + x1 as usize],
+        );
+        let (c, d) = (
+            self.texels[row1 + x0 as usize],
+            self.texels[row1 + x1 as usize],
+        );
+        std::array::from_fn(|i| {
+            let (a, b, c, d) = (
+                f32::from(a[i]),
+                f32::from(b[i]),
+                f32::from(c[i]),
+                f32::from(d[i]),
+            );
+            let top = a + (b - a) * tx;
+            let bottom = c + (d - c) * tx;
+            (top + (bottom - top) * ty) * (1.0 / TEXEL_SCALE)
+        })
     }
 }
 
@@ -698,13 +731,68 @@ mod tests {
     }
 
     #[test]
+    fn a_level_samples_its_field_back_at_texel_centres() {
+        let mut rng = Rng::new(8);
+        let field: Vec<f32> = (0..16 * 16).map(|_| rng.range(-3.0, 3.0)).collect();
+        let level = Level::new(&field, 16, 1);
+        for y in 0..16 {
+            for x in 0..16 {
+                // Texel centres sit half a texel in.
+                let [value, _, _] = level.sample(x as f32 + 0.5, y as f32 + 0.5);
+                let want = field[y * 16 + x];
+                assert!(
+                    (value - want).abs() <= 0.5 / TEXEL_SCALE + 1e-5,
+                    "{x},{y}: {value} vs {want}"
+                );
+            }
+        }
+        // And the gradient channel holds the central difference.
+        let [_, gx, _] = level.sample(5.5, 7.5);
+        let want = (field[7 * 16 + 6] - field[7 * 16 + 4]) / 2.0;
+        assert!(
+            (gx - want).abs() <= 0.5 / TEXEL_SCALE + 1e-5,
+            "{gx} vs {want}"
+        );
+    }
+
+    #[test]
+    fn texels_keep_four_thousandths_and_clamp_the_tails() {
+        for value in [-7.99, -1.0, -0.00012, 0.0, 0.3337, 2.5, 7.99] {
+            let back = f32::from(quantise(value)) / TEXEL_SCALE;
+            assert!(
+                (back - value).abs() <= 0.5 / TEXEL_SCALE + 1e-6,
+                "{value} -> {back}"
+            );
+        }
+        assert_eq!(quantise(100.0), i16::MAX);
+        assert_eq!(quantise(-100.0), i16::MIN);
+        // A real field stays inside the range: nothing clamps.
+        let clouds = Clouds::new(3);
+        for texture in &clouds.textures {
+            for level in &texture.levels {
+                assert!(
+                    level
+                        .texels
+                        .iter()
+                        .all(|t| t.iter().all(|&c| c > i16::MIN && c < i16::MAX))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mips_average_and_wrap() {
         let field: Vec<f32> = (0..FIELD * FIELD).map(|i| (i % 7) as f32).collect();
         let texture = Texture::new(&field, FIELD);
         assert_eq!(texture.levels.len(), 7);
         let mean = field.iter().sum::<f32>() / field.len() as f32;
         let top = texture.levels.last().unwrap();
-        let top_mean = top.texels.iter().map(|t| t[0]).sum::<f32>() / top.texels.len() as f32;
+        let top_mean = top
+            .texels
+            .iter()
+            .map(|t| f32::from(t[0]) / TEXEL_SCALE)
+            .sum::<f32>()
+            / top.texels.len() as f32;
         assert!((top_mean - mean).abs() < 1e-3);
         // Sampling one tile over lands on the same value.
         let a = texture.sample_lod(1.3, 10.25, 77.5);
