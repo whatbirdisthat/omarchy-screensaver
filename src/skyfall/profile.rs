@@ -180,6 +180,13 @@ impl BandClock {
             .fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Records one band's total of work timed by its caller.
+    pub fn record(&self, ns: u64) {
+        if self.on {
+            self.longest_ns.fetch_max(ns, Ordering::Relaxed);
+        }
+    }
+
     pub fn longest_ms(&self) -> f32 {
         self.longest_ns.load(Ordering::Relaxed) as f32 / 1e6
     }

@@ -44,6 +44,7 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
+    pacing::Pacer,
     options::Options,
     raster::{Damage, Rasterizer},
     skyfall::Scene,
@@ -114,6 +115,9 @@ struct App {
     options: Options,
     next_engine_tick: Instant,
     next_present: Instant,
+    /// Half-rate pacing on machines that cannot keep up, and when it next lets a render start.
+    pacer: Pacer,
+    render_after: Instant,
     terminated: Arc<AtomicBool>,
     exit: bool,
     failure: Option<anyhow::Error>,
@@ -161,6 +165,8 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         options,
         next_engine_tick: now,
         next_present: now,
+        pacer: Pacer::new(),
+        render_after: now,
         terminated,
         exit: false,
         failure: None,
@@ -172,6 +178,11 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
             .next_engine_tick
             .saturating_duration_since(now)
             .min(Duration::from_millis(8));
+        // A half-rate render waits for its moment; wake for it on time.
+        let timeout = match app.render_after.checked_duration_since(now) {
+            Some(wait) if !wait.is_zero() => timeout.min(wait),
+            _ => timeout,
+        };
         event_loop
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
@@ -326,7 +337,7 @@ impl App {
 
     fn present_dirty(&mut self, qh: &QueueHandle<Self>, force: bool) {
         let now = Instant::now();
-        if !force && now < self.next_present {
+        if !force && (now < self.next_present || now < self.render_after) {
             return;
         }
         let Some(animation) = &mut self.animation else {
@@ -351,6 +362,7 @@ impl App {
                     rows,
                 }
             };
+            let started = Instant::now();
             match present_surface(
                 &self.compositor,
                 &mut self.pool,
@@ -359,7 +371,12 @@ impl App {
                 qh,
                 frame,
             ) {
-                Ok(did_commit) => committed |= did_commit,
+                Ok(did_commit) => {
+                    if did_commit {
+                        self.pacer.rendered(started.elapsed());
+                    }
+                    committed |= did_commit;
+                }
                 Err(error) => {
                     self.failure = Some(error);
                     self.exit = true;
@@ -566,6 +583,7 @@ impl CompositorHandler for App {
         {
             output.frame_ready = true;
         }
+        self.render_after = self.pacer.frame_callback(Instant::now());
         self.present_dirty(qh, false);
     }
 

@@ -26,16 +26,16 @@ use super::{
 /// second.
 pub const CAMERA_HEIGHT: f32 = 30.0;
 pub const SPEED: f64 = 10.0;
-pub const LEVELS: usize = 5;
+pub const LEVELS: usize = 6;
 /// How many cells each level reaches either way from its centre. The sea levels near the
-/// ship are small, since a low eye sees their far cells as slivers; level 2, at 64 metres,
+/// ship are small, since a low eye sees their far cells as slivers; level 3, at 64 metres,
 /// holds the mountains. `SIDE` and `STORE` are the largest level's, as array strides.
-const HALVES: [i64; LEVELS] = [64, 64, 96, 128, 128];
+const HALVES: [i64; LEVELS] = [64, 64, 64, 96, 128, 128];
 const MAX_HALF: i64 = 128;
 const SIDE: usize = 2 * MAX_HALF as usize + 1;
 /// The store and the heights keep one more vertex all round, for normals and morphs.
 const STORE: usize = SIDE + 2;
-const SPACING: f64 = 16.0;
+const SPACING: f64 = 8.0;
 /// A row or column with no visible vertex: it spans no canvas rows.
 const EMPTY_Y: (f32, f32) = (f32::MAX, f32::MIN);
 /// How far the worked-out wedge reaches past the field of view: an angle in radians, and
@@ -80,9 +80,6 @@ const LAND_LINES: [(f32, u32); 5] = [
 ];
 const OCEAN_LINES: [(f32, u32); 3] = [(0.0, 0x000303), (0.55, 0x02120f), (1.0, 0x063530)];
 const PULSE: u32 = 0x1a5c34;
-/// The finest level's in-between sea lines fade out between these distances, in metres: the
-/// sea grid is 16 metres near the ship and 32 beyond, as on the next level.
-const SEA_THIN: (f32, f32) = (250.0, 400.0);
 /// Lines fade out between these on-screen gaps to their neighbours, in canvas pixels.
 const THIN_GAP: (f32, f32) = (4.0, 10.0);
 const PULSE_STRENGTH: f32 = 0.5;
@@ -169,10 +166,12 @@ pub struct Vertex {
     /// where the neighbouring parallel line comes within a few pixels on screen.
     pub thin_row: f32,
     pub thin_col: f32,
-    /// The face shading curve and the haze, worked out here once rather than per face.
+    /// The face shading curve, worked out here once rather than per face.
     pub relief: f32,
-    pub haze: f32,
     pub visible: bool,
+    /// The ground beyond this vertex, walking away from the eye, does not rise above it on
+    /// screen: a silhouette can start here.
+    pub crest: bool,
 }
 
 /// What a frame's terrain needs from the scene.
@@ -265,6 +264,8 @@ pub struct LevelData {
     rows_major: bool,
     step: i64,
     wedge: Wedge,
+    /// Sub-pixel top edges only where a cell touches a crest.
+    crest_only: bool,
 }
 
 impl LevelData {
@@ -289,6 +290,7 @@ impl LevelData {
             rows_major: true,
             step: 1,
             wedge: Wedge::default(),
+            crest_only: false,
         }
     }
 
@@ -385,6 +387,8 @@ pub struct Terrain {
     rolling: Perlin,
     shore: Perlin,
     sine: Vec<f32>,
+    /// `SKYFALL_CREST_ONLY=1`: sub-pixel top edges only on cells touching a crest.
+    crest_only: bool,
 }
 
 const SINE: usize = 1024;
@@ -408,6 +412,7 @@ impl Terrain {
             ridges: Perlin::new(seed ^ 0x5249_4447),
             rolling: Perlin::new(seed ^ 0x524f_4c4c),
             shore: Perlin::new(seed ^ 0x5348_4f52),
+            crest_only: std::env::var_os("SKYFALL_CREST_ONLY").is_some_and(|v| v == "1"),
             sine: (0..=SINE)
                 .map(|i| (i as f32 / SINE as f32 * std::f32::consts::TAU).sin())
                 .collect(),
@@ -417,12 +422,17 @@ impl Terrain {
     /// Fills every level's store for the ship at `time`: the startup cost.
     pub fn warm(&self, time: f64) {
         let (x, z) = ship_position(time);
-        for level in &self.levels {
-            let mut data = level.write().expect("terrain level lock");
-            let (gi, gk) = grid_position(x, z, data.spacing);
-            data.origin = (snap_even(gi) - data.half, snap_even(gk) - data.half);
-            self.generate(&mut data);
-        }
+        // Each level's store is independent: make them side by side.
+        std::thread::scope(|scope| {
+            for level in &self.levels {
+                scope.spawn(move || {
+                    let mut data = level.write().expect("terrain level lock");
+                    let (gi, gk) = grid_position(x, z, data.spacing);
+                    data.origin = (snap_even(gi) - data.half, snap_even(gk) - data.half);
+                    self.generate(&mut data);
+                });
+            }
+        });
     }
 
     /// Brings level `l` up to this frame: new ground into its store, then the vertices inside
@@ -452,6 +462,7 @@ impl Terrain {
         data.rows_major = along_k.abs() >= along_i.abs();
         let toward = if data.rows_major { along_k } else { along_i };
         data.step = if toward >= 0.0 { 1 } else { -1 };
+        data.crest_only = self.crest_only;
         spans(&mut data);
         self.vertices(l, &mut data, frame);
     }
@@ -462,13 +473,18 @@ impl Terrain {
         let old = data.stored;
         let size = data.store_size as i64;
         let scale = data.spacing * FRAC_1_SQRT_2;
+        let window = lo.0..lo.0 + size;
         for k in lo.1..lo.1 + size {
-            let row_kept = old.is_some_and(|(_, ok)| (ok..ok + size).contains(&k));
             let slot_k = k.rem_euclid(size) as usize * STORE;
-            for i in lo.0..lo.0 + size {
-                if row_kept && old.is_some_and(|(oi, _)| (oi..oi + size).contains(&i)) {
-                    continue;
-                }
+            // A row already in the window only needs the columns that came into it.
+            let (left, right) = match old {
+                Some((oi, ok)) if (ok..ok + size).contains(&k) => (
+                    window.start..oi.clamp(window.start, window.end),
+                    (oi + size).clamp(window.start, window.end)..window.end,
+                ),
+                _ => (window.clone(), window.end..window.end),
+            };
+            for i in left.chain(right) {
                 let (x, z) = (scale * (i + k) as f64, scale * (k - i) as f64);
                 data.store[slot_k + i.rem_euclid(size) as usize] = self.ground(x, z);
             }
@@ -590,7 +606,21 @@ impl Terrain {
             let hr = r + 1;
             let slot_k = k.rem_euclid(size) as usize * STORE;
             let dk = (r as f64 - camera_row).abs() as f32;
-            for col in lo as usize..hi as usize {
+            // Columns deep inside the hole, in local indices: nothing reads them.
+            let deep = match data.hole {
+                Some([i0, i1, k0, k1]) if k > k0 + 1 && k < k1 - 1 => {
+                    ((i0 + 2 - oi).max(0) as usize, (i1 - 1 - oi).max(0) as usize)
+                }
+                _ => (0, 0),
+            };
+            let cols = lo as usize..hi as usize;
+            let (left, right) = (
+                cols.start..deep.0.clamp(cols.start, cols.end),
+                deep.1
+                    .clamp(cols.start, cols.end)
+                    .max(deep.0.clamp(cols.start, cols.end))..cols.end,
+            );
+            for col in left.chain(right) {
                 let i = oi + col as i64;
                 let hc = col + 1;
                 let h = |rr: usize, cc: usize| data.heights[rr * STORE + cc];
@@ -631,17 +661,18 @@ impl Terrain {
                 let visible = zc > 1.0;
                 let inv = 1.0 / zc.max(1.0);
                 let distance = zc.max(1.0);
-                let mut bright = (0.9 - 0.45 * smoothstep(150.0, 9000.0, distance))
-                    * (1.0 - 0.85 * smoothstep(6000.0, 26000.0, distance))
-                    * (0.75 + 0.25 * shade);
+                let mut bright = line_bright(distance, shade);
                 if land < 1.0 {
                     // A gentle glint where the sun's reflection lies, shimmering with the
                     // waves rather than flickering.
                     let off = (xc * inv - sun_tan) / 0.08;
-                    let toward = (-off * off).exp();
-                    let shimmer =
-                        0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
-                    bright += 0.3 * toward * shimmer * (1.0 - land);
+                    // Three widths out the glint is under a thousandth: not worth an exp.
+                    if off.abs() < 3.0 {
+                        let toward = (-off * off).exp();
+                        let shimmer =
+                            0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
+                        bright += 0.3 * toward * shimmer * (1.0 - land);
+                    }
                 }
                 let lift = frame
                     .impacts
@@ -671,9 +702,33 @@ impl Terrain {
                     thin_row: 1.0,
                     thin_col: 1.0,
                     relief: shade,
-                    haze: haze(distance),
                     visible,
+                    crest: true,
                 };
+            }
+        }
+        // Crests: the next vertex away from the eye, along the walk, is not higher on screen.
+        if data.crest_only {
+            for r in 0..data.side {
+                let (lo, hi) = data.spans[r];
+                for col in lo as usize..hi as usize {
+                    let (nr, nc) = if data.rows_major {
+                        (r as i64 + data.step, col as i64)
+                    } else {
+                        (r as i64, col as i64 + data.step)
+                    };
+                    let inside = (0..data.side as i64).contains(&nr)
+                        && (0..data.side as i64).contains(&nc)
+                        && data.has(nr as usize, nc as usize);
+                    let crest = !inside || {
+                        let (v, next) = (
+                            data.vertices[r * SIDE + col],
+                            data.vertices[nr as usize * SIDE + nc as usize],
+                        );
+                        !next.visible || next.sy >= v.sy
+                    };
+                    data.vertices[r * SIDE + col].crest = crest;
+                }
             }
         }
         // Thin crowded lines: a line fades as the next line parallel to it comes within a few
@@ -758,15 +813,42 @@ fn haze(distance: f32) -> f32 {
     HAZE_STRENGTH * (1.0 - (-distance / 7000.0).exp())
 }
 
-/// Open sea's colour at row `y` below the horizon, in any resolution whose focal length is
-/// `focal`: a flat sea face at the distance the row looks to.
-pub fn sea_colour(y: f32, horizon: f32, focal: f32) -> [f32; 3] {
+/// The most of a pixel the dissolved grid's sheen covers.
+const SHEEN: f32 = 0.35;
+
+/// Line brightness at `distance` metres along the view, before glints and fading.
+fn line_bright(distance: f32, shade: f32) -> f32 {
+    (0.9 - 0.45 * smoothstep(150.0, 9000.0, distance))
+        * (1.0 - 0.85 * smoothstep(6000.0, 26000.0, distance))
+        * (0.75 + 0.25 * shade)
+}
+
+/// Open sea's colour at row `y` below the horizon, in a resolution `canvas_scale` times coarser
+/// than the canvas with focal length `focal`: a flat sea face at the distance the row looks
+/// to, under the average ink of the grid lines that thinning took away there. Far off, the
+/// grid's two families run nearly level, closer together on screen than lines are drawn.
+pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32) -> [f32; 3] {
     let distance = focal * CAMERA_HEIGHT / (y - horizon).max(1e-3);
-    face_colour(flat_relief(), 0.0, haze(distance))
+    let base = face_colour(flat_relief(), 0.0, haze(distance));
+    // The level whose square reaches this far along the view's diagonal, and its spacing.
+    let reach = f64::from(distance) * FRAC_1_SQRT_2;
+    let spacing = (0..LEVELS)
+        .map(|l| SPACING * (1u64 << l) as f64)
+        .zip(HALVES)
+        .find(|&(s, half)| s * half as f64 >= reach)
+        .map_or(SPACING * (1u64 << (LEVELS - 1)) as f64, |(s, _)| s) as f32;
+    // On-screen gap between neighbouring lines of a family, in canvas pixels.
+    let gap = focal * canvas_scale * CAMERA_HEIGHT * spacing * std::f32::consts::SQRT_2
+        / (distance * distance);
+    let removed = 1.0 - smoothstep(THIN_GAP.0, THIN_GAP.1, gap);
+    let ink = (2.0 / gap.max(1e-3)).min(SHEEN) * removed;
+    let flat_shade = (SUN.light()[1].max(0.0) * 6.0).min(1.0);
+    let line = line_colour(line_bright(distance, flat_shade), 0.0, 0.0);
+    std::array::from_fn(|i| base[i] + (line[i] - base[i]) * ink)
 }
 
 /// A filled face's colour as sRGB values: dark, lit in relief by the sun, hazed with distance.
-/// `relief` is the shade curved by [`Vertex::relief`], `haze` as [`Vertex::haze`].
+/// `relief` is the shade curved by [`Vertex::relief`], `haze` from [`haze`].
 pub fn face_colour(relief: f32, land: f32, haze: f32) -> [f32; 3] {
     let lift = relief;
     let mix = |dark: u32, lit: u32| -> [f32; 3] {
@@ -884,12 +966,13 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
     let colour = pack(face_colour(
         avg(|v| v.relief),
         avg(|v| v.land),
-        avg(|v| v.haze),
+        haze(avg(|v| v.depth)),
     ));
     let code = depth_code(avg(|v| v.depth));
     let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
-    face(band, occlusion, [p[0], p[1], p[2]], code, colour);
-    face(band, occlusion, [p[0], p[2], p[3]], code, colour);
+    let edges = !data.crest_only || q.iter().any(|v| v.crest);
+    face(band, occlusion, [p[0], p[1], p[2]], code, colour, edges);
+    face(band, occlusion, [p[0], p[2], p[3]], code, colour, edges);
     occlusion.commit();
 }
 
@@ -994,7 +1077,7 @@ fn span_at(p: &[(f32, f32); 3], y: f32, width: i64) -> (i64, i64) {
 #[cfg(test)]
 fn triangle(band: &mut FillBand, p: [(f32, f32); 3], depth: u16, colour: u32) {
     let mut occlusion = Occlusion::new(band.width, band.first_row + band.rows);
-    face(band, &mut occlusion, p, depth, colour);
+    face(band, &mut occlusion, p, depth, colour, true);
 }
 
 /// A triangle's edges with their slopes worked out once: for crossing rows, each edge's end
@@ -1064,13 +1147,15 @@ impl Edges {
 /// Fills a triangle row by row, behind whatever nearer faces have drawn. A pixel whose column
 /// meets the triangle at or above the row's top is solid; one whose column meets it within
 /// the row takes the covered share of the row, so silhouettes move by fractions of a pixel.
-/// Bottom edges count as full: a nearer face, drawn before, already covers them.
+/// Bottom edges count as full: a nearer face, drawn before, already covers them. Without
+/// `edges`, only pixels whose top the triangle covers are drawn.
 fn face(
     band: &mut FillBand,
     occlusion: &mut Occlusion,
     p: [(f32, f32); 3],
     depth: u16,
     colour: u32,
+    edges: bool,
 ) {
     let ymin = p.iter().map(|v| v.1).fold(f32::MAX, f32::min);
     let ymax = p.iter().map(|v| v.1).fold(f32::MIN, f32::max);
@@ -1079,7 +1164,7 @@ fn face(
     if first > last {
         return;
     }
-    let edges = Edges::new(&p);
+    let crossings = Edges::new(&p);
     let width = band.width as i64;
     let tracked = occlusion.width;
     let xmin = p.iter().map(|v| v.0).fold(f32::MAX, f32::min);
@@ -1096,7 +1181,7 @@ fn face(
             break;
         }
         let top = y as f32;
-        let (s0, s1) = edges.span(top, width);
+        let (s0, s1) = crossings.span(top, width);
         let row = (y as usize - band.first_row) * band.width;
         if s1 > s0 {
             for x in s0 as usize..s1 as usize {
@@ -1110,17 +1195,17 @@ fn face(
             occlusion.touch(s0 as usize, s1 as usize);
         }
         // Partial pixels: columns the triangle reaches within this row but not at its top.
-        if top >= partial_until {
+        if !edges || top >= partial_until {
             continue;
         }
-        let (b0, b1) = edges.span((top + 1.0).min(ymax - 1e-4), width);
+        let (b0, b1) = crossings.span((top + 1.0).min(ymax - 1e-4), width);
         let (gap0, gap1) = if s1 > s0 { (s0, s1) } else { (b1, b1) };
         for x in (b0..gap0.min(b1)).chain(gap1.max(b0)..b1) {
             let xu = x as usize;
             if xu < tracked && yu >= occlusion.covered[xu] {
                 continue;
             }
-            let share = top + 1.0 - edges.top(x as f32 + 0.5);
+            let share = top + 1.0 - crossings.top(x as f32 + 0.5);
             if share > 0.0 {
                 under(band, row + xu, share.min(1.0), depth, colour);
             }
@@ -1222,19 +1307,8 @@ pub fn draw_lines(
         line(band, end(a, ba), end(b, bb), &visible);
     };
     for data in levels {
-        // Lines between the coarser level's rows fade out as their vertices morph, and on the
-        // finest level's open sea, with distance.
-        let finest = data.spacing == SPACING;
-        let between = |a: &Vertex, b: &Vertex| {
-            let unmorphed = 1.0 - (a.morph + b.morph) / 2.0;
-            if finest {
-                let sea = 1.0 - (a.land + b.land) / 2.0;
-                let far = smoothstep(SEA_THIN.0, SEA_THIN.1, (a.depth + b.depth) / 2.0);
-                unmorphed * (1.0 - sea * far)
-            } else {
-                unmorphed
-            }
-        };
+        // Lines between the coarser level's rows fade out as their vertices morph.
+        let between = |a: &Vertex, b: &Vertex| 1.0 - (a.morph + b.morph) / 2.0;
         for r in 0..data.side {
             let (lo, hi) = data.spans[r];
             let odd_row = (data.origin.1 + r as i64) & 1 == 1;
@@ -1679,6 +1753,57 @@ mod tests {
         }
     }
 
+    /// `cargo test --release --lib prepare_bench -- --ignored --nocapture`: single-thread
+    /// vertex preparation per level, for tuning.
+    #[test]
+    #[ignore]
+    fn prepare_bench() {
+        let mut per_level = [0.0f64; LEVELS];
+        let frames = [100.0, 400.0, 700.0, 1000.0];
+        for time in frames {
+            let terrain = Terrain::new(1);
+            terrain.warm(time);
+            for rep in 0..12 {
+                let f = frame(time + rep as f64 / 60.0);
+                for (l, total) in per_level.iter_mut().enumerate() {
+                    let started = std::time::Instant::now();
+                    terrain.prepare(l, &f);
+                    if rep >= 2 {
+                        *total += started.elapsed().as_secs_f64();
+                    }
+                }
+            }
+        }
+        let n = (frames.len() * 10) as f64;
+        let ms: Vec<String> = per_level
+            .iter()
+            .map(|t| format!("{:.3}", t / n * 1e3))
+            .collect();
+        eprintln!(
+            "BENCH prepare {:.3} ms, per level {}",
+            per_level.iter().sum::<f64>() / n * 1e3,
+            ms.join(" ")
+        );
+    }
+
+    #[test]
+    fn the_sea_sheen_stays_dark_and_smooth_down_to_the_ship() {
+        use crate::skyfall::palette::luma;
+        // Half-resolution rows from just under the horizon to the bottom of a 1080p frame.
+        let (horizon, focal) = (378.0f32, 685.5f32);
+        let lumas: Vec<f32> = (0..160)
+            .map(|y| luma(sea_colour(horizon + 0.5 + y as f32, horizon, focal, 2.0)))
+            .collect();
+        let brightest = lumas.iter().copied().fold(0.0f32, f32::max);
+        assert!(brightest < 0.12, "sheen luma {brightest}");
+        // Brighter where the grid has dissolved than right under the ship.
+        assert!(lumas[8] > lumas[150], "{} vs {}", lumas[8], lumas[150]);
+        // Right under the horizon each row spans thousands of metres; below, no steps.
+        for (y, pair) in lumas.windows(2).enumerate().skip(3) {
+            assert!((pair[1] - pair[0]).abs() < 0.004, "row {y}: {:?}", pair);
+        }
+    }
+
     #[test]
     fn faces_and_lines_stay_dark() {
         use crate::skyfall::palette::luma;
@@ -1714,6 +1839,7 @@ mod tests {
             [(-1.0, 10.0), (40.0, 10.0), (-1.0, 60.0)],
             100,
             0x11,
+            true,
         );
         face(
             &mut band,
@@ -1721,6 +1847,7 @@ mod tests {
             [(40.0, 10.0), (40.0, 60.0), (-1.0, 60.0)],
             100,
             0x11,
+            true,
         );
         occlusion.commit();
         face(
@@ -1729,6 +1856,7 @@ mod tests {
             [(-1.0, 4.0), (40.0, 4.0), (-1.0, 60.0)],
             900,
             0x22,
+            true,
         );
         face(
             &mut band,
@@ -1736,6 +1864,7 @@ mod tests {
             [(40.0, 4.0), (40.0, 60.0), (-1.0, 60.0)],
             900,
             0x22,
+            true,
         );
         occlusion.commit();
         for y in 0..rows {

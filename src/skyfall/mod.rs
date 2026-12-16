@@ -20,7 +20,7 @@ pub mod vector;
 use std::{
     sync::{
         Barrier, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -71,6 +71,9 @@ pub struct Scene {
     fixed_view: Option<View>,
     /// Whether to draw the terrain; tests measure the sky's own horizon with it off.
     terrain_on: bool,
+    /// Each terrain level's recent preparation time, in nanoseconds, smoothed: the costliest
+    /// are handed out first.
+    level_cost: [f32; LEVELS],
 }
 
 /// Everything rendering one canvas size needs.
@@ -139,6 +142,7 @@ impl Scene {
             profile: Profile::from_env(),
             fixed_view: None,
             terrain_on: true,
+            level_cost: [0.0; LEVELS],
         }
     }
 
@@ -216,6 +220,7 @@ impl Scene {
         let time = self.time;
         let view = self.fixed_view.unwrap_or_else(|| View::provisional(time));
         let terrain_on = self.terrain_on;
+        let level_cost = self.level_cost;
         let index = self.target_index(width, height);
         let (stars, clouds, halo) = (&self.stars, &self.clouds, &self.halo);
         let terrain_store = &self.terrain;
@@ -293,7 +298,14 @@ impl Scene {
         // of scenery rows, sky rows shared evenly, and doubles them into the canvas while they
         // are still in cache.
         let bands = threads.clamp(1, MAX_BANDS);
-        let cloud_starts = costed_starts(qh, bands, |y| cloud_frame.row_cost(y, qh));
+        // Phase 1 is a queue every band takes from: the terrain levels, costliest first, then
+        // the cloud rows in MAX_BANDS chunks of equal cost.
+        let cloud_starts = costed_starts(qh, MAX_BANDS, |y| cloud_frame.row_cost(y, qh));
+        let mut level_order: [usize; LEVELS] = std::array::from_fn(|l| l);
+        level_order.sort_by(|&a, &b| level_cost[b].total_cmp(&level_cost[a]));
+        let level_ns: [AtomicU64; LEVELS] = std::array::from_fn(|_| AtomicU64::new(0));
+        let next_task = AtomicUsize::new(0);
+        let tasks = if terrain_on { LEVELS } else { 0 } + MAX_BANDS;
         let half_starts = costed_starts(fb_height, bands, |y| row_cost[y].max(1e-3));
         let band_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
         let canvas_starts = half_starts.map(|row| (row * 2).min(height));
@@ -317,18 +329,29 @@ impl Scene {
                 depth,
                 colour,
             } = half;
-            cloud_clock.band(|| {
-                let mut cloud_band = cloud_bands[band].write().expect("cloud band lock");
-                clouds.render_rows(&mut cloud_band, qw, cloud_starts[band], qh, &cloud_frame);
-            });
-            // This band's share of terrain levels.
-            vertex_clock.band(|| {
-                if terrain_on {
-                    for l in (band..LEVELS).step_by(bands) {
-                        terrain_store.prepare(l, &terrain_frame);
-                    }
+            let (mut vertex_ns, mut cloud_ns) = (0u64, 0u64);
+            let levels_queued = if terrain_on { LEVELS } else { 0 };
+            loop {
+                let task = next_task.fetch_add(1, Ordering::Relaxed);
+                if task >= tasks {
+                    break;
                 }
-            });
+                let started = Instant::now();
+                if task < levels_queued {
+                    let l = level_order[task];
+                    terrain_store.prepare(l, &terrain_frame);
+                    let ns = started.elapsed().as_nanos() as u64;
+                    level_ns[l].store(ns, Ordering::Relaxed);
+                    vertex_ns += ns;
+                } else {
+                    let chunk = task - levels_queued;
+                    let mut cloud_band = cloud_bands[chunk].write().expect("cloud band lock");
+                    clouds.render_rows(&mut cloud_band, qw, cloud_starts[chunk], qh, &cloud_frame);
+                    cloud_ns += started.elapsed().as_nanos() as u64;
+                }
+            }
+            vertex_clock.record(vertex_ns);
+            cloud_clock.record(cloud_ns);
             barrier.wait();
             let clouds_done = Instant::now();
             let composing = Instant::now();
@@ -425,6 +448,9 @@ impl Scene {
                 band_work(0, first)
             })
         };
+        for (cost, ns) in self.level_cost.iter_mut().zip(&level_ns) {
+            *cost += (ns.load(Ordering::Relaxed) as f32 - *cost) * ROW_COST_SMOOTHING;
+        }
         // Each band's time, spread over its rows, nudges those rows' costs for the next cut.
         for band in 0..bands {
             let (first, end) = (half_starts[band], half_starts[band + 1]);
@@ -619,7 +645,7 @@ fn sky_rows(rows: &mut [[f32; 3]], horizon: f32, focal: f32) {
         *colour = if (y as f32) < horizon {
             gradient(&SKY, yc / horizon)
         } else {
-            terrain::sea_colour(yc, horizon, focal)
+            terrain::sea_colour(yc, horizon, focal, 2.0)
         };
     }
 }
@@ -713,7 +739,7 @@ impl Compose<'_> {
             self.finish_ground(out, y, base, terrain_depth, terrain_colour);
             return;
         }
-        let ocean = terrain::sea_colour(yc, self.horizon, self.focal);
+        let ocean = terrain::sea_colour(yc, self.horizon, self.focal, 2.0);
         let stars =
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;

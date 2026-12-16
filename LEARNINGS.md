@@ -61,3 +61,11 @@ The front-to-back test compares depth codes with a painter's reference, scored f
 painter's side, so holes count. Colours blend at sub-pixel edges by design and cannot match.
 A view must put land where rays cross several cells of a walked line, or the order within a
 line goes untested.
+
+The profile's `clouds` stage runs from the frame's start to the barrier, so it includes terrain
+vertices and the wait for the slowest band: a "cloud regression" was vertex work landing on one
+thread. Phase 1 is a queue now (levels costliest first, then cloud chunks), which balances them.
+
+A grid turned away from the view keeps its lines from converging, but at a low eye both
+families then run nearly level and crowd below the thinning gap a few hundred metres out. The
+open sea carries the ink thinning removed, as a sheen, so the grid dissolves instead of ending.
