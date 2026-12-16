@@ -30,9 +30,15 @@ pub enum Stage {
     LayerHigh,
     /// The sun disc and halo alone on one thread (isolated).
     Sun,
+    /// The terrain's vertices, the longest band (inside the cloud phase).
+    TerrainVertices,
+    /// The terrain's filled faces, the longest band (inside compose).
+    TerrainFills,
+    /// The terrain's wireframe, the longest band (after the upscale).
+    TerrainLines,
 }
 
-pub const STAGES: usize = 11;
+pub const STAGES: usize = 14;
 const ORDER: [Stage; STAGES] = [
     Stage::Gradient,
     Stage::Stars,
@@ -45,6 +51,9 @@ const ORDER: [Stage; STAGES] = [
     Stage::LayerMid,
     Stage::LayerHigh,
     Stage::Sun,
+    Stage::TerrainVertices,
+    Stage::TerrainFills,
+    Stage::TerrainLines,
 ];
 const CAPACITY: usize = 8192;
 
@@ -62,6 +71,9 @@ impl Stage {
             Stage::LayerMid => "layer.mid(isolated)",
             Stage::LayerHigh => "layer.high(isolated)",
             Stage::Sun => "sun(isolated,1thread)",
+            Stage::TerrainVertices => "terrain.vertices",
+            Stage::TerrainFills => "terrain.fills",
+            Stage::TerrainLines => "terrain.lines",
         }
     }
 

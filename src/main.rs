@@ -75,6 +75,7 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     let frame_count = options.frames;
     let size = options.size;
     let mut animation = Animation::new(input, options, cols, rows)?;
+    impact_from_env(&mut animation, frame_count);
     if animation.is_scene() {
         return run_headless_scene(animation, frame_count, size);
     }
@@ -167,6 +168,30 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
     let avg = times.iter().copied().map(ms).sum::<f64>() / times.len() as f64;
     let p99 = times[(times.len() * 99).div_ceil(100) - 1];
     (avg, ms(p99))
+}
+
+/// `SKYFALL_IMPACT=x,ahead,age`: a development hook until meteors land, a skyfall impact `x`
+/// metres across and `ahead` metres in front of where the camera is on the last frame, `age`
+/// seconds before it, so a headless dump shows the shockwave through the wireframe.
+fn impact_from_env(animation: &mut Animation, frame_count: usize) {
+    let Some(spec) = env::var_os("SKYFALL_IMPACT") else {
+        return;
+    };
+    let parts: Vec<f64> = spec
+        .to_string_lossy()
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    let (Some(scene), &[x, ahead, age]) = (animation.scene_mut(), &parts[..]) else {
+        eprintln!("SKYFALL_IMPACT wants x,ahead,age");
+        return;
+    };
+    let last = frame_count as f64 / f64::from(omarchy_launch_screensaver::engine::FRAME_RATE);
+    scene.add_impact(skyfall::terrain::Impact {
+        x: x as f32,
+        z: skyfall::terrain::SPEED * last + ahead,
+        time: last - age,
+    });
 }
 
 /// A little-endian ARGB8888 canvas as a binary PPM (P6).

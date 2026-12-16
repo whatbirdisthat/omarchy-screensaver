@@ -14,9 +14,14 @@ pub mod noise;
 pub mod palette;
 pub mod profile;
 pub mod sky;
+pub mod terrain;
+pub mod vector;
 
 use std::{
-    sync::{Barrier, RwLock},
+    sync::{
+        Barrier, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,10 +31,12 @@ use anyhow::{Result, bail};
 use self::{
     camera::{Projector, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
-    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows, weighted_starts},
+    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows},
     palette::{LUMA_CAP, bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
     sky::{OCEAN, SKY, STAR_LAYERS, SUN, Star, gradient, halo_at, halo_table, twinkle},
+    terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
+    vector::Band,
 };
 
 /// The name `--effect` and the random rotation know this scene by.
@@ -45,6 +52,8 @@ const PIXELS_PER_STAR: usize = 5;
 const CROSS_ARM: f32 = 0.45;
 /// After a size's first frame each frame redraws one cloud row in this many.
 const CLOUD_PHASES: usize = 4;
+/// How fast a row's cost estimate follows the latest frame's measurement.
+const ROW_COST_SMOOTHING: f32 = 0.3;
 
 pub struct Scene {
     seed: u64,
@@ -53,9 +62,15 @@ pub struct Scene {
     clouds: Clouds,
     stars: Vec<Star>,
     halo: Vec<[f32; 3]>,
+    terrain: Terrain,
+    impacts: [Option<Impact>; MAX_IMPACTS],
     targets: Vec<Target>,
     precompute: Duration,
     profile: Option<Profile>,
+    /// A view to draw instead of the provisional camera's: tests sweep the horizon with it.
+    fixed_view: Option<View>,
+    /// Whether to draw the terrain; tests measure the sky's own horizon with it off.
+    terrain_on: bool,
 }
 
 /// Everything rendering one canvas size needs.
@@ -73,6 +88,12 @@ struct Target {
     star_row_start: Vec<u32>,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
+    /// The terrain at half resolution: depth codes and packed face colours.
+    terrain_depth: Vec<u16>,
+    terrain_colour: Vec<u32>,
+    /// Each scenery row's measured compose cost, smoothed over frames, in microseconds. Bands
+    /// are cut by it, so the threads finish together however the work moves on screen.
+    row_cost: Vec<f32>,
     /// Scratch for timing cloud layers alone; made on the first profiled frame.
     profile_quarter: Option<Vec<[f32; 4]>>,
 }
@@ -98,6 +119,8 @@ impl Scene {
         let clouds = Clouds::new(seed);
         let stars = sky::stars(seed);
         let halo = halo_table();
+        let terrain = Terrain::new(seed);
+        terrain.warm(0.0);
         Self {
             seed,
             time: 0.0,
@@ -109,9 +132,13 @@ impl Scene {
             clouds,
             stars,
             halo,
+            terrain,
+            impacts: [None; MAX_IMPACTS],
             targets: Vec::new(),
             precompute: started.elapsed(),
             profile: Profile::from_env(),
+            fixed_view: None,
+            terrain_on: true,
         }
     }
 
@@ -131,6 +158,24 @@ impl Scene {
     /// Per-stage timings so far, when `SKYFALL_PROFILE` was set as the scene was made.
     pub fn profile(&self) -> Option<&Profile> {
         self.profile.as_ref()
+    }
+
+    /// Adds a meteor impact for the shockwave through the wireframe, replacing the oldest
+    /// when all slots are full.
+    pub fn add_impact(&mut self, impact: Impact) {
+        let slot = self
+            .impacts
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                (0..MAX_IMPACTS)
+                    .min_by(|&a, &b| {
+                        let time = |i: usize| self.impacts[i].map_or(f64::MAX, |m| m.time);
+                        time(a).total_cmp(&time(b))
+                    })
+                    .unwrap_or(0)
+            });
+        self.impacts[slot] = Some(impact);
     }
 
     /// How many threads render bands; clamped to 1..=4.
@@ -169,9 +214,23 @@ impl Scene {
         let gain = self.fade_gain();
         let threads = self.threads;
         let time = self.time;
-        let view = View::provisional(time);
+        let view = self.fixed_view.unwrap_or_else(|| View::provisional(time));
+        let terrain_on = self.terrain_on;
         let index = self.target_index(width, height);
         let (stars, clouds, halo) = (&self.stars, &self.clouds, &self.halo);
+        let terrain_store = &self.terrain;
+        let full = Projector::new(&view, width, height);
+        let (sin_yaw, cos_yaw) = view.yaw.sin_cos();
+        let terrain_frame = TerrainFrame {
+            camera_z: terrain::SPEED * time,
+            time,
+            sin_yaw,
+            cos_yaw,
+            focal: full.focal,
+            cx: full.cx,
+            horizon: full.horizon,
+            impacts: self.impacts,
+        };
         let target = &mut self.targets[index];
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
         let projector = Projector::new(&view, fb_width, fb_height);
@@ -209,6 +268,9 @@ impl Scene {
             star_rows,
             star_row_start,
             profile_quarter,
+            terrain_depth,
+            terrain_colour,
+            row_cost,
             ..
         } = target;
         let compose = Compose {
@@ -228,22 +290,44 @@ impl Scene {
         // are still in cache.
         let bands = threads.clamp(1, MAX_BANDS);
         let cloud_starts = costed_starts(qh, bands, |y| cloud_frame.row_cost(y, qh));
-        let sky_rows = (projector.horizon.max(0.0).ceil() as usize).min(fb_height);
-        let half_starts = weighted_starts(fb_height, sky_rows, bands);
+        let half_starts = costed_starts(fb_height, bands, |y| row_cost[y].max(1e-3));
+        let band_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
         let canvas_starts = half_starts.map(|row| (row * 2).min(height));
         let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
         let half_bands = split_bands(&mut fb.pixels, fb_width, &half_starts);
         let canvas_bands =
             split_bands(&mut canvas[..width * 4 * height], width * 4, &canvas_starts);
+        let depth_bands = split_bands(terrain_depth, fb_width, &half_starts);
+        let colour_bands = split_bands(terrain_colour, fb_width, &half_starts);
         let barrier = Barrier::new(bands);
+        let (vertex_clock, fill_clock, line_clock) = (
+            BandClock::new(profiling),
+            BandClock::new(profiling),
+            BandClock::new(profiling),
+        );
         let (cloud_clock, compose_clock) = (BandClock::new(profiling), BandClock::new(profiling));
-        let band_work = |band: usize, half: &mut [u32], canvas: &mut [u8]| -> Instant {
+        let band_work = |band: usize, half: BandSlices| -> Instant {
+            let BandSlices {
+                pixels: half,
+                canvas,
+                depth,
+                colour,
+            } = half;
             cloud_clock.band(|| {
                 let mut cloud_band = cloud_bands[band].write().expect("cloud band lock");
                 clouds.render_rows(&mut cloud_band, qw, cloud_starts[band], qh, &cloud_frame);
             });
+            // This band's share of terrain levels.
+            vertex_clock.band(|| {
+                if terrain_on {
+                    for l in (band..LEVELS).step_by(bands) {
+                        terrain_store.prepare(l, &terrain_frame);
+                    }
+                }
+            });
             barrier.wait();
             let clouds_done = Instant::now();
+            let composing = Instant::now();
             compose_clock.band(|| {
                 let guards: [_; MAX_BANDS] =
                     std::array::from_fn(|b| cloud_bands[b].read().expect("cloud band lock"));
@@ -253,41 +337,101 @@ impl Scene {
                     width: qw,
                 };
                 let first = half_starts[band];
+                let level_guards: [_; LEVELS] = std::array::from_fn(|l| {
+                    terrain_store.levels[l].read().expect("terrain level lock")
+                });
+                let levels: [&LevelData; LEVELS] = std::array::from_fn(|l| &*level_guards[l]);
+                let rows = half.len() / fb_width.max(1);
+                fill_clock.band(|| {
+                    if !terrain_on {
+                        depth.fill(terrain::SKY);
+                        return;
+                    }
+                    terrain::fill(
+                        &levels,
+                        &mut FillBand {
+                            depth: &mut *depth,
+                            colour: &mut *colour,
+                            width: fb_width,
+                            first_row: first,
+                            rows,
+                        },
+                    );
+                });
                 for (offset, row) in half.chunks_exact_mut(fb_width).enumerate() {
-                    compose.row(row, first + offset, &view);
+                    let span = offset * fb_width..(offset + 1) * fb_width;
+                    compose.row(
+                        row,
+                        first + offset,
+                        &view,
+                        &depth[span.clone()],
+                        &colour[span],
+                    );
                 }
                 upscale_rows(half, fb_width, canvas, width, 0);
+                line_clock.band(|| {
+                    if !terrain_on {
+                        return;
+                    }
+                    let canvas_rows = canvas.len() / (width * 4).max(1);
+                    terrain::draw_lines(
+                        &levels,
+                        &mut Band {
+                            pixels: &mut *canvas,
+                            width,
+                            first_row: first * 2,
+                            rows: canvas_rows,
+                        },
+                        depth,
+                        fb_width,
+                        first,
+                        gain,
+                    );
+                });
             });
+            band_ns[band].store(composing.elapsed().as_nanos() as u64, Ordering::Relaxed);
             clouds_done
         };
         let started = Instant::now();
-        let mut half_bands = half_bands;
-        let mut canvas_bands = canvas_bands;
-        // One band runs here: a scope allocates even when it spawns nothing.
-        let clouds_done = if bands == 1 {
-            band_work(
-                0,
-                std::mem::take(&mut half_bands[0]),
-                std::mem::take(&mut canvas_bands[0]),
-            )
-        } else {
-            thread::scope(|scope| {
-                let mut halves = half_bands.into_iter();
-                let mut canvases = canvas_bands.into_iter();
-                let (first_half, first_canvas) = (halves.next(), canvases.next());
-                for (band, (half, canvas)) in halves.zip(canvases).enumerate().take(bands - 1) {
-                    let band_work = &band_work;
-                    scope.spawn(move || {
-                        band_work(band + 1, half, canvas);
-                    });
-                }
-                band_work(
-                    0,
-                    first_half.expect("a first band"),
-                    first_canvas.expect("a first band"),
-                )
+        let mut slices = {
+            let mut halves = half_bands.into_iter();
+            let mut canvases = canvas_bands.into_iter();
+            let mut depths = depth_bands.into_iter();
+            let mut colours = colour_bands.into_iter();
+            std::array::from_fn::<_, MAX_BANDS, _>(|_| BandSlices {
+                pixels: halves.next().unwrap_or_default(),
+                canvas: canvases.next().unwrap_or_default(),
+                depth: depths.next().unwrap_or_default(),
+                colour: colours.next().unwrap_or_default(),
             })
         };
+        // One band runs here: a scope allocates even when it spawns nothing.
+        let clouds_done = if bands == 1 {
+            band_work(0, std::mem::take(&mut slices[0]))
+        } else {
+            thread::scope(|scope| {
+                let mut all = slices.into_iter();
+                let first = all.next().expect("a first band");
+                for (band, slices) in all.enumerate().take(bands - 1) {
+                    let band_work = &band_work;
+                    scope.spawn(move || {
+                        band_work(band + 1, slices);
+                    });
+                }
+                band_work(0, first)
+            })
+        };
+        // Each band's time, spread over its rows, nudges those rows' costs for the next cut.
+        for band in 0..bands {
+            let (first, end) = (half_starts[band], half_starts[band + 1]);
+            if end > first {
+                let per_row =
+                    band_ns[band].load(Ordering::Relaxed) as f32 / 1000.0 / (end - first) as f32;
+                for cost in &mut row_cost[first..end] {
+                    *cost += (per_row - *cost) * ROW_COST_SMOOTHING;
+                }
+            }
+        }
         sample[Stage::Clouds as usize] = (clouds_done - started).as_secs_f32() * 1000.0;
         sample[Stage::CloudThreads as usize] =
             (sample[Stage::Clouds as usize] - cloud_clock.longest_ms()).max(0.0);
@@ -295,6 +439,9 @@ impl Scene {
         sample[Stage::ComposeThreads as usize] =
             (sample[Stage::Compose as usize] - compose_clock.longest_ms()).max(0.0);
         sample[Stage::Frame as usize] = ms(frame_started);
+        sample[Stage::TerrainVertices as usize] = vertex_clock.longest_ms();
+        sample[Stage::TerrainFills as usize] = fill_clock.longest_ms();
+        sample[Stage::TerrainLines as usize] = line_clock.longest_ms();
         if profiling {
             sample[Stage::Sun as usize] = compose.time_sun();
         }
@@ -357,7 +504,10 @@ impl Target {
             star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR),
             star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR],
             star_row_start: vec![0; fb.height + 1],
+            row_cost: vec![1.0; fb.height],
             frames: 0,
+            terrain_depth: vec![terrain::SKY; fb.width * fb.height],
+            terrain_colour: vec![0; fb.width * fb.height],
             profile_quarter: None,
             fb,
         }
@@ -463,10 +613,10 @@ fn sky_rows(rows: &mut [[f32; 3]], horizon: f32) {
     let height = rows.len() as f32;
     for (y, colour) in rows.iter_mut().enumerate() {
         let yc = y as f32 + 0.5;
-        *colour = if yc < horizon {
+        *colour = if (y as f32) < horizon {
             gradient(&SKY, yc / horizon)
         } else {
-            gradient(&OCEAN, (yc - horizon) / (height - horizon).max(1.0))
+            ocean_at(yc, horizon, height)
         };
     }
 }
@@ -482,6 +632,20 @@ fn cloud_rows(frames_drawn: u64) -> Rows {
     }
 }
 
+/// The placeholder ocean's colour at row centre `yc`, from the horizon down.
+fn ocean_at(yc: f32, horizon: f32, height: f32) -> [f32; 3] {
+    gradient(
+        &OCEAN,
+        ((yc - horizon) / (height - horizon).max(1.0)).max(0.0),
+    )
+}
+
+/// How much of scenery row `y` lies above the horizon, 0 to 1: the boundary row is drawn as
+/// that much sky over ocean, so the horizon moves smoothly rather than a whole row at a time.
+fn sky_cover(y: usize, horizon: f32) -> f32 {
+    (horizon - y as f32).clamp(0.0, 1.0)
+}
+
 fn sun_spot(projector: &Projector) -> SunSpot {
     let (x, y) = projector
         .project(SUN.azimuth, SUN.elevation.tan())
@@ -491,6 +655,16 @@ fn sun_spot(projector: &Projector) -> SunSpot {
         y,
         radius: projector.focal * SUN.radius.tan(),
     }
+}
+
+/// One band's slices of the frame's buffers: scenery pixels, canvas rows, terrain depth and
+/// colour.
+#[derive(Default)]
+struct BandSlices<'a> {
+    pixels: &'a mut [u32],
+    canvas: &'a mut [u8],
+    depth: &'a mut [u16],
+    colour: &'a mut [u32],
 }
 
 /// A buffer cut into bands, read row by row.
@@ -527,13 +701,22 @@ struct Compose<'a> {
 }
 
 impl Compose<'_> {
-    fn row(&self, out: &mut [u32], y: usize, clouds: &BandedRows) {
+    fn row(
+        &self,
+        out: &mut [u32],
+        y: usize,
+        clouds: &BandedRows,
+        terrain_depth: &[u16],
+        terrain_colour: &[u32],
+    ) {
         let base = self.rows[y];
         let yc = y as f32 + 0.5;
-        if yc >= self.horizon {
-            self.finish_flat(out, y, base);
+        let cover = sky_cover(y, self.horizon);
+        if cover <= 0.0 {
+            self.finish_ground(out, y, base, terrain_depth, terrain_colour);
             return;
         }
+        let ocean = ocean_at(yc, self.horizon, self.rows.len() as f32);
         let stars =
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;
@@ -562,21 +745,37 @@ impl Compose<'_> {
             clouds_row.fill(start, cloud);
             // Segments start on a multiple of 8, so in groups of 8 pixels the dither threshold of
             // each lane is a constant, which lets the loop vectorise.
-            let finish = |pixel: &mut u32, colour: &[f32; 3], cloud: &[f32; 4], threshold: f32| {
+            // Terrain in front replaces sky and cloud; a multiply, not a branch, so the loop
+            // still vectorises.
+            let finish = |pixel: &mut u32,
+                          colour: &[f32; 3],
+                          cloud: &[f32; 4],
+                          threshold: f32,
+                          depth: u16,
+                          packed: u32| {
                 let [cr, cg, cb, transmit] = *cloud;
-                let lit = [
-                    (colour[0] * transmit + cr) * self.gain,
-                    (colour[1] * transmit + cg) * self.gain,
-                    (colour[2] * transmit + cb) * self.gain,
+                // Sky over the part of the row above the horizon, ocean under the rest.
+                let sky = [
+                    ocean[0] + (colour[0] * transmit + cr - ocean[0]) * cover,
+                    ocean[1] + (colour[1] * transmit + cg - ocean[1]) * cover,
+                    ocean[2] + (colour[2] * transmit + cb - ocean[2]) * cover,
                 ];
+                let ground = terrain::unpack(packed);
+                let on = terrain::coverage(packed);
+                let _ = depth;
+                let lit: [f32; 3] =
+                    std::array::from_fn(|i| (sky[i] + (ground[i] - sky[i]) * on) * self.gain);
                 *pixel = dither_pixel(cap_luma(lit, LUMA_CAP), threshold);
             };
+            let (depths, packs) = (&terrain_depth[start..end], &terrain_colour[start..end]);
             let out = &mut out[start..end];
             let whole = out.len() / 8 * 8;
-            for ((pixels, colours), clouds) in out[..whole]
+            for ((((pixels, colours), clouds), depths), packs) in out[..whole]
                 .chunks_exact_mut(8)
                 .zip(colours[..whole].chunks_exact(8))
                 .zip(cloud[..whole].chunks_exact(8))
+                .zip(depths[..whole].chunks_exact(8))
+                .zip(packs[..whole].chunks_exact(8))
             {
                 for lane in 0..8 {
                     finish(
@@ -584,6 +783,8 @@ impl Compose<'_> {
                         &colours[lane],
                         &clouds[lane],
                         thresholds[lane],
+                        depths[lane],
+                        packs[lane],
                     );
                 }
             }
@@ -593,6 +794,8 @@ impl Compose<'_> {
                     &colours[lane],
                     &cloud[lane],
                     thresholds[lane & 7],
+                    depths[lane],
+                    packs[lane],
                 );
             }
         }
@@ -643,12 +846,46 @@ impl Compose<'_> {
         ms(started)
     }
 
-    /// A row of one colour: the ocean.
-    fn finish_flat(&self, out: &mut [u32], y: usize, colour: [f32; 3]) {
-        let lit = cap_luma(colour.map(|c| c * self.gain), LUMA_CAP);
-        let pattern: [u32; 8] = std::array::from_fn(|x| dither_pixel(lit, bayer_threshold(x, y)));
-        for (x, pixel) in out.iter_mut().enumerate() {
-            *pixel = pattern[x & 7];
+    /// A row below the horizon: terrain where it was drawn, the ocean colour elsewhere.
+    fn finish_ground(
+        &self,
+        out: &mut [u32],
+        y: usize,
+        colour: [f32; 3],
+        terrain_depth: &[u16],
+        terrain_colour: &[u32],
+    ) {
+        let thresholds: [f32; 8] = std::array::from_fn(|x| bayer_threshold(x, y));
+        let finish = |pixel: &mut u32, threshold: f32, depth: u16, packed: u32| {
+            let ground = terrain::unpack(packed);
+            let on = terrain::coverage(packed);
+            let _ = depth;
+            let lit: [f32; 3] =
+                std::array::from_fn(|i| (colour[i] + (ground[i] - colour[i]) * on) * self.gain);
+            *pixel = dither_pixel(cap_luma(lit, LUMA_CAP), threshold);
+        };
+        let whole = out.len() / 8 * 8;
+        for ((pixels, depths), packs) in out[..whole]
+            .chunks_exact_mut(8)
+            .zip(terrain_depth[..whole].chunks_exact(8))
+            .zip(terrain_colour[..whole].chunks_exact(8))
+        {
+            for lane in 0..8 {
+                finish(
+                    &mut pixels[lane],
+                    thresholds[lane],
+                    depths[lane],
+                    packs[lane],
+                );
+            }
+        }
+        for x in whole..out.len() {
+            finish(
+                &mut out[x],
+                thresholds[x & 7],
+                terrain_depth[x],
+                terrain_colour[x],
+            );
         }
     }
 }
@@ -799,6 +1036,88 @@ mod tests {
                 // Stars within 1.5 rad either side of the view, about half the sky, are compared.
                 assert!(compared > spec.count / 4, "only {compared} stars compared");
             }
+        }
+    }
+
+    /// Where the sky meets the ground on a canvas, in canvas rows, to a fraction of a pixel:
+    /// the centroid of the brightness drop down rows `top..bottom`, over many columns.
+    fn boundary(canvas: &[u8], width: usize, (top, bottom): (usize, usize)) -> f64 {
+        let luma = |x: usize, y: usize| {
+            let i = (y * width + x) * 4;
+            0.0722 * f64::from(canvas[i])
+                + 0.7152 * f64::from(canvas[i + 1])
+                + 0.2126 * f64::from(canvas[i + 2])
+        };
+        // Per column, the centroid of the drop in brightness from each row to the next: the
+        // bright sky meets the dark ground there. A drop between rows y and y + 1 sits at y + 1.
+        let (mut moment, mut weight) = (0.0, 0.0);
+        for x in (200..width - 200).step_by(7) {
+            for y in top..bottom {
+                let drop = (luma(x, y) - luma(x, y + 1)).max(0.0);
+                moment += (y + 1) as f64 * drop;
+                weight += drop;
+            }
+        }
+        moment / weight.max(1e-9)
+    }
+
+    /// Renders a sky-only 1080p frame with the horizon at each row of `horizons` and returns
+    /// where the drawn sky-to-ground edge sat.
+    fn sweep(horizons: impl Iterator<Item = f32>) -> Vec<(f32, f64)> {
+        let (w, h) = (1920usize, 1080usize);
+        let mut scene = scene_at(4, 30.0, 4);
+        scene.terrain_on = false;
+        let mut canvas = vec![0u8; w * h * 4];
+        let base = View::provisional(30.0);
+        let focal = Projector::new(&base, w, h).focal;
+        horizons
+            .map(|horizon| {
+                let pitch = ((horizon - h as f32 * base.horizon_y) / focal).atan();
+                scene.fixed_view = Some(View { pitch, ..base });
+                scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+                (horizon, boundary(&canvas, w, (740, 776)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_horizon_moves_smoothly_with_the_pitch() {
+        // Three pixels in tenths: the drawn edge must follow with no backward steps and no
+        // jumps, where whole half-resolution rows made it hold still, then leap two pixels.
+        let trace = sweep((0..=30).map(|step| 756.0 + step as f32 * 0.1));
+        for pair in trace.windows(2) {
+            let ((h0, d0), (h1, d1)) = (pair[0], pair[1]);
+            let step = d1 - d0;
+            assert!(
+                (-0.05..0.5).contains(&step),
+                "horizon {h0} -> {h1}: edge {d0:.3} -> {d1:.3}"
+            );
+        }
+        let moved = trace[30].1 - trace[0].1;
+        assert!(
+            (2.4..3.6).contains(&moved),
+            "the edge moved {moved:.3} for 3 px of horizon"
+        );
+    }
+
+    /// The horizon traced across a sweep of 0.1-pixel steps, sky only: the horizon's row and
+    /// where the drawn boundary sat. Run with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn horizon_trace_probe() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut scene = scene_at(4, 30.0, 4);
+        scene.terrain_on = false;
+        let mut canvas = vec![0u8; w * h * 4];
+        let base = View::provisional(30.0);
+        let focal = Projector::new(&base, w, h).focal;
+        for step in 0..=30 {
+            let horizon = 756.0 + step as f32 * 0.1;
+            let pitch = ((horizon - h as f32 * base.horizon_y) / focal).atan();
+            scene.fixed_view = Some(View { pitch, ..base });
+            scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+            let drawn = boundary(&canvas, w, (740, 776));
+            println!("TRACE horizon={horizon:.1} drawn={drawn:.3}");
         }
     }
 

@@ -304,6 +304,11 @@ pub struct CloudFrame {
     pub layers: u8,
 }
 
+/// Quarter rows just above the horizon that every frame redraws, interlace or not: they read
+/// the same float horizon as the sky, sun and terrain drawn with them, so the pitch can't leave
+/// the horizon's clouds a few frames behind.
+pub const HORIZON_REDRAW: usize = 8;
+
 impl CloudFrame {
     /// Quarter rows above the horizon, out of `height`.
     pub fn sky_rows(&self, height: usize) -> usize {
@@ -313,13 +318,13 @@ impl CloudFrame {
     /// Whether this frame redraws quarter row `y`: rows below the horizon, a constant fill,
     /// always; sky rows when their turn comes.
     pub fn redraws(&self, y: usize, height: usize) -> bool {
-        y >= self.sky_rows(height) || !self.rows.skips(y)
+        y + HORIZON_REDRAW >= self.sky_rows(height) || !self.rows.skips(y)
     }
 
     /// About what drawing quarter row `y` costs: one unit per layer it shows, little for
     /// skipped and ground rows. Threads share rows by it.
     pub fn row_cost(&self, y: usize, height: usize) -> f32 {
-        if y >= self.sky_rows(height) || self.rows.skips(y) {
+        if y >= self.sky_rows(height) || !self.redraws(y, height) {
             return 0.02;
         }
         let p = &self.projector;
@@ -724,7 +729,7 @@ mod tests {
             clouds.render(&mut out, width, height, &frame(rows), threads, &clock);
             for (y, row) in out.chunks(width).enumerate() {
                 let untouched = row.iter().all(|p| p[3].is_nan());
-                let skipped = y < sky && rows == quarter && y % 4 != 1;
+                let skipped = y + HORIZON_REDRAW < sky && rows == quarter && y % 4 != 1;
                 assert_eq!(untouched, skipped, "{rows:?} threads={threads} row {y}");
             }
         }
