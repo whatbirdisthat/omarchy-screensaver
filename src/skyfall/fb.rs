@@ -35,20 +35,35 @@ impl Fb {
         let row_bytes = dst_width * 4;
         let canvas = &mut canvas[..row_bytes * dst_height];
         bands(canvas, row_bytes, dst_height, threads, |band, first_row| {
-            let rows = band.len() / row_bytes;
-            for offset in 0..rows {
-                let dst_y = first_row + offset;
-                let start = offset * row_bytes;
-                if offset > 0 && dst_y % 2 == 1 {
-                    // The odd row repeats the even row above it, which this band just wrote.
-                    band.copy_within(start - row_bytes..start, start);
-                } else {
-                    let y = dst_y / 2;
-                    let src = &self.pixels[y * self.width..(y + 1) * self.width];
-                    upscale_row(src, &mut band[start..start + row_bytes]);
-                }
-            }
+            upscale_rows(&self.pixels, self.width, band, dst_width, first_row);
         });
+    }
+}
+
+/// Doubles `src`, rows of `src_width` pixels, into `dst`, whole canvas rows of `dst_width`
+/// starting at canvas row `first_row`: canvas row y shows `src` row y / 2.
+pub fn upscale_rows(
+    src: &[u32],
+    src_width: usize,
+    dst: &mut [u8],
+    dst_width: usize,
+    first_row: usize,
+) {
+    let row_bytes = dst_width * 4;
+    let rows = dst.len() / row_bytes;
+    for offset in 0..rows {
+        let dst_y = first_row + offset;
+        let start = offset * row_bytes;
+        if offset > 0 && dst_y % 2 == 1 {
+            // The odd row repeats the even row above it, which this call just wrote.
+            dst.copy_within(start - row_bytes..start, start);
+        } else {
+            let y = dst_y / 2;
+            upscale_row(
+                &src[y * src_width..(y + 1) * src_width],
+                &mut dst[start..start + row_bytes],
+            );
+        }
     }
 }
 
@@ -77,24 +92,140 @@ pub fn bands<T: Send>(
     threads: usize,
     work: impl Fn(&mut [T], usize) + Sync,
 ) {
+    weighted_bands(buffer, row_len, rows, rows, threads, work);
+}
+
+/// Runs `work(fb_band, canvas_band, first_row)` over a half-resolution buffer and the canvas
+/// it doubles into, split into bands at matching rows: half-resolution rows `first_row..` and
+/// canvas rows `2 * first_row..`. As [`weighted_bands`], the first `heavy` half-resolution rows
+/// are shared evenly.
+#[allow(clippy::too_many_arguments)]
+pub fn paired_bands<A: Send, B: Send>(
+    half: &mut [A],
+    half_row: usize,
+    canvas: &mut [B],
+    canvas_row: usize,
+    canvas_rows: usize,
+    heavy: usize,
+    threads: usize,
+    work: impl Fn(&mut [A], &mut [B], usize) + Sync,
+) {
+    let rows = canvas_rows.div_ceil(2);
+    let half = &mut half[..half_row * rows];
+    let canvas = &mut canvas[..canvas_row * canvas_rows];
+    let heavy = heavy.min(rows);
+    let threads = threads.clamp(1, heavy.max(1));
+    if threads == 1 || half_row == 0 || canvas_row == 0 {
+        work(half, canvas, 0);
+        return;
+    }
+    let boundary = |band: usize| {
+        if band >= threads {
+            rows
+        } else {
+            band * heavy / threads
+        }
+    };
+    let canvas_boundary = |band: usize| (boundary(band) * 2).min(canvas_rows);
+    thread::scope(|scope| {
+        let work = &work;
+        let (first_half, mut rest_half) = half.split_at_mut(boundary(1) * half_row);
+        let (first_canvas, mut rest_canvas) = canvas.split_at_mut(canvas_boundary(1) * canvas_row);
+        for band in 1..threads {
+            let start = boundary(band);
+            let half_rows = boundary(band + 1) - start;
+            let canvas_rows = canvas_boundary(band + 1) - canvas_boundary(band);
+            let (this_half, after) =
+                std::mem::take(&mut rest_half).split_at_mut(half_rows * half_row);
+            rest_half = after;
+            let (this_canvas, after) =
+                std::mem::take(&mut rest_canvas).split_at_mut(canvas_rows * canvas_row);
+            rest_canvas = after;
+            scope.spawn(move || work(this_half, this_canvas, start));
+        }
+        work(first_half, first_canvas, 0);
+    });
+}
+
+/// The most bands [`costed_bands`] splits into.
+const MAX_BANDS: usize = 8;
+
+/// As [`bands`], with rows of uneven cost: bands are cut where the running total of
+/// `cost(row)` crosses each equal share, so each thread gets about the same work.
+pub fn costed_bands<T: Send>(
+    buffer: &mut [T],
+    row_len: usize,
+    rows: usize,
+    threads: usize,
+    cost: impl Fn(usize) -> f32,
+    work: impl Fn(&mut [T], usize) + Sync,
+) {
     let buffer = &mut buffer[..row_len * rows];
-    let threads = threads.clamp(1, rows.max(1));
+    let threads = threads.clamp(1, rows.clamp(1, MAX_BANDS));
+    let total: f32 = (0..rows).map(&cost).sum();
+    if threads == 1 || row_len == 0 || total <= 0.0 {
+        work(buffer, 0);
+        return;
+    }
+    // Band b starts at the first row whose running total reaches b / threads of the whole.
+    let mut starts = [rows; MAX_BANDS + 1];
+    starts[0] = 0;
+    let (mut band, mut running) = (1, 0.0f32);
+    for row in 0..rows {
+        while band < threads && running >= total * band as f32 / threads as f32 {
+            starts[band] = row;
+            band += 1;
+        }
+        running += cost(row);
+    }
+    thread::scope(|scope| {
+        let work = &work;
+        let (first, mut rest) = buffer.split_at_mut(starts[1] * row_len);
+        for band in 1..threads {
+            let (start, end) = (starts[band], starts[band + 1]);
+            let (this, after) = std::mem::take(&mut rest).split_at_mut((end - start) * row_len);
+            rest = after;
+            scope.spawn(move || work(this, start));
+        }
+        work(first, 0);
+    });
+}
+
+/// As [`bands`], when only the first `heavy` rows cost much: those are shared evenly, and the
+/// light rows after them go to the last band.
+pub fn weighted_bands<T: Send>(
+    buffer: &mut [T],
+    row_len: usize,
+    rows: usize,
+    heavy: usize,
+    threads: usize,
+    work: impl Fn(&mut [T], usize) + Sync,
+) {
+    let buffer = &mut buffer[..row_len * rows];
+    let heavy = heavy.min(rows);
+    let threads = threads.clamp(1, heavy.max(1));
     if threads == 1 || row_len == 0 {
         work(buffer, 0);
         return;
     }
-    let band_rows = rows.div_ceil(threads);
+    let boundary = |band: usize| {
+        if band >= threads {
+            rows
+        } else {
+            band * heavy / threads
+        }
+    };
     thread::scope(|scope| {
         let work = &work;
-        let mut chunks = buffer.chunks_mut(band_rows * row_len).enumerate();
         // The calling thread takes the first band rather than waiting idle.
-        let first = chunks.next();
-        for (index, band) in chunks {
-            scope.spawn(move || work(band, index * band_rows));
+        let (first, mut rest) = buffer.split_at_mut(boundary(1) * row_len);
+        for band in 1..threads {
+            let (start, end) = (boundary(band), boundary(band + 1));
+            let (this, after) = std::mem::take(&mut rest).split_at_mut((end - start) * row_len);
+            rest = after;
+            scope.spawn(move || work(this, start));
         }
-        if let Some((_, band)) = first {
-            work(band, 0);
-        }
+        work(first, 0);
     });
 }
 
@@ -165,6 +296,129 @@ mod tests {
                     pixel_at(canvas, 5, x, y),
                     fb.pixels[(y / 2) * fb.width + x / 2]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_bands_cover_every_row_once_and_share_the_heavy_rows() {
+        for rows in [1, 7, 540] {
+            for heavy in [0, 1, rows / 2, rows, rows + 3] {
+                for threads in 1..=4 {
+                    let mut buffer = vec![0u32; rows * 2];
+                    let starts = std::sync::Mutex::new(Vec::new());
+                    weighted_bands(&mut buffer, 2, rows, heavy, threads, |band, first_row| {
+                        starts.lock().unwrap().push((first_row, band.len() / 2));
+                        for (offset, row) in band.chunks_exact_mut(2).enumerate() {
+                            row.iter_mut()
+                                .for_each(|v| *v += (first_row + offset) as u32 + 1);
+                        }
+                    });
+                    for (y, row) in buffer.chunks(2).enumerate() {
+                        assert!(
+                            row.iter().all(|&v| v == y as u32 + 1),
+                            "{rows} {heavy} {threads}"
+                        );
+                    }
+                    // No band holds more than its share of the heavy rows, plus one.
+                    let heavy = heavy.min(rows);
+                    let bands = starts.into_inner().unwrap();
+                    let used = threads.min(heavy.max(1));
+                    assert_eq!(bands.len(), used);
+                    for (start, len) in bands {
+                        let heavy_in_band = heavy.saturating_sub(start).min(len);
+                        assert!(
+                            heavy_in_band <= heavy.div_ceil(used),
+                            "{rows} {heavy} {threads}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_bands_compose_and_upscale_like_the_separate_passes() {
+        for (width, height) in [(8, 6), (7, 5), (1, 1), (33, 17), (64, 37)] {
+            for heavy in [0, 1, height / 3, height] {
+                for threads in 1..=4 {
+                    let reference = numbered(width, height);
+                    let mut expected = vec![0u8; width * height * 4];
+                    reference.upscale_into(&mut expected, width, height, 1);
+
+                    // Compose the same pixels band by band, then upscale each band.
+                    let mut fb = Fb::for_canvas(width, height);
+                    let mut canvas = vec![0u8; width * height * 4 + 8];
+                    canvas[width * height * 4..].fill(0xab);
+                    let fb_width = fb.width;
+                    paired_bands(
+                        &mut fb.pixels,
+                        fb_width,
+                        &mut canvas,
+                        width * 4,
+                        height,
+                        heavy,
+                        threads,
+                        |band, canvas_band, first_row| {
+                            for (i, pixel) in band.iter_mut().enumerate() {
+                                *pixel = reference.pixels[first_row * fb_width + i];
+                            }
+                            upscale_rows(band, fb_width, canvas_band, width, 0);
+                        },
+                    );
+                    assert_eq!(
+                        fb.pixels, reference.pixels,
+                        "{width}x{height} {heavy} {threads}"
+                    );
+                    assert_eq!(
+                        &canvas[..width * height * 4],
+                        &expected[..],
+                        "{width}x{height} heavy={heavy} threads={threads}"
+                    );
+                    assert!(canvas[width * height * 4..].iter().all(|&b| b == 0xab));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn costed_bands_cover_every_row_once_and_balance_the_cost() {
+        type Cost = fn(usize) -> f32;
+        let costs: [(&str, Cost); 4] = [
+            ("flat", |_| 1.0),
+            ("ramp", |y| y as f32),
+            ("top heavy", |y| if y < 30 { 5.0 } else { 0.1 }),
+            ("free", |_| 0.0),
+        ];
+        for (name, cost) in costs {
+            for rows in [1, 5, 270] {
+                for threads in 1..=4 {
+                    let mut buffer = vec![0u32; rows];
+                    let shares = std::sync::Mutex::new(Vec::new());
+                    costed_bands(&mut buffer, 1, rows, threads, cost, |band, first_row| {
+                        let share: f32 = (first_row..first_row + band.len()).map(cost).sum();
+                        shares.lock().unwrap().push(share);
+                        for (offset, v) in band.iter_mut().enumerate() {
+                            *v += (first_row + offset) as u32 + 1;
+                        }
+                    });
+                    for (y, &v) in buffer.iter().enumerate() {
+                        assert_eq!(v, y as u32 + 1, "{name} rows={rows} threads={threads}");
+                    }
+                    let total: f32 = (0..rows).map(cost).sum();
+                    let most = (0..rows).map(cost).fold(0.0f32, f32::max);
+                    let used = shares.into_inner().unwrap();
+                    if rows >= 270 && total > 0.0 {
+                        assert_eq!(used.len(), threads, "{name}");
+                        // No band carries more than its share plus one row.
+                        for share in used {
+                            assert!(
+                                share <= total / threads as f32 + most + 1e-3,
+                                "{name} threads={threads}: {share} of {total}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

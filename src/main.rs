@@ -138,8 +138,11 @@ fn run_headless_scene(
     // percentile, the max the brightest pixel.
     let luma = skyfall::palette::luma_stats(&canvas);
     let (avg_ms, p99_ms) = render_times(&mut times);
+    let precompute_ms = animation
+        .scene_mut()
+        .map_or(0.0, |scene| scene.precompute_time().as_secs_f64() * 1000.0);
     println!(
-        "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% max_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} effect={} backend=skyfall",
+        "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% max_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} precompute_ms={precompute_ms:.1} effect={} backend=skyfall",
         luma.mean * 100.0,
         luma.peak * 100.0,
         luma.max * 100.0,

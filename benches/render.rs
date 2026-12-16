@@ -61,7 +61,8 @@ fn main() {
 }
 
 /// Renders skyfall at 1080p after its fade-in, at a 60 Hz present rate, and counts the
-/// allocations steady-state frames make.
+/// allocations steady-state frames make. With one thread that count is the frame data's, which
+/// must be 0; with more it is only the scoped threads' spawns, a constant per frame.
 fn skyfall_bench(threads: usize) {
     let mut scene = Scene::new(1);
     scene.set_threads(threads);
@@ -94,7 +95,8 @@ fn skyfall_bench(threads: usize) {
     let allocated_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed) - bytes_before;
     black_box(&pixels);
     println!(
-        "skyfall-bench frames={PRESENTED_FRAMES} size={SKYFALL_WIDTH}x{SKYFALL_HEIGHT} scale={SKYFALL_SCALE} threads={threads} elapsed_ms={:.3} ms_per_frame={:.3} worst_ms={:.3} allocations={allocations} allocations_per_frame={:.2} allocated_bytes={allocated_bytes} checksum={:016x}",
+        "skyfall-bench frames={PRESENTED_FRAMES} size={SKYFALL_WIDTH}x{SKYFALL_HEIGHT} scale={SKYFALL_SCALE} threads={threads} precompute_ms={:.1} elapsed_ms={:.3} ms_per_frame={:.3} worst_ms={:.3} allocations={allocations} allocations_per_frame={:.2} allocated_bytes={allocated_bytes} checksum={:016x}",
+        scene.precompute_time().as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1000.0 / PRESENTED_FRAMES as f64,
         worst * 1000.0,

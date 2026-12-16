@@ -51,17 +51,21 @@ pub fn to_srgb(rgb: [f32; 3]) -> [f32; 3] {
 
 /// The luma Y' of an sRGB colour in 0..=255, in 0..=1.
 pub fn luma(srgb: [f32; 3]) -> f32 {
-    (LUMA_WEIGHTS[0] * srgb[0] + LUMA_WEIGHTS[1] * srgb[1] + LUMA_WEIGHTS[2] * srgb[2]) / 255.0
+    weighted(srgb) / 255.0
+}
+
+/// The Rec. 709 weighted sum of sRGB values: luma times 255.
+fn weighted(srgb: [f32; 3]) -> f32 {
+    LUMA_WEIGHTS[0] * srgb[0] + LUMA_WEIGHTS[1] * srgb[1] + LUMA_WEIGHTS[2] * srgb[2]
 }
 
 /// The same sRGB colour, scaled down so its luma is at most `cap`. The channels keep their
 /// ratios; a colour already under the cap is returned unchanged.
 pub fn cap_luma(srgb: [f32; 3], cap: f32) -> [f32; 3] {
-    let y = luma(srgb);
-    if y <= cap || y <= 0.0 {
-        return srgb;
-    }
-    let k = cap / y;
+    // Branchless, so the per-pixel loop that calls it can vectorise: under the cap the factor
+    // is exactly 1. A NaN colour stays NaN, which the dither turns black.
+    let y = weighted(srgb);
+    let k = (cap * 255.0 / y.max(1e-6)).min(1.0);
     srgb.map(|channel| channel * k)
 }
 
@@ -139,8 +143,15 @@ pub fn bayer_threshold(x: usize, y: usize) -> f32 {
 
 /// One sRGB channel in 0..=255 rounded to a byte by ordered dither: the result is always the
 /// value's floor or ceiling, so it is never more than one step from the source.
+// Not clamp: max then min sends NaN to 0, where clamp would pass NaN through.
+#[allow(clippy::manual_clamp)]
 pub fn dither_channel(value: f32, threshold: f32) -> u8 {
-    (value + threshold).floor().clamp(0.0, 255.0) as u8
+    // Rounding y + 2^23 leaves round(y) in the low mantissa bits, and round(v + t - 0.5) is
+    // floor(v + t) but for exact halves, which may round up: still the floor or the ceiling.
+    // This avoids a libm floor on CPUs without SSE4.1 and the branches of a saturating cast.
+    // max before min sends NaN to 0: a broken value shows black, never white.
+    let y = (value.max(0.0).min(255.0) + threshold - 0.5).max(0.0);
+    ((y + 8_388_608.0).to_bits() & 0xff) as u8
 }
 
 /// An sRGB colour in 0..=255 as an opaque `0xAARRGGBB` pixel, dithered with `threshold`.
@@ -220,6 +231,15 @@ mod tests {
             seen_floor && seen_ceil,
             "the dither never varies its rounding"
         );
+    }
+
+    #[test]
+    fn dither_sends_nan_and_out_of_range_values_to_the_ends() {
+        assert_eq!(dither_channel(f32::NAN, 0.99), 0);
+        assert_eq!(dither_channel(-40.0, 0.99), 0);
+        assert_eq!(dither_channel(900.0, 0.99), 255);
+        assert_eq!(dither_channel(f32::INFINITY, bayer_threshold(0, 0)), 255);
+        assert_eq!(dither_pixel([f32::NAN; 3], 0.5), 0xff00_0000);
     }
 
     #[test]
