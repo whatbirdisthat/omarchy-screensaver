@@ -68,8 +68,23 @@ pub fn upscale_rows(
 }
 
 fn upscale_row(src: &[u32], dst: &mut [u8]) {
-    // SAFETY: every bit pattern is a valid u32 and a valid u8, and align_to_mut only hands back
-    // the aligned middle as u32s.
+    // One 8-byte store per source pixel, holding it twice: half the stores of two 4-byte ones,
+    // which counts where store bandwidth is the limit.
+    // SAFETY: every bit pattern is a valid u64 and a valid u8, and align_to_mut only hands back
+    // the aligned middle as u64s.
+    let (prefix, quads, suffix) = unsafe { dst.align_to_mut::<u64>() };
+    if prefix.is_empty() && (suffix.is_empty() || suffix.len() == 4) {
+        for (quad, &pixel) in quads.iter_mut().zip(src) {
+            let pixel = u64::from(pixel);
+            *quad = (pixel | pixel << 32).to_le();
+        }
+        // An odd width ends on half a pair.
+        if suffix.len() == 4 {
+            suffix.copy_from_slice(&src[quads.len()].to_le_bytes());
+        }
+        return;
+    }
+    // SAFETY: as above, for u32s.
     let (prefix, words, suffix) = unsafe { dst.align_to_mut::<u32>() };
     if prefix.is_empty() && suffix.is_empty() {
         for (pair, &pixel) in words.chunks_mut(2).zip(src) {
@@ -148,7 +163,59 @@ pub fn paired_bands<A: Send, B: Send>(
 }
 
 /// The most bands [`costed_bands`] splits into.
-const MAX_BANDS: usize = 8;
+pub const MAX_BANDS: usize = 8;
+
+/// Where bands start: band b covers rows `starts[b]..starts[b + 1]`; unused bands are empty at
+/// the end.
+pub type Starts = [usize; MAX_BANDS + 1];
+
+/// `bands` bands over `rows` rows, cut where the running total of `cost(row)` crosses each
+/// equal share. With no cost at all, everything goes to the first band.
+pub fn costed_starts(rows: usize, bands: usize, cost: impl Fn(usize) -> f32) -> Starts {
+    let bands = bands.clamp(1, MAX_BANDS);
+    let mut starts = [rows; MAX_BANDS + 1];
+    starts[0] = 0;
+    let total: f32 = (0..rows).map(&cost).sum();
+    if total <= 0.0 {
+        return starts;
+    }
+    // Band b starts at the first row whose running total reaches b / bands of the whole.
+    let (mut band, mut running) = (1, 0.0f32);
+    for row in 0..rows {
+        while band < bands && running >= total * band as f32 / bands as f32 {
+            starts[band] = row;
+            band += 1;
+        }
+        running += cost(row);
+    }
+    starts
+}
+
+/// `bands` bands over `rows` rows sharing the first `heavy` evenly; the rest go to the last.
+pub fn weighted_starts(rows: usize, heavy: usize, bands: usize) -> Starts {
+    let bands = bands.clamp(1, MAX_BANDS);
+    let heavy = heavy.min(rows);
+    let mut starts = [rows; MAX_BANDS + 1];
+    for (band, start) in starts.iter_mut().enumerate().take(bands) {
+        *start = band * heavy / bands;
+    }
+    starts
+}
+
+/// `buffer`, rows of `row_len`, cut into the bands `starts` describes.
+pub fn split_bands<'a, T>(
+    buffer: &'a mut [T],
+    row_len: usize,
+    starts: &Starts,
+) -> [&'a mut [T]; MAX_BANDS] {
+    let mut rest = &mut buffer[..row_len * starts[MAX_BANDS]];
+    std::array::from_fn(|band| {
+        let len = (starts[band + 1] - starts[band]) * row_len;
+        let (this, after) = std::mem::take(&mut rest).split_at_mut(len);
+        rest = after;
+        this
+    })
+}
 
 /// As [`bands`], with rows of uneven cost: bands are cut where the running total of
 /// `cost(row)` crosses each equal share, so each thread gets about the same work.
@@ -162,21 +229,14 @@ pub fn costed_bands<T: Send>(
 ) {
     let buffer = &mut buffer[..row_len * rows];
     let threads = threads.clamp(1, rows.clamp(1, MAX_BANDS));
-    let total: f32 = (0..rows).map(&cost).sum();
-    if threads == 1 || row_len == 0 || total <= 0.0 {
+    if threads == 1 || row_len == 0 {
         work(buffer, 0);
         return;
     }
-    // Band b starts at the first row whose running total reaches b / threads of the whole.
-    let mut starts = [rows; MAX_BANDS + 1];
-    starts[0] = 0;
-    let (mut band, mut running) = (1, 0.0f32);
-    for row in 0..rows {
-        while band < threads && running >= total * band as f32 / threads as f32 {
-            starts[band] = row;
-            band += 1;
-        }
-        running += cost(row);
+    let starts = costed_starts(rows, threads, cost);
+    if starts[1] == rows {
+        work(buffer, 0);
+        return;
     }
     thread::scope(|scope| {
         let work = &work;
@@ -421,6 +481,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_bands_cut_where_the_starts_say() {
+        let mut buffer: Vec<u32> = (0..30).collect();
+        let starts = weighted_starts(10, 6, 3);
+        assert_eq!(&starts[..4], &[0, 2, 4, 10]);
+        assert!(starts[4..].iter().all(|&s| s == 10));
+        let bands = split_bands(&mut buffer, 3, &starts);
+        assert_eq!(bands[0], &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(bands[1], &[6, 7, 8, 9, 10, 11]);
+        assert_eq!(bands[2].len(), 18);
+        assert!(bands[3..].iter().all(|b| b.is_empty()));
+        let costed = costed_starts(10, 2, |row| if row < 5 { 3.0 } else { 1.0 });
+        assert_eq!(&costed[..3], &[0, 4, 10]);
+        assert_eq!(costed_starts(10, 4, |_| 0.0)[1], 10);
     }
 
     #[test]

@@ -157,6 +157,9 @@ pub const STAR_LAYERS: [StarLayer; 3] = [
 pub struct Star {
     pub layer: usize,
     pub azimuth: f32,
+    /// The azimuth's sine and cosine, so projecting needs no trigonometry per frame.
+    pub sin_az: f32,
+    pub cos_az: f32,
     pub tan_el: f32,
     /// The colour a star adds at full twinkle, as sRGB values.
     pub colour: [f32; 3],
@@ -195,6 +198,8 @@ pub fn stars(seed: u64) -> Vec<Star> {
             stars.push(Star {
                 layer,
                 azimuth,
+                sin_az: azimuth.sin(),
+                cos_az: azimuth.cos(),
                 tan_el,
                 colour: tint.map(|t| t * value),
                 cross: brightness >= 1.0 - spec.crosses,

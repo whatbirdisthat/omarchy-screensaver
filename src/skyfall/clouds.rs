@@ -11,6 +11,7 @@ use super::{
     fb::costed_bands,
     fft::{Fft2, spectral_pair},
     noise::Rng,
+    profile::BandClock,
     sky::{gradient, smoothstep},
 };
 
@@ -266,22 +267,55 @@ pub struct CloudFrame {
     pub sun_heading: [f32; 2],
     /// Which sky rows to redraw; the rest keep what an earlier frame drew.
     pub rows: Rows,
+    /// Which layers to draw, bit i for `LAYERS[i]`: all of them but when profiling one.
+    pub layers: u8,
+}
+
+impl CloudFrame {
+    /// Quarter rows above the horizon, out of `height`.
+    pub fn sky_rows(&self, height: usize) -> usize {
+        (self.projector.horizon.max(0.0).ceil() as usize).min(height)
+    }
+
+    /// Whether this frame redraws quarter row `y`: rows below the horizon, a constant fill,
+    /// always; sky rows when their turn comes.
+    pub fn redraws(&self, y: usize, height: usize) -> bool {
+        y >= self.sky_rows(height) || !self.rows.skips(y)
+    }
+
+    /// About what drawing quarter row `y` costs: one unit per layer it shows, little for
+    /// skipped and ground rows. Threads share rows by it.
+    pub fn row_cost(&self, y: usize, height: usize) -> f32 {
+        if y >= self.sky_rows(height) || self.rows.skips(y) {
+            return 0.02;
+        }
+        let p = &self.projector;
+        let tan_el = (p.horizon - (y as f32 + 0.5)) / p.focal;
+        let layers = LAYERS
+            .iter()
+            .filter(|layer| tan_el > layer.fade.0 && tan_el < layer.top.1)
+            .count();
+        0.2 + layers as f32
+    }
 }
 
 /// Clouds change by a fraction of a quarter pixel per frame, so each frame may redraw only
-/// alternate rows and leave the others a frame old.
+/// every Nth row and leave the others up to N - 1 frames old.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rows {
     All,
-    /// Only rows whose index has this parity.
-    Alternate(usize),
+    /// Only rows `y` with `y % of == phase`.
+    Phase {
+        phase: usize,
+        of: usize,
+    },
 }
 
 impl Rows {
     fn skips(self, y: usize) -> bool {
         match self {
             Rows::All => false,
-            Rows::Alternate(parity) => y % 2 != parity % 2,
+            Rows::Phase { phase, of } => y % of.max(1) != phase % of.max(1),
         }
     }
 }
@@ -355,31 +389,30 @@ impl Clouds {
         height: usize,
         frame: &CloudFrame,
         threads: usize,
+        clock: &BandClock,
     ) {
-        // Rows below the horizon are a constant fill; share out the ones above it.
-        let sky = (frame.projector.horizon.max(0.0).ceil() as usize).min(height);
-        // A row costs about one unit per layer it shows; skipped and ground rows cost little.
-        let p = &frame.projector;
-        let cost = |y: usize| {
-            if y >= sky || frame.rows.skips(y) {
-                return 0.02;
-            }
-            let tan_el = (p.horizon - (y as f32 + 0.5)) / p.focal;
-            let layers = LAYERS
-                .iter()
-                .filter(|layer| tan_el > layer.fade.0 && tan_el < layer.top.1)
-                .count();
-            0.2 + layers as f32
-        };
+        let cost = |y: usize| frame.row_cost(y, height);
         costed_bands(out, width, height, threads, cost, |band, first_row| {
-            for (offset, row) in band.chunks_exact_mut(width).enumerate() {
-                let y = first_row + offset;
-                if y < sky && frame.rows.skips(y) {
-                    continue;
-                }
+            clock.band(|| self.render_rows(band, width, first_row, height, frame));
+        });
+    }
+
+    /// Draws `band`, whole rows of `width` from quarter row `first_row` of `height`, skipping
+    /// the rows this frame leaves for later.
+    pub fn render_rows(
+        &self,
+        band: &mut [[f32; 4]],
+        width: usize,
+        first_row: usize,
+        height: usize,
+        frame: &CloudFrame,
+    ) {
+        for (offset, row) in band.chunks_exact_mut(width).enumerate() {
+            let y = first_row + offset;
+            if frame.redraws(y, height) {
                 self.render_row(row, y, frame);
             }
-        });
+        }
     }
 
     fn render_row(&self, row: &mut [[f32; 4]], y: usize, frame: &CloudFrame) {
@@ -425,7 +458,10 @@ impl Clouds {
             let sun_near = 1.0 / (1.0 + (sun_dx * sun_dx + sun_dy2) * inv_sun_r2);
             let glow = 1.0 / (1.0 + tan_el * 9.0);
             let (mut colour, mut transmit) = ([0.0f32; 3], 1.0f32);
-            for row_layer in &rows {
+            for (index, row_layer) in rows.iter().enumerate() {
+                if frame.layers & (1 << index) == 0 {
+                    continue;
+                }
                 let layer = row_layer.layer;
                 if tan_el >= layer.top.1 {
                     continue;
@@ -506,14 +542,16 @@ pub struct QuarterRow<'a> {
 }
 
 impl<'a> QuarterRow<'a> {
-    pub fn new(quarter: &'a [[f32; 4]], width: usize, height: usize, y: usize) -> Self {
+    /// The samples for half-resolution row `y`, with `row(q)` giving quarter row `q` of
+    /// `height`.
+    pub fn new(row: impl Fn(usize) -> &'a [[f32; 4]], height: usize, y: usize) -> Self {
         let qy = (y as f32 + 0.5) / 2.0 - 0.5;
         // Casts saturate negatives to 0, which is the clamp at the top edge.
         let y0 = (qy as usize).min(height - 1);
         let y1 = (y0 + 1).min(height - 1);
         Self {
-            upper: &quarter[y0 * width..(y0 + 1) * width],
-            lower: &quarter[y1 * width..(y1 + 1) * width],
+            upper: row(y0),
+            lower: row(y1),
             down: (qy - y0 as f32).clamp(0.0, 1.0),
         }
     }
@@ -643,14 +681,17 @@ mod tests {
             sun_radius: 1.0,
             sun_heading: [0.2, 0.98],
             rows,
+            layers: 0b111,
         };
         let sentinel = [f32::NAN; 4];
-        for (rows, threads) in [(Rows::All, 1), (Rows::All, 4), (Rows::Alternate(1), 3)] {
+        let quarter = Rows::Phase { phase: 1, of: 4 };
+        for (rows, threads) in [(Rows::All, 1), (Rows::All, 4), (quarter, 3)] {
             let mut out = vec![sentinel; width * height];
-            clouds.render(&mut out, width, height, &frame(rows), threads);
+            let clock = BandClock::new(false);
+            clouds.render(&mut out, width, height, &frame(rows), threads, &clock);
             for (y, row) in out.chunks(width).enumerate() {
                 let untouched = row.iter().all(|p| p[3].is_nan());
-                let skipped = y < sky && rows == Rows::Alternate(1) && y % 2 == 0;
+                let skipped = y < sky && rows == quarter && y % 4 != 1;
                 assert_eq!(untouched, skipped, "{rows:?} threads={threads} row {y}");
             }
         }
@@ -697,7 +738,7 @@ mod tests {
                 .collect();
             // Every half-resolution pixel a quarter buffer of this size serves.
             for y in 0..qh * 2 {
-                let row = QuarterRow::new(&quarter, qw, qh, y);
+                let row = QuarterRow::new(|q| &quarter[q * qw..(q + 1) * qw], qh, y);
                 for x in 0..qw * 2 {
                     let (a, b) = (row.at(x), sample_quarter(&quarter, qw, qh, x, y));
                     assert!(

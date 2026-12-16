@@ -148,6 +148,9 @@ fn run_headless_scene(
         luma.max * 100.0,
         animation.effect_name(),
     );
+    if let Some(profile) = animation.scene_mut().and_then(|scene| scene.profile()) {
+        print!("{}", profile.report());
+    }
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
         write_ppm(Path::new(&path), &canvas, width, height)?;
     }

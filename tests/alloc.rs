@@ -1,0 +1,69 @@
+//! Steady-state skyfall frames allocate nothing on one thread. With more threads, only the
+//! scope's thread spawns allocate, a constant per frame.
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use omarchy_launch_screensaver::skyfall::Scene;
+
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(pointer, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn allocations_per_frame(threads: usize) -> f64 {
+    let (width, height) = (640, 360);
+    let mut scene = Scene::new(1);
+    scene.set_threads(threads);
+    let mut canvas = vec![0u8; width * height * 4];
+    // The first frames at a size make its buffers.
+    for _ in 0..4 {
+        scene.step(1.0 / 60.0);
+        scene
+            .render(&mut canvas, width as i32, height as i32, 1)
+            .unwrap();
+    }
+    let frames = 30;
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..frames {
+        scene.step(1.0 / 60.0);
+        scene
+            .render(&mut canvas, width as i32, height as i32, 1)
+            .unwrap();
+    }
+    (ALLOCATIONS.load(Ordering::Relaxed) - before) as f64 / f64::from(frames)
+}
+
+#[test]
+fn steady_frames_allocate_nothing_but_thread_spawns() {
+    // One test, so no other test's allocations land in the count.
+    assert_eq!(allocations_per_frame(1), 0.0, "one thread allocated");
+    let threaded = allocations_per_frame(4);
+    // Positive control: spawning three scoped threads does allocate, so the counter works.
+    assert!(threaded > 0.0, "the counter saw no thread spawns");
+    // A constant per frame, from the spawns alone: a few per spawned thread.
+    assert!(
+        threaded <= 16.0,
+        "{threaded} allocations per frame on four threads"
+    );
+}

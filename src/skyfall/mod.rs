@@ -12,9 +12,11 @@ pub mod fb;
 pub mod fft;
 pub mod noise;
 pub mod palette;
+pub mod profile;
 pub mod sky;
 
 use std::{
+    sync::{Barrier, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -24,8 +26,9 @@ use anyhow::{Result, bail};
 use self::{
     camera::{Projector, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
-    fb::{Fb, paired_bands, upscale_rows},
+    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows, weighted_starts},
     palette::{LUMA_CAP, bayer_threshold, cap_luma, dither_pixel},
+    profile::{BandClock, Profile, STAGES, Stage, ms},
     sky::{OCEAN, SKY, STAR_LAYERS, SUN, Star, gradient, halo_at, halo_table, twinkle},
 };
 
@@ -40,6 +43,8 @@ const SEGMENT: usize = 256;
 /// Each star touches at most this many pixels: a centre and, for crosses, four arms.
 const PIXELS_PER_STAR: usize = 5;
 const CROSS_ARM: f32 = 0.45;
+/// After a size's first frame each frame redraws one cloud row in this many.
+const CLOUD_PHASES: usize = 2;
 
 pub struct Scene {
     seed: u64,
@@ -50,6 +55,7 @@ pub struct Scene {
     halo: Vec<[f32; 3]>,
     targets: Vec<Target>,
     precompute: Duration,
+    profile: Option<Profile>,
 }
 
 /// Everything rendering one canvas size needs.
@@ -67,6 +73,8 @@ struct Target {
     star_row_start: Vec<u32>,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
+    /// Scratch for timing cloud layers alone; made on the first profiled frame.
+    profile_quarter: Option<Vec<[f32; 4]>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,6 +111,7 @@ impl Scene {
             halo,
             targets: Vec::new(),
             precompute: started.elapsed(),
+            profile: Profile::from_env(),
         }
     }
 
@@ -117,6 +126,11 @@ impl Scene {
     /// How long [`Scene::new`] spent synthesising fields and stars.
     pub fn precompute_time(&self) -> Duration {
         self.precompute
+    }
+
+    /// Per-stage timings so far, when `SKYFALL_PROFILE` was set as the scene was made.
+    pub fn profile(&self) -> Option<&Profile> {
+        self.profile.as_ref()
     }
 
     /// How many threads render bands; clamped to 1..=4.
@@ -149,6 +163,9 @@ impl Scene {
                 width * height * 4
             );
         }
+        let frame_started = Instant::now();
+        let profiling = self.profile.is_some();
+        let mut sample = [0.0f32; STAGES];
         let gain = self.fade_gain();
         let threads = self.threads;
         let time = self.time;
@@ -160,8 +177,12 @@ impl Scene {
         let projector = Projector::new(&view, fb_width, fb_height);
         let sun = sun_spot(&projector);
 
+        let started = Instant::now();
         sky_rows(&mut target.rows, projector.horizon);
+        sample[Stage::Gradient as usize] = ms(started);
+        let started = Instant::now();
         target.collect_stars(stars, &view, projector.horizon, time);
+        sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = Projector {
             focal: projector.focal / 2.0,
@@ -171,21 +192,15 @@ impl Scene {
         };
         let (sun_sin, sun_cos) = SUN.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
-        clouds.render(
-            &mut target.quarter,
-            qw,
-            qh,
-            &CloudFrame {
-                projector: quarter_projector,
-                drift: Clouds::drift(time),
-                sun: (sun.x / 2.0, sun.y / 2.0),
-                sun_radius: sun.radius / 2.0,
-                sun_heading: [sun_sin, sun_cos],
-                rows: cloud_rows(target.frames),
-            },
-            threads,
-        );
-
+        let cloud_frame = CloudFrame {
+            projector: quarter_projector,
+            drift: Clouds::drift(time),
+            sun: (sun.x / 2.0, sun.y / 2.0),
+            sun_radius: sun.radius / 2.0,
+            sun_heading: [sun_sin, sun_cos],
+            rows: cloud_rows(target.frames),
+            layers: 0b111,
+        };
         target.frames += 1;
         let Target {
             fb,
@@ -193,12 +208,13 @@ impl Scene {
             quarter,
             star_rows,
             star_row_start,
+            profile_quarter,
             ..
         } = target;
         let compose = Compose {
+            width: fb_width,
             rows,
-            quarter,
-            quarter_size: (qw, qh),
+            quarter_height: qh,
             star_rows,
             star_row_start,
             halo,
@@ -206,25 +222,102 @@ impl Scene {
             horizon: projector.horizon,
             gain,
         };
-        // Sky rows cost far more than the flat ocean below them.
-        let sky_rows = (projector.horizon.max(0.0).ceil() as usize).min(fb_height);
-        // Each band composes its scenery rows, then doubles them into the canvas while they
+        // One scope for the frame. Each band draws its share of cloud rows, cut by cost, into
+        // its own band of the quarter buffer; once every band is done, each composes its share
+        // of scenery rows, sky rows shared evenly, and doubles them into the canvas while they
         // are still in cache.
-        paired_bands(
-            &mut fb.pixels,
-            fb_width,
-            canvas,
-            width * 4,
-            height,
-            sky_rows,
-            threads,
-            |band, canvas_band, first_row| {
-                for (offset, row) in band.chunks_exact_mut(fb_width).enumerate() {
-                    compose.row(row, first_row + offset);
+        let bands = threads.clamp(1, MAX_BANDS);
+        let cloud_starts = costed_starts(qh, bands, |y| cloud_frame.row_cost(y, qh));
+        let sky_rows = (projector.horizon.max(0.0).ceil() as usize).min(fb_height);
+        let half_starts = weighted_starts(fb_height, sky_rows, bands);
+        let canvas_starts = half_starts.map(|row| (row * 2).min(height));
+        let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
+        let half_bands = split_bands(&mut fb.pixels, fb_width, &half_starts);
+        let canvas_bands =
+            split_bands(&mut canvas[..width * 4 * height], width * 4, &canvas_starts);
+        let barrier = Barrier::new(bands);
+        let (cloud_clock, compose_clock) = (BandClock::new(profiling), BandClock::new(profiling));
+        let band_work = |band: usize, half: &mut [u32], canvas: &mut [u8]| -> Instant {
+            cloud_clock.band(|| {
+                let mut cloud_band = cloud_bands[band].write().expect("cloud band lock");
+                clouds.render_rows(&mut cloud_band, qw, cloud_starts[band], qh, &cloud_frame);
+            });
+            barrier.wait();
+            let clouds_done = Instant::now();
+            compose_clock.band(|| {
+                let guards: [_; MAX_BANDS] =
+                    std::array::from_fn(|b| cloud_bands[b].read().expect("cloud band lock"));
+                let view = BandedRows {
+                    bands: std::array::from_fn(|b| &**guards[b]),
+                    starts: &cloud_starts,
+                    width: qw,
+                };
+                let first = half_starts[band];
+                for (offset, row) in half.chunks_exact_mut(fb_width).enumerate() {
+                    compose.row(row, first + offset, &view);
                 }
-                upscale_rows(band, fb_width, canvas_band, width, 0);
-            },
-        );
+                upscale_rows(half, fb_width, canvas, width, 0);
+            });
+            clouds_done
+        };
+        let started = Instant::now();
+        let mut half_bands = half_bands;
+        let mut canvas_bands = canvas_bands;
+        // One band runs here: a scope allocates even when it spawns nothing.
+        let clouds_done = if bands == 1 {
+            band_work(
+                0,
+                std::mem::take(&mut half_bands[0]),
+                std::mem::take(&mut canvas_bands[0]),
+            )
+        } else {
+            thread::scope(|scope| {
+                let mut halves = half_bands.into_iter();
+                let mut canvases = canvas_bands.into_iter();
+                let (first_half, first_canvas) = (halves.next(), canvases.next());
+                for (band, (half, canvas)) in halves.zip(canvases).enumerate().take(bands - 1) {
+                    let band_work = &band_work;
+                    scope.spawn(move || {
+                        band_work(band + 1, half, canvas);
+                    });
+                }
+                band_work(
+                    0,
+                    first_half.expect("a first band"),
+                    first_canvas.expect("a first band"),
+                )
+            })
+        };
+        sample[Stage::Clouds as usize] = (clouds_done - started).as_secs_f32() * 1000.0;
+        sample[Stage::CloudThreads as usize] =
+            (sample[Stage::Clouds as usize] - cloud_clock.longest_ms()).max(0.0);
+        sample[Stage::Compose as usize] = ms(clouds_done);
+        sample[Stage::ComposeThreads as usize] =
+            (sample[Stage::Compose as usize] - compose_clock.longest_ms()).max(0.0);
+        sample[Stage::Frame as usize] = ms(frame_started);
+        if profiling {
+            sample[Stage::Sun as usize] = compose.time_sun();
+        }
+        if profiling {
+            // Each layer alone over the same rows, into a scratch buffer, outside the frame.
+            let scratch =
+                profile_quarter.get_or_insert_with(|| vec![[0.0, 0.0, 0.0, 1.0]; qw * qh]);
+            for (bit, stage) in [Stage::LayerLow, Stage::LayerMid, Stage::LayerHigh]
+                .into_iter()
+                .enumerate()
+            {
+                let alone = CloudFrame {
+                    layers: 1 << bit,
+                    ..cloud_frame
+                };
+                let started = Instant::now();
+                clouds.render(scratch, qw, qh, &alone, threads, &BandClock::new(false));
+                sample[stage as usize] = ms(started);
+            }
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.record(sample);
+        }
         Ok(())
     }
 
@@ -265,6 +358,7 @@ impl Target {
             star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR],
             star_row_start: vec![0; fb.height + 1],
             frames: 0,
+            profile_quarter: None,
             fb,
         }
     }
@@ -272,17 +366,17 @@ impl Target {
     /// Projects every star for this frame and sorts the pixels they light by row.
     fn collect_stars(&mut self, stars: &[Star], view: &View, horizon: f32, time: f64) {
         let (width, height) = (self.fb.width, self.fb.height);
-        let projectors =
-            STAR_LAYERS.map(|layer| Projector::new(&view.parallax(layer.parallax), width, height));
+        let layers = STAR_LAYERS.map(|layer| StarView::new(view, layer.parallax, width, height));
         self.star_pixels.clear();
         for star in stars {
-            let Some((x, y)) = projectors[star.layer].project(star.azimuth, star.tan_el) else {
+            let Some((x, y)) = layers[star.layer].project(star) else {
                 continue;
             };
-            let (x, y) = (x.floor(), y.floor());
-            if x < 1.0 || y < 1.0 || x >= (width - 1) as f32 || y >= (height - 1) as f32 {
+            // Checked positive first, so truncating is the floor.
+            if !(x >= 1.0 && y >= 1.0 && x < (width - 1) as f32 && y < (height - 1) as f32) {
                 continue;
             }
+            let (x, y) = ((x as u32) as f32, (y as u32) as f32);
             let visible = sky::star_visibility((y + 0.5) / horizon);
             if visible <= 0.0 {
                 continue;
@@ -325,6 +419,45 @@ impl Target {
     }
 }
 
+/// One star layer's view this frame: [`Projector::project`] for a star, without trigonometry.
+struct StarView {
+    sin_yaw: f32,
+    cos_yaw: f32,
+    focal: f32,
+    cx: f32,
+    horizon: f32,
+}
+
+impl StarView {
+    fn new(view: &View, parallax: f32, width: usize, height: usize) -> Self {
+        let projector = Projector::new(&view.parallax(parallax), width, height);
+        let (sin_yaw, cos_yaw) = projector.yaw.sin_cos();
+        Self {
+            sin_yaw,
+            cos_yaw,
+            focal: projector.focal,
+            cx: projector.cx,
+            horizon: projector.horizon,
+        }
+    }
+
+    /// Where a star lands, if it is in front of the camera: with `a` its azimuth off the view
+    /// centre, x is `cx + focal * tan(a)` and y is `horizon - focal * tan_el / cos(a)`.
+    fn project(&self, star: &Star) -> Option<(f32, f32)> {
+        let cos_a = star.cos_az * self.cos_yaw + star.sin_az * self.sin_yaw;
+        // Projector::project stops 1.5 radians off centre.
+        if cos_a <= 0.070_737 {
+            return None;
+        }
+        let sin_a = star.sin_az * self.cos_yaw - star.cos_az * self.sin_yaw;
+        let inv = 1.0 / cos_a;
+        Some((
+            self.cx + self.focal * sin_a * inv,
+            self.horizon - self.focal * star.tan_el * inv,
+        ))
+    }
+}
+
 /// Every half-resolution row's base colour: sky down to the horizon, ocean below it.
 fn sky_rows(rows: &mut [[f32; 3]], horizon: f32) {
     let height = rows.len() as f32;
@@ -338,11 +471,14 @@ fn sky_rows(rows: &mut [[f32; 3]], horizon: f32) {
     }
 }
 
-/// The first frame at a size draws every cloud row; later frames alternate.
+/// The first frame at a size draws every cloud row; later frames take turns.
 fn cloud_rows(frames_drawn: u64) -> Rows {
     match frames_drawn {
         0 => Rows::All,
-        n => Rows::Alternate((n % 2) as usize),
+        n => Rows::Phase {
+            phase: (n % CLOUD_PHASES as u64) as usize,
+            of: CLOUD_PHASES,
+        },
     }
 }
 
@@ -357,11 +493,31 @@ fn sun_spot(projector: &Projector) -> SunSpot {
     }
 }
 
+/// A buffer cut into bands, read row by row.
+struct BandedRows<'a> {
+    bands: [&'a [[f32; 4]]; MAX_BANDS],
+    starts: &'a Starts,
+    width: usize,
+}
+
+impl<'a> BandedRows<'a> {
+    fn row(&self, y: usize) -> &'a [[f32; 4]] {
+        let band = (1..MAX_BANDS)
+            .take_while(|&b| self.starts[b] <= y)
+            .last()
+            .unwrap_or(0);
+        let offset = (y - self.starts[band]) * self.width;
+        &self.bands[band][offset..offset + self.width]
+    }
+}
+
 /// What composing a scenery row reads.
 struct Compose<'a> {
+    /// Scenery row width in pixels.
+    width: usize,
     rows: &'a [[f32; 3]],
-    quarter: &'a [[f32; 4]],
-    quarter_size: (usize, usize),
+    /// Rows in the quarter-resolution cloud buffer.
+    quarter_height: usize,
     star_rows: &'a [StarPixel],
     star_row_start: &'a [u32],
     halo: &'a [[f32; 3]],
@@ -371,7 +527,7 @@ struct Compose<'a> {
 }
 
 impl Compose<'_> {
-    fn row(&self, out: &mut [u32], y: usize) {
+    fn row(&self, out: &mut [u32], y: usize, clouds: &BandedRows) {
         let base = self.rows[y];
         let yc = y as f32 + 0.5;
         if yc >= self.horizon {
@@ -380,12 +536,9 @@ impl Compose<'_> {
         }
         let stars =
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
-        let reach = self.sun.radius * sky::HALO_REACH;
         let sun_dy = yc - self.sun.y;
-        let sun_row = sun_dy.abs() < reach;
-        let inv_reach2 = 1.0 / (reach * reach);
-        let (qw, qh) = self.quarter_size;
-        let clouds_row = QuarterRow::new(self.quarter, qw, qh, y);
+        let sun_row = sun_dy.abs() < self.sun.radius * sky::HALO_REACH;
+        let clouds_row = QuarterRow::new(|q| clouds.row(q), self.quarter_height, y);
         let mut segment = [[0.0f32; 3]; SEGMENT];
         let mut cloud = [[0.0f32; 4]; SEGMENT];
         let thresholds: [f32; 8] = std::array::from_fn(|x| bayer_threshold(x, y));
@@ -394,24 +547,7 @@ impl Compose<'_> {
             let colours = &mut segment[..end - start];
             colours.fill(base);
             if sun_row {
-                let x0 = ((self.sun.x - reach).floor().max(start as f32) as usize).min(end);
-                let x1 = ((self.sun.x + reach).ceil().max(0.0) as usize).clamp(x0, end);
-                for x in x0..x1 {
-                    let dx = x as f32 + 0.5 - self.sun.x;
-                    let r2 = dx * dx + sun_dy * sun_dy;
-                    let glow = halo_at(self.halo, r2 * inv_reach2);
-                    let c = &mut colours[x - start];
-                    for (c, g) in c.iter_mut().zip(glow) {
-                        *c += g;
-                    }
-                    let r = r2.sqrt() / self.sun.radius;
-                    if r < 1.0 + 1.0 / self.sun.radius {
-                        let (disc, cover) = SUN.disc(r, self.sun.radius);
-                        for (c, d) in c.iter_mut().zip(disc) {
-                            *c += (d - *c) * cover;
-                        }
-                    }
-                }
+                self.add_sun(colours, start, sun_dy);
             }
             for star in stars {
                 let x = star.x as usize;
@@ -460,6 +596,51 @@ impl Compose<'_> {
                 );
             }
         }
+    }
+
+    /// Adds the halo and lays the disc over `colours`, the row segment starting at column
+    /// `start`, on a row `dy` pixels below the sun's centre.
+    fn add_sun(&self, colours: &mut [[f32; 3]], start: usize, dy: f32) {
+        let reach = self.sun.radius * sky::HALO_REACH;
+        let inv_reach2 = 1.0 / (reach * reach);
+        let end = start + colours.len();
+        let x0 = ((self.sun.x - reach).floor().max(start as f32) as usize).min(end);
+        let x1 = ((self.sun.x + reach).ceil().max(0.0) as usize).clamp(x0, end);
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - self.sun.x;
+            let r2 = dx * dx + dy * dy;
+            let glow = halo_at(self.halo, r2 * inv_reach2);
+            let c = &mut colours[x - start];
+            for (c, g) in c.iter_mut().zip(glow) {
+                *c += g;
+            }
+            let r = r2.sqrt() / self.sun.radius;
+            if r < 1.0 + 1.0 / self.sun.radius {
+                let (disc, cover) = SUN.disc(r, self.sun.radius);
+                for (c, d) in c.iter_mut().zip(disc) {
+                    *c += (d - *c) * cover;
+                }
+            }
+        }
+    }
+
+    /// Milliseconds the sun alone takes on one thread over every sky row it touches.
+    fn time_sun(&self) -> f32 {
+        let started = Instant::now();
+        let reach = self.sun.radius * sky::HALO_REACH;
+        let mut segment = [[0.0f32; 3]; SEGMENT];
+        let width = self.width;
+        let top = (self.sun.y - reach).max(0.0) as usize;
+        let bottom = (self.sun.y + reach).min(self.horizon).max(0.0) as usize;
+        for y in top..bottom {
+            let dy = y as f32 + 0.5 - self.sun.y;
+            for start in (0..width).step_by(SEGMENT) {
+                let end = (start + SEGMENT).min(width);
+                self.add_sun(&mut segment[..end - start], start, dy);
+            }
+        }
+        std::hint::black_box(&segment);
+        ms(started)
     }
 
     /// A row of one colour: the ocean.
@@ -580,9 +761,45 @@ mod tests {
     #[test]
     fn the_first_frame_draws_every_cloud_row_and_later_ones_alternate() {
         assert_eq!(cloud_rows(0), Rows::All);
-        assert_eq!(cloud_rows(1), Rows::Alternate(1));
-        assert_eq!(cloud_rows(2), Rows::Alternate(0));
-        assert_eq!(cloud_rows(3), Rows::Alternate(1));
+        let phase = |phase| Rows::Phase {
+            phase,
+            of: CLOUD_PHASES,
+        };
+        assert_eq!(cloud_rows(1), phase(1));
+        assert_eq!(cloud_rows(CLOUD_PHASES as u64), phase(0));
+        assert_eq!(cloud_rows(CLOUD_PHASES as u64 + 1), phase(1));
+    }
+
+    #[test]
+    fn star_views_project_like_the_projector() {
+        let stars = sky::stars(4);
+        for time in [0.0, 7.5, 21.0, 44.0] {
+            let view = View::provisional(time);
+            for (layer, spec) in STAR_LAYERS.iter().enumerate() {
+                let fast = StarView::new(&view, spec.parallax, 960, 540);
+                let slow = Projector::new(&view.parallax(spec.parallax), 960, 540);
+                let mut compared = 0;
+                for star in stars.iter().filter(|s| s.layer == layer) {
+                    match (fast.project(star), slow.project(star.azimuth, star.tan_el)) {
+                        (Some(a), Some(b)) => {
+                            assert!(
+                                (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05,
+                                "{star:?} at {time}: {a:?} vs {b:?}"
+                            );
+                            compared += 1;
+                        }
+                        (None, None) => {}
+                        (a, b) => {
+                            // Only right at the 1.5-radian cut may they disagree.
+                            let off = camera::wrap_angle(star.azimuth - slow.yaw).abs();
+                            assert!((off - 1.5).abs() < 1e-3, "{star:?}: {a:?} vs {b:?}");
+                        }
+                    }
+                }
+                // Stars within 1.5 rad either side of the view, about half the sky, are compared.
+                assert!(compared > spec.count / 4, "only {compared} stars compared");
+            }
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ struct RunningEffect {
 /// What is on screen: a ttfx text effect drawn as a cell grid, or a scene drawn as pixels.
 enum Running {
     Text(Box<RunningEffect>),
-    Scene(Scene),
+    Scene(Box<Scene>),
 }
 
 /// Which animation `pick_effect` chose.
@@ -179,7 +179,7 @@ fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running
         &mut rng,
     )?;
     Ok(match pick {
-        Pick::Scene => Running::Scene(Scene::new(options.seed.unwrap_or(rng.state()[0]))),
+        Pick::Scene => Running::Scene(Box::new(Scene::new(options.seed.unwrap_or(rng.state()[0])))),
         Pick::Text(name, command) => Running::Text(Box::new(build_effect(
             input, options, cols, rows, rng, name, *command,
         )?)),
