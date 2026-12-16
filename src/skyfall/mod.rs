@@ -94,6 +94,8 @@ pub struct Scene {
 /// Everything rendering one canvas size needs.
 struct Target {
     canvas: (usize, usize),
+    /// The frame's margin each side, in canvas pixels, for a turned view.
+    margin: (usize, usize),
     fb: Fb,
     /// Each scenery row's sky or ocean colour this frame, as sRGB.
     rows: Vec<[f32; 3]>,
@@ -112,6 +114,9 @@ struct Target {
     /// Each scenery row's measured compose cost, smoothed over frames, in microseconds. Bands
     /// are cut by it, so the threads finish together however the work moves on screen.
     row_cost: Vec<f32>,
+    /// For a turned frame, each canvas row's measured cost to gather and line, smoothed: the
+    /// second phase's bands are cut by it, apart from the first's.
+    turn_cost: Vec<f32>,
     /// Scratch for timing cloud layers alone; made on the first profiled frame.
     profile_quarter: Option<Vec<[f32; 4]>>,
 }
@@ -261,25 +266,23 @@ impl Scene {
         let threads = self.threads;
         let time = self.time;
         let view = self.fixed_view.unwrap_or_else(|| self.view());
-        // A turned frame is drawn wider and zoomed, so its corners stay filled and it still
-        // shows the view's field.
-        let rolled = self.roll_on && view.roll.abs() > 1e-5 && height / 2 < MAX_HALF_ROWS;
-        let view = if rolled {
-            View {
-                fov: camera::widened_fov(view.fov, camera::tilt_zoom(width, height)),
-                ..view
-            }
-        } else {
-            view
-        };
-        let roll = Roll::new(view.roll, width, height);
+        // The ship's view turns with its roll: the frame is drawn unturned with a margin
+        // round it, and each band gathers its canvas rows through the turn. Fixed views, which
+        // tests use, draw straight into the canvas.
+        let margin = camera::roll_margin(width, height);
+        let rolled = self.roll_on
+            && self.fixed_view.is_none()
+            && (height + 2 * margin.1) / 2 < MAX_HALF_ROWS;
+        let margin = if rolled { margin } else { (0, 0) };
+        let roll = Roll::new(view.roll, width, height, margin);
         let terrain_on = self.terrain_on;
         let level_cost = self.level_cost;
         let mood = self.mood;
-        let index = self.target_index(width, height);
+        let index = self.target_index(width, height, margin);
         let (stars, clouds, halo) = (&self.stars, &self.clouds, &self.halo);
         let terrain_store = &self.terrain;
-        let full = Projector::new(&view, width, height);
+        // Canvas-resolution projection onto the frame, margin and all.
+        let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
         let (sin_yaw, cos_yaw) = view.yaw.sin_cos();
         let (camera_x, camera_z) = terrain::ship_position(time);
         let terrain_frame = TerrainFrame {
@@ -294,13 +297,13 @@ impl Scene {
             cy: full.cy,
             sin_pitch: full.sin_pitch,
             cos_pitch: full.cos_pitch,
-            wedge_tan: full.half_width_tan(height as f32),
+            wedge_tan: full.half_width_tan((height + 2 * margin.1) as f32),
             impacts: self.impacts,
             mood,
         };
         let target = &mut self.targets[index];
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
-        let projector = Projector::new(&view, fb_width, fb_height);
+        let projector = full.scaled(2.0);
         let sun = sun_spot(&projector, mood);
 
         let started = Instant::now();
@@ -333,6 +336,7 @@ impl Scene {
             terrain_depth,
             terrain_colour,
             row_cost,
+            turn_cost,
             ..
         } = target;
         let compose = Compose {
@@ -363,7 +367,15 @@ impl Scene {
         let tasks = if terrain_on { LEVELS } else { 0 } + MAX_BANDS;
         let half_starts = costed_starts(fb_height, bands, |y| row_cost[y].max(1e-3));
         let band_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
-        let canvas_starts = half_starts.map(|row| (row * 2).min(height));
+        // Canvas rows by band: the frame's rows less its margin, doubled.
+        // Canvas rows by band: unturned, each band doubles its own frame rows; turned, the
+        // gathering and lines are cut by their own cost.
+        let canvas_starts = if rolled {
+            costed_starts(height, bands, |y| turn_cost[y].max(1e-3))
+        } else {
+            half_starts.map(|row| (row * 2).min(height))
+        };
+        let turn_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
         let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
         let half_bands = split_bands(&mut fb.pixels, fb_width, &half_starts).map(RwLock::new);
         let canvas_bands =
@@ -481,8 +493,13 @@ impl Scene {
                 if rolled {
                     // Turned: every band's rows are needed, so wait for all of them.
                     let wait = Instant::now();
+                    band_ns[band].store(
+                        wait.duration_since(composing).as_nanos() as u64,
+                        Ordering::Relaxed,
+                    );
                     roll_barrier.wait();
-                    waited = wait.elapsed();
+                    let turned = Instant::now();
+                    waited = turned - wait;
                     let halves: [_; MAX_BANDS] =
                         std::array::from_fn(|b| half_bands[b].read().expect("half band lock"));
                     let depths: [_; MAX_BANDS] =
@@ -503,7 +520,7 @@ impl Scene {
                         fb_width,
                         canvas,
                         width,
-                        first * 2,
+                        canvas_starts[band],
                         &roll,
                     );
                     line_clock.band(|| {
@@ -525,7 +542,7 @@ impl Scene {
                             &mut Band {
                                 pixels: &mut *canvas,
                                 width,
-                                first_row: first * 2,
+                                first_row: canvas_starts[band],
                                 rows: canvas_rows,
                             },
                             &visible,
@@ -533,10 +550,13 @@ impl Scene {
                             gain,
                         );
                     });
+                    turn_ns[band].store(turned.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             });
-            let work = composing.elapsed().saturating_sub(waited);
-            band_ns[band].store(work.as_nanos() as u64, Ordering::Relaxed);
+            if !rolled {
+                band_ns[band].store(composing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let _ = waited;
             clouds_done
         };
         let started = Instant::now();
@@ -568,15 +588,21 @@ impl Scene {
             *cost += (ns.load(Ordering::Relaxed) as f32 - *cost) * ROW_COST_SMOOTHING;
         }
         // Each band's time, spread over its rows, nudges those rows' costs for the next cut.
-        for band in 0..bands {
-            let (first, end) = (half_starts[band], half_starts[band + 1]);
-            if end > first {
-                let per_row =
-                    band_ns[band].load(Ordering::Relaxed) as f32 / 1000.0 / (end - first) as f32;
-                for cost in &mut row_cost[first..end] {
-                    *cost += (per_row - *cost) * ROW_COST_SMOOTHING;
+        let nudge = |costs: &mut [f32], starts: &Starts, ns: &[AtomicU64; MAX_BANDS]| {
+            for band in 0..bands {
+                let (first, end) = (starts[band], starts[band + 1]);
+                if end > first {
+                    let per_row =
+                        ns[band].load(Ordering::Relaxed) as f32 / 1000.0 / (end - first) as f32;
+                    for cost in &mut costs[first..end] {
+                        *cost += (per_row - *cost) * ROW_COST_SMOOTHING;
+                    }
                 }
             }
+        };
+        nudge(row_cost, &half_starts, &band_ns);
+        if rolled {
+            nudge(turn_cost, &canvas_starts, &turn_ns);
         }
         sample[Stage::Clouds as usize] = (clouds_done - started).as_secs_f32() * 1000.0;
         sample[Stage::CloudThreads as usize] =
@@ -622,16 +648,16 @@ impl Scene {
         linear.powf(1.0 / 2.2)
     }
 
-    fn target_index(&mut self, width: usize, height: usize) -> usize {
+    fn target_index(&mut self, width: usize, height: usize, margin: (usize, usize)) -> usize {
         match self
             .targets
             .iter()
-            .position(|t| t.canvas == (width, height))
+            .position(|t| t.canvas == (width, height) && t.margin == margin)
         {
             Some(index) => index,
             None => {
                 self.targets
-                    .push(Target::new(width, height, self.stars.len()));
+                    .push(Target::new(width, height, self.stars.len(), margin));
                 self.targets.len() - 1
             }
         }
@@ -639,11 +665,12 @@ impl Scene {
 }
 
 impl Target {
-    fn new(width: usize, height: usize, stars: usize) -> Self {
-        let fb = Fb::for_canvas(width, height);
+    fn new(width: usize, height: usize, stars: usize, margin: (usize, usize)) -> Self {
+        let fb = Fb::with_margin(width, height, margin);
         let quarter_size = (fb.width.div_ceil(2), fb.height.div_ceil(2));
         Self {
             canvas: (width, height),
+            margin,
             rows: vec![[0.0; 3]; fb.height],
             quarter: vec![[0.0, 0.0, 0.0, 1.0]; quarter_size.0 * quarter_size.1],
             quarter_size,
@@ -651,6 +678,7 @@ impl Target {
             star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR],
             star_row_start: vec![0; fb.height + 1],
             row_cost: vec![1.0; fb.height],
+            turn_cost: vec![1.0; height],
             frames: 0,
             terrain_depth: vec![terrain::SKY; fb.width * fb.height],
             terrain_colour: vec![0; fb.width * fb.height],
@@ -662,7 +690,8 @@ impl Target {
     /// Projects every star for this frame and sorts the pixels they light by row.
     fn collect_stars(&mut self, stars: &[Star], view: &View, horizon: f32, time: f64, mood: &Mood) {
         let (width, height) = (self.fb.width, self.fb.height);
-        let layers = STAR_LAYERS.map(|layer| StarView::new(view, layer.parallax, width, height));
+        let (canvas, margin) = (self.canvas, self.margin);
+        let layers = STAR_LAYERS.map(|layer| StarView::new(view, layer.parallax, canvas, margin));
         self.star_pixels.clear();
         for star in stars {
             let Some((x, y)) = layers[star.layer].project(star) else {
@@ -723,8 +752,11 @@ struct StarView {
 }
 
 impl StarView {
-    fn new(view: &View, parallax: f32, width: usize, height: usize) -> Self {
-        let projector = Projector::new(&view.parallax(parallax), width, height);
+    /// A star layer's view onto the half-resolution frame of a `canvas` with `margin`.
+    fn new(view: &View, parallax: f32, canvas: (usize, usize), margin: (usize, usize)) -> Self {
+        let projector = Projector::new(&view.parallax(parallax), canvas.0, canvas.1)
+            .shifted(margin.0 as f32, margin.1 as f32)
+            .scaled(2.0);
         let (sin_yaw, cos_yaw) = projector.yaw.sin_cos();
         Self {
             sin_yaw,
@@ -1117,7 +1149,7 @@ mod tests {
     #[test]
     fn no_star_sits_below_the_horizon_fade() {
         let scene = Scene::new(5);
-        let mut target = Target::new(1920, 1080, scene.stars.len());
+        let mut target = Target::new(1920, 1080, scene.stars.len(), (0, 0));
         let mut lit = 0;
         for i in 0..40 {
             let time = f64::from(i) * 1.7;
@@ -1148,7 +1180,7 @@ mod tests {
     fn the_star_field_is_the_same_for_a_seed() {
         let collect = |seed| {
             let scene = Scene::new(seed);
-            let mut target = Target::new(1920, 1080, scene.stars.len());
+            let mut target = Target::new(1920, 1080, scene.stars.len(), (0, 0));
             let view = View::provisional(12.0);
             let horizon = Projector::new(&view, 960, 540).horizon;
             target.collect_stars(&scene.stars, &view, horizon, 12.0, &NIGHT);
@@ -1176,7 +1208,7 @@ mod tests {
         for time in [0.0, 7.5, 21.0, 44.0] {
             let view = View::provisional(time);
             for (layer, spec) in STAR_LAYERS.iter().enumerate() {
-                let fast = StarView::new(&view, spec.parallax, 960, 540);
+                let fast = StarView::new(&view, spec.parallax, (1920, 1080), (0, 0));
                 let slow = Projector::new(&view.parallax(spec.parallax), 960, 540);
                 let mut compared = 0;
                 for star in stars.iter().filter(|s| s.layer == layer) {

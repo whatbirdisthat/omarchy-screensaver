@@ -24,6 +24,16 @@ impl Fb {
         }
     }
 
+    /// The buffer for a `dst_width` x `dst_height` canvas turned by up to the roll's limit:
+    /// `margin` more canvas pixels each side (even), half that in this buffer.
+    pub fn with_margin(dst_width: usize, dst_height: usize, margin: (usize, usize)) -> Self {
+        let mut fb = Self::for_canvas(dst_width, dst_height);
+        fb.width += margin.0;
+        fb.height += margin.1;
+        fb.pixels = vec![0xff00_0000; fb.width * fb.height];
+        fb
+    }
+
     /// Writes this buffer, doubled in both directions, into `canvas`: `dst_width` x
     /// `dst_height` little-endian ARGB8888 pixels with no row padding. A canvas with an odd
     /// size drops the last half of the buffer's last column or row.
@@ -69,10 +79,12 @@ pub fn upscale_rows(
     }
 }
 
-/// The turned frame: canvas rows `first_row..` of `dst`, `dst_width` wide, each pixel showing
-/// the half-resolution frame (rows `src`, `src_width` wide) through `roll`, nearest. Steps
-/// along a row in 16.16 fixed point from the row's own start, so any band of rows draws the
-/// same bytes.
+/// The turned frame: canvas rows `first_row..` of `dst`, `dst_width` wide, each pixel
+/// showing the half-resolution frame (rows `src`, `src_width` wide, drawn with the roll's
+/// margin) through `roll`, nearest. Along a canvas row the frame column steps one canvas pixel
+/// per pixel, so a row is runs, each from one frame row, of pixels doubled across; the shift
+/// across is rounded to a whole canvas pixel per row. Everything comes from the row's own
+/// position, so any band of rows draws the same bytes.
 pub fn gather_rows(
     src: &[&[u32]],
     src_width: usize,
@@ -81,44 +93,74 @@ pub fn gather_rows(
     first_row: usize,
     roll: &Roll,
 ) {
-    const ONE: f32 = 65536.0;
-    let row_bytes = dst_width * 4;
-    let rows = dst.len() / row_bytes;
-    let (max_x, max_y) = (src_width.saturating_sub(1), src.len().saturating_sub(1));
-    // One canvas pixel to the right moves this far through the half-resolution frame.
-    let step_x = (roll.cos * roll.inv_zoom * 0.5 * ONE) as i64;
-    let step_y = (-roll.sin * roll.inv_zoom * 0.5 * ONE) as i64;
-    // The row's starting sample, from the row's own position. The zoom keeps every sample
-    // inside the frame; the mins only guard rounding at the edge, and a start the zoom rules
-    // out saturates to the first column.
-    let start = |offset: usize| {
-        let (fx, fy) = roll.to_frame(0.5, (first_row + offset) as f32 + 0.5);
-        (
-            (fx * 0.5 * ONE).max(0.0) as i64,
-            (fy * 0.5 * ONE).max(0.0) as i64,
-        )
-    };
-    let at = |u: i64, v: i64| src[((v >> 16) as usize).min(max_y)][((u >> 16) as usize).min(max_x)];
+    let rows = dst.len() / (dst_width * 4).max(1);
+    let (last_col, last_row) = (src_width as i64 - 1, src.len() as i64 - 1);
     // SAFETY: every bit pattern is a valid u32 and a valid u8; align_to_mut only hands back
     // the aligned middle as u32s.
     let (prefix, words, suffix) = unsafe { dst.align_to_mut::<u32>() };
-    if prefix.is_empty() && suffix.is_empty() {
-        for (offset, row) in words.chunks_exact_mut(dst_width).enumerate() {
-            let (mut u, mut v) = start(offset);
-            for word in row {
-                *word = at(u, v).to_le();
-                u += step_x;
-                v += step_y;
+    assert!(
+        prefix.is_empty() && suffix.is_empty(),
+        "canvas rows are whole u32 pixels"
+    );
+    for (offset, out) in words.chunks_exact_mut(dst_width).take(rows).enumerate() {
+        let y = (first_row + offset) as f32 + 0.5;
+        let dy = y - roll.cy;
+        // Frame column of canvas pixel x: x + shift, the shift rounded for the whole row.
+        let shift = (roll.mx + roll.s * dy + 0.5).floor() as i64;
+        // Frame row: falls (or rises) by s per pixel across.
+        let row_at = |x: i64| {
+            let fy = roll.cy + roll.my + dy - roll.s * (x as f32 + 0.5 - roll.cx);
+            ((fy * 0.5).floor() as i64).clamp(0, last_row)
+        };
+        let mut x = 0i64;
+        let width = dst_width as i64;
+        while x < width {
+            let v = row_at(x);
+            // The run ends where the frame row changes: solve for it, then step to be sure.
+            let mut end = if roll.s.abs() < 1e-9 {
+                width
+            } else {
+                let edge = if roll.s > 0.0 {
+                    2.0 * v as f32
+                } else {
+                    2.0 * (v + 1) as f32
+                };
+                let at = (roll.cy + roll.my + dy - edge) / roll.s + roll.cx - 0.5;
+                (at.floor() as i64).clamp(x + 1, width)
+            };
+            while end < width && row_at(end) == v {
+                end += 1;
             }
-        }
-        return;
-    }
-    for offset in 0..rows {
-        let (mut u, mut v) = start(offset);
-        for pixel in dst[offset * row_bytes..(offset + 1) * row_bytes].chunks_exact_mut(4) {
-            pixel.copy_from_slice(&at(u, v).to_le_bytes());
-            u += step_x;
-            v += step_y;
+            while end > x + 1 && row_at(end - 1) != v {
+                end -= 1;
+            }
+            let line = src[v as usize];
+            let run = &mut out[x as usize..end as usize];
+            // Columns past either edge, which the margin keeps away, repeat the edge pixel.
+            let first = (x + shift) >> 1;
+            if first >= 0 && (end - 1 + shift) >> 1 <= last_col {
+                // An odd start leaves the run's first pixel on its own; then whole pairs.
+                let lead = usize::from((x + shift) & 1 == 1);
+                if lead == 1 {
+                    run[0] = line[first as usize].to_le();
+                }
+                let start = (first + lead as i64) as usize;
+                let mut pairs = run[lead..].chunks_exact_mut(2);
+                for (pair, &pixel) in (&mut pairs).zip(&line[start..]) {
+                    let pixel = pixel.to_le();
+                    pair[0] = pixel;
+                    pair[1] = pixel;
+                }
+                if let [last] = pairs.into_remainder() {
+                    *last = line[((end - 1 + shift) >> 1) as usize].to_le();
+                }
+            } else {
+                for (px, word) in (x..end).zip(run) {
+                    let u = ((px + shift) >> 1).clamp(0, last_col);
+                    *word = line[u as usize].to_le();
+                }
+            }
+            x = end;
         }
     }
 }
@@ -357,14 +399,7 @@ mod tests {
         let (dw, dh) = (w * 2, h * 2);
         let mut plain = vec![0u8; dw * dh * 4];
         upscale_rows(&src, w, &mut plain, dw, 0);
-        let flat = Roll {
-            cos: 1.0,
-            sin: 0.0,
-            zoom: 1.0,
-            cx: dw as f32 / 2.0,
-            cy: dh as f32 / 2.0,
-            inv_zoom: 1.0,
-        };
+        let flat = Roll::new(0.0, dw, dh, (0, 0));
         let mut gathered = vec![0u8; dw * dh * 4];
         gather_rows(&rows, w, &mut gathered, dw, 0, &flat);
         assert!(
@@ -372,7 +407,7 @@ mod tests {
             "unturned gather differs from the upscale"
         );
         // Turned: one band, or several, draw the same bytes.
-        let turned = Roll::new(0.04, dw, dh);
+        let turned = Roll::new(0.04, dw, dh, (0, 0));
         let mut whole = vec![0u8; dw * dh * 4];
         gather_rows(&rows, w, &mut whole, dw, 0, &turned);
         let mut split = vec![0u8; dw * dh * 4];

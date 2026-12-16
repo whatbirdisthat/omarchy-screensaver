@@ -83,6 +83,16 @@ impl Projector {
         }
     }
 
+    /// The same view on a buffer with `dx`, `dy` more pixels before its first column and row.
+    pub fn shifted(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            cx: self.cx + dx,
+            cy: self.cy + dy,
+            horizon: self.horizon + dy,
+            ..*self
+        }
+    }
+
     /// The same view on a buffer `factor` times smaller each way.
     pub fn scaled(&self, factor: f32) -> Self {
         Self {
@@ -160,61 +170,61 @@ impl Projector {
 /// sees it is held to this, so a fixed zoom keeps a turned frame's corners filled.
 pub const MAX_TILT: f32 = 3.0 * std::f32::consts::PI / 180.0;
 
-/// The zoom that keeps a `width` x `height` frame's corners filled when it turns by up to
-/// [`MAX_TILT`]: turning carries a corner's horizontal reach into the vertical.
-pub fn tilt_zoom(width: usize, height: usize) -> f32 {
-    let (s, c) = MAX_TILT.sin_cos();
-    c + s * width as f32 / height.max(1) as f32
+/// The margin, in canvas pixels each side (even, so it halves exactly), that a turn of up to
+/// [`MAX_TILT`] brings into view on a `width` x `height` canvas: a corner's reach across turns
+/// into the other axis.
+pub fn roll_margin(width: usize, height: usize) -> (usize, usize) {
+    let s = MAX_TILT.sin();
+    let even = |v: f32| ((v.ceil() as usize + 2) + 1) & !1;
+    (even(s * height as f32 / 2.0), even(s * width as f32 / 2.0))
 }
 
-/// The field of view to render at so that, after [`tilt_zoom`], the frame shows `fov`.
-pub fn widened_fov(fov: f32, zoom: f32) -> f32 {
-    2.0 * ((fov / 2.0).tan() * zoom).atan()
-}
-
-/// The finished frame's roll: a turn about the canvas centre, and a zoom.
+/// The finished frame's roll. The frame is drawn unturned with a margin round it, in
+/// "frame" coordinates (canvas pixels offset by the margin); a canvas point shows the frame
+/// point `centre + margin + [[1, s], [-s, 1]] (point - centre)`, with `s` the sine of the
+/// turn: an exact turn, enlarged by `sqrt(1 + s²)`, 0.14% at 3 degrees. Along a canvas row
+/// the frame column advances one pixel per pixel, so a row is runs of doubled pixels from
+/// one frame row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Roll {
-    pub cos: f32,
-    pub sin: f32,
-    pub zoom: f32,
+    pub s: f32,
+    /// The canvas centre.
     pub cx: f32,
     pub cy: f32,
-    /// `1 / zoom`, so mapping back multiplies.
-    pub inv_zoom: f32,
+    /// The frame's margin, in canvas pixels.
+    pub mx: f32,
+    pub my: f32,
 }
 
 impl Roll {
     /// A turn by `roll` radians (positive turns the picture clockwise), clamped to
-    /// [`MAX_TILT`], with the zoom that keeps the corners filled.
-    pub fn new(roll: f32, width: usize, height: usize) -> Self {
-        let (sin, cos) = roll.clamp(-MAX_TILT, MAX_TILT).sin_cos();
-        let zoom = tilt_zoom(width, height);
+    /// [`MAX_TILT`], over a frame with `margin` canvas pixels each side.
+    pub fn new(roll: f32, width: usize, height: usize, margin: (usize, usize)) -> Self {
         Self {
-            cos,
-            sin,
-            zoom,
-            inv_zoom: 1.0 / zoom,
+            s: roll.clamp(-MAX_TILT, MAX_TILT).sin(),
             cx: width as f32 / 2.0,
             cy: height as f32 / 2.0,
+            mx: margin.0 as f32,
+            my: margin.1 as f32,
         }
     }
 
-    /// Where a point of the unturned frame lands on the canvas.
-    pub fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
+    /// The frame point a canvas point shows.
+    pub fn to_frame(&self, x: f32, y: f32) -> (f32, f32) {
         let (dx, dy) = (x - self.cx, y - self.cy);
         (
-            self.cx + self.zoom * (self.cos * dx - self.sin * dy),
-            self.cy + self.zoom * (self.sin * dx + self.cos * dy),
+            self.cx + self.mx + dx + self.s * dy,
+            self.cy + self.my + dy - self.s * dx,
         )
     }
 
-    /// The point of the unturned frame a canvas point shows.
-    pub fn to_frame(&self, x: f32, y: f32) -> (f32, f32) {
-        let (dx, dy) = ((x - self.cx) * self.inv_zoom, (y - self.cy) * self.inv_zoom);
+    /// Where a frame point lands on the canvas.
+    pub fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
+        let (a, b) = (x - self.cx - self.mx, y - self.cy - self.my);
+        let inv = 1.0 / (1.0 + self.s * self.s);
         (
-            self.cx + self.cos * dx + self.sin * dy,
-            self.cy - self.sin * dx + self.cos * dy,
+            self.cx + (a - self.s * b) * inv,
+            self.cy + (self.s * a + b) * inv,
         )
     }
 }
@@ -298,19 +308,29 @@ mod tests {
     }
 
     #[test]
-    fn a_turned_frame_maps_back_and_keeps_its_corners_filled() {
+    fn a_turned_frame_maps_back_and_its_margin_covers_the_corners() {
+        let (w, h) = (1920usize, 1080usize);
+        let margin = roll_margin(w, h);
+        assert!(margin.0.is_multiple_of(2) && margin.1.is_multiple_of(2));
         for roll in [-0.2f32, -0.03, 0.0, 0.02, MAX_TILT] {
-            let r = Roll::new(roll, 1920, 1080);
-            for (x, y) in [(0.0, 0.0), (1919.0, 1079.0), (400.5, 900.25)] {
+            let r = Roll::new(roll, w, h, margin);
+            for (x, y) in [
+                (0.0, 0.0),
+                (1920.0, 1080.0),
+                (0.0, 1080.0),
+                (1920.0, 0.0),
+                (400.5, 900.25),
+            ] {
                 let (fx, fy) = r.to_frame(x, y);
                 let (bx, by) = r.to_canvas(fx, fy);
                 assert!(
                     (bx - x).abs() < 1e-2 && (by - y).abs() < 1e-2,
                     "{roll}: {x},{y}"
                 );
-                // Every canvas pixel shows a point inside the frame.
+                // Every canvas point shows a point inside the frame and its margin.
+                let (fw, fh) = ((w + 2 * margin.0) as f32, (h + 2 * margin.1) as f32);
                 assert!(
-                    (0.0..=1920.0).contains(&fx) && (0.0..=1080.0).contains(&fy),
+                    (0.0..=fw).contains(&fx) && (0.0..=fh).contains(&fy),
                     "{roll}: {fx},{fy}"
                 );
             }
