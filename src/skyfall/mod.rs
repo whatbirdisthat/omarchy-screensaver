@@ -14,6 +14,7 @@ pub mod mood;
 pub mod noise;
 pub mod palette;
 pub mod profile;
+pub mod ship;
 pub mod sky;
 pub mod terrain;
 pub mod vector;
@@ -36,6 +37,7 @@ use self::{
     mood::{Mood, NIGHT},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
+    ship::{Gaze, Ship},
     sky::{STAR_LAYERS, Star, gradient, halo_at, twinkle},
     terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
@@ -80,6 +82,9 @@ pub struct Scene {
     level_cost: [f32; LEVELS],
     /// Every colour, and the sun.
     mood: &'static Mood,
+    /// The hull's motion and where the eye looks.
+    ship: Ship,
+    gaze: Gaze,
 }
 
 /// Everything rendering one canvas size needs.
@@ -155,6 +160,8 @@ impl Scene {
             terrain_on: true,
             level_cost: [0.0; LEVELS],
             mood,
+            ship: Ship::default(),
+            gaze: Gaze::default(),
         }
     }
 
@@ -204,7 +211,21 @@ impl Scene {
     }
 
     pub fn step(&mut self, dt: f64) {
-        self.time += dt.max(0.0);
+        let dt = dt.max(0.0);
+        self.ship.step(self.time, dt);
+        self.gaze.step(self.time, dt);
+        self.time += dt;
+    }
+
+    /// Turns the eye, eased, to a world direction (azimuth and elevation, radians) until
+    /// `until`, in scene seconds, then back to the horizon.
+    pub fn look(&mut self, azimuth: f32, elevation: f32, until: f64) {
+        self.gaze.look(azimuth, elevation, until);
+    }
+
+    /// The view from the bridge now.
+    pub fn view(&self) -> View {
+        ship::view(&self.ship, &self.gaze, self.time, &View::provisional(0.0))
     }
 
     /// Draws the current frame over all of `canvas`: `width` x `height` little-endian
@@ -234,7 +255,7 @@ impl Scene {
         let gain = self.fade_gain();
         let threads = self.threads;
         let time = self.time;
-        let view = self.fixed_view.unwrap_or_else(|| View::provisional(time));
+        let view = self.fixed_view.unwrap_or_else(|| self.view());
         let terrain_on = self.terrain_on;
         let level_cost = self.level_cost;
         let mood = self.mood;
@@ -247,7 +268,7 @@ impl Scene {
         let terrain_frame = TerrainFrame {
             camera_x,
             camera_z,
-            camera_height: terrain::CAMERA_HEIGHT,
+            camera_height: terrain::CAMERA_HEIGHT + self.ship.heave,
             time,
             sin_yaw,
             cos_yaw,

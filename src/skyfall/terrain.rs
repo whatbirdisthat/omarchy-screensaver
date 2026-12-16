@@ -118,6 +118,26 @@ pub fn ship_position(time: f64) -> (f64, f64) {
     (u * s + v * c, u * c - v * s)
 }
 
+/// The ship's heading at `time`: the course, turned by its gentle corrections.
+pub fn ship_heading(time: f64) -> f64 {
+    let (a, b) = (ship_position(time - 0.5), ship_position(time + 0.5));
+    (b.0 - a.0).atan2(b.1 - a.1)
+}
+
+/// The swell's height in metres at a world point and time: the waves the sea grid draws, in
+/// full precision.
+pub fn sea_height(x: f64, z: f64, time: f64) -> f32 {
+    WAVES
+        .iter()
+        .zip(WAVE_WEIGHTS)
+        .map(|(&(kx, kz, speed), weight)| {
+            let phase = x * f64::from(kx) + z * f64::from(kz) - time * f64::from(speed);
+            weight * phase.rem_euclid(TAU).sin() as f32
+        })
+        .sum::<f32>()
+        * SWELL
+}
+
 /// A world point in grid cells of `spacing` along the grid's axes. Vertex (i, k) sits at
 /// world (x, z) = spacing / √2 * (i + k, k - i).
 fn grid_position(x: f64, z: f64, spacing: f64) -> (f64, f64) {
@@ -391,6 +411,8 @@ const SINE: usize = 1024;
 /// radians a second; and how much each adds.
 const WAVES: [(f32, f32, f32); 3] = [(0.11, 0.093, 0.9), (-0.071, 0.137, 1.3), (0.19, -0.05, 0.7)];
 const WAVE_WEIGHTS: [f32; 3] = [1.0, 0.6, 0.4];
+/// The swell's amplitude in metres, before its weights.
+const SWELL: f32 = 1.1;
 
 /// A wave's phase at `time`, wrapped to a turn so long sessions keep precision.
 fn time_phase(time: f32, speed: f32) -> f32 {
@@ -547,7 +569,7 @@ impl Terrain {
         let (oi, ok) = data.origin;
         let size = data.store_size as i64;
         let time = frame.time as f32;
-        let wave_amp = 1.1 * (1.0 - smoothstep(16.0, 48.0, s));
+        let wave_amp = SWELL * (1.0 - smoothstep(16.0, 48.0, s));
         // The same for every vertex this frame: each wave's phase in time and at the camera,
         // in f64 and wrapped to a turn; vertices add their offsets from the camera.
         let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
