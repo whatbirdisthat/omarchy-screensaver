@@ -33,3 +33,15 @@ A stable change bit from the VT parser rejects completely unchanged engine outpu
 ## Signals are part of dismissal
 
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then exits at once, drops Wayland resources, and restores Hyprland cursor visibility. An abrupt default signal handler would bypass the cursor guard.
+
+## skyfall: the frame budget
+
+`SKYFALL_PROFILE=1` with `--headless --effect skyfall` prints each stage's mean and 99th-percentile time. Measure before optimising: the obvious suspects were often not the cost.
+
+Composing and upscaling into the SHM canvas is the floor, at about 2.4 ms a 1080p frame on a 2011 i5-2400S. The full-resolution canvas has to be written every frame, because vector lines are drawn into it, so this pass is store bandwidth, not arithmetic. Writing each doubled pixel as one 8-byte store gave the largest single gain.
+
+The default x86-64 target has no SSE4.1, so `f32::floor`, `round`, `trunc` and `rem_euclid` are libm calls. In per-pixel and per-star loops, use casts on values known to be in range instead. A branch in the per-pixel loop, even a predictable one like the luma cap, kept it from vectorising. The branchless cap, `min(1, cap / luma)`, made the whole compose pass about 1.8 times faster.
+
+A `std::thread::scope` allocates even when it spawns nothing, and each spawn allocates, so a frame uses one scope (cloud bands, a barrier, then compose bands under shared locks), and a single-band frame uses none. `tests/alloc.rs` holds steady frames to zero allocations on one thread. Waking the scoped threads each frame is the p99 tail: about 1.6 ms on the i5-2400S.
+
+Clouds redraw one row in four each frame. The staleness this leaves came mostly from the domain warp's drift, then the camera's pitch near the horizon, and least from the wind. This was measured by comparing a frame drawn interlaced at a 60 Hz present rate with a fresh scene drawing every row at the same moment. Measure it again that way before changing any cloud speed or the phase count.
