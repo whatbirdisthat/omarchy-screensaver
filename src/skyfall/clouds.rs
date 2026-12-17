@@ -32,9 +32,7 @@ const VIRGA_OPACITY: f32 = 0.55;
 const VIRGA_MOST: f32 = 0.18;
 /// Low-layer cover from which cloud starts to rain.
 const VIRGA_RAINS: f32 = 0.2;
-/// Streak texels per radian of world azimuth (six tiles a turn, so the azimuth wraps
-/// seamlessly), and down a shaft from base to horizon.
-const VIRGA_ACROSS: f32 = 6.0 * STREAK_W as f32 / std::f32::consts::TAU;
+/// Streak texels down a shaft, from its base to the horizon.
 const VIRGA_DOWN: f32 = 40.0;
 /// How far a shaft's foot trails downwind of its top, in tangent of azimuth, at the horizon.
 const VIRGA_SHEAR: f32 = 0.06;
@@ -44,6 +42,13 @@ const VIRGA_CELL: (f32, f32) = (16.0, 16.0);
 const VIRGA_RAINING: f32 = 0.4;
 /// The forward-scattering asymmetry of the rain's light towards the sun.
 const VIRGA_FORWARD: f32 = 0.55;
+/// Virga is a volume: this many slices through each shaft, spread over this share of the cloud
+/// base's distance either side, their densities summed and turned to cover by
+/// 1 - exp(-VIRGA_DENSITY * sum); streak texels per plane unit at a slice's world position.
+const VIRGA_SLICES: usize = 4;
+const VIRGA_SPREAD: f32 = 0.35;
+const VIRGA_DENSITY: f32 = 0.6;
+const VIRGA_WORLD: f32 = 9.0;
 /// Where on the mood's dark cloud ramp the rain's shadow sits.
 const VIRGA_SLATE: f32 = 0.3;
 
@@ -489,20 +494,21 @@ impl Clouds {
         frame: &CloudFrame,
     ) {
         // Virga's shafts, column by column, if this band reaches the rows they hang in.
-        let mut shafts = [Shaft::default(); VIRGA_COLUMNS];
+        let mut shafts = [[Shaft::default(); VIRGA_COLUMNS]; VIRGA_SLICES];
         let p = &frame.projector;
         let rows = band.len() / width.max(1);
         let virga_top = p.horizon - VIRGA_BASE * p.focal;
         let reaches = (first_row as f32) < p.horizon && ((first_row + rows) as f32) > virga_top;
-        let table = if reaches {
-            self.virga_columns(frame, width, &mut shafts)
-        } else {
-            None
-        };
+        let mut table = None;
+        if reaches {
+            for (slice, out) in shafts.iter_mut().enumerate() {
+                table = self.virga_columns(frame, width, out, slice);
+            }
+        }
         for (offset, row) in band.chunks_exact_mut(width).enumerate() {
             let y = first_row + offset;
             if frame.redraws(y, height) {
-                self.render_row(row, y, frame, table.map(|t| (&shafts[..], t)));
+                self.render_row(row, y, frame, table.map(|t| (&shafts, t)));
             }
         }
     }
@@ -512,7 +518,7 @@ impl Clouds {
         row: &mut [[f32; 4]],
         y: usize,
         frame: &CloudFrame,
-        virga: Option<(&[Shaft], (usize, f32))>,
+        virga: Option<(&Shafts, (usize, f32))>,
     ) {
         let p = &frame.projector;
         let yc = y as f32 + 0.5;
@@ -605,22 +611,36 @@ impl Clouds {
                 // How far down the shaft, 0 at the base to 1 at the horizon; its top is back
                 // up and upwind, as the drops slow.
                 let depth = (1.0 - tan_el / VIRGA_BASE).clamp(0.0, 1.0);
-                let column = (xc + margin as f32 - trail * depth * depth) as usize;
-                let shaft = shafts[column.min(shafts.len() - 1)];
-                if shaft.alpha > 0.0 {
+                let column =
+                    ((xc + margin as f32 - trail * depth * depth) as usize).min(VIRGA_COLUMNS - 1);
+                // March the slices: each its own footprint and streaks, summed as density.
+                let (mut density, mut shade) = (0.0f32, [0.0f32; 3]);
+                for (slice, table) in shafts.iter().enumerate() {
+                    let shaft = table[column];
+                    if shaft.alpha <= 0.0 {
+                        continue;
+                    }
                     // Each shaft evaporates over its own length (exp(-t), to a few percent).
                     let t = depth / shaft.length;
                     let fade = 1.0 / (1.0 + t * (1.0 + t * (0.5 + t * (1.0 / 6.0))));
                     let [streak] = bilinear(
                         &self.streaks,
                         STREAK_W,
-                        shaft.azimuth,
-                        depth * VIRGA_DOWN - frame.virga_fall,
+                        shaft.u,
+                        depth * VIRGA_DOWN - frame.virga_fall + shaft.v + slice as f32 * 23.0,
                     );
-                    let streak = unit_smooth(0.5 + 0.4 * streak);
-                    let alpha = (shaft.alpha * streak * fade).min(VIRGA_MOST) * frame.virga;
-                    for (c, s) in colour.iter_mut().zip(shaft.colour) {
-                        *c = *c * (1.0 - alpha) + s * alpha;
+                    let rho = shaft.alpha * unit_smooth(0.5 + 0.4 * streak) * fade;
+                    density += rho;
+                    for (s, c) in shade.iter_mut().zip(shaft.colour) {
+                        *s += c * rho;
+                    }
+                }
+                if density > 0.0 {
+                    let alpha =
+                        (1.0 - (-VIRGA_DENSITY * density).exp()).min(VIRGA_MOST) * frame.virga;
+                    let inv = 1.0 / density;
+                    for (c, s) in colour.iter_mut().zip(shade) {
+                        *c = *c * (1.0 - alpha) + s * inv * alpha;
                     }
                     transmit *= 1.0 - alpha;
                 }
@@ -638,6 +658,7 @@ impl Clouds {
         frame: &CloudFrame,
         width: usize,
         out: &mut [Shaft],
+        slice: usize,
     ) -> Option<(usize, f32)> {
         if frame.virga <= 0.0 || frame.layers & 1 == 0 {
             return None;
@@ -652,7 +673,9 @@ impl Clouds {
         let low = &LAYERS[0];
         let (up, forward) = p.row_ray(p.horizon - VIRGA_BASE * p.focal);
         let up = up.max(1e-3);
-        let k = low.altitude / up;
+        // This slice's distance: spread either side of the cloud base along the rays.
+        let spread = VIRGA_SPREAD * (slice as f32 / (VIRGA_SLICES - 1) as f32 * 2.0 - 1.0);
+        let k = low.altitude / up * (1.0 + spread);
         let footprint = k * p.cos_pitch / p.focal / up * low.scale;
         let mip = self.textures[low.field].mip(footprint.max(1.0).log2());
         let (cover_low, cover_inv) = (low.threshold - low.softness, 0.5 / low.softness);
@@ -703,12 +726,13 @@ impl Clouds {
             // horizon; glowing in the mood's light towards it.
             let lit = self.lit[((0.45 + 0.55 * toward) * ramp_max) as usize];
             let shade = toward * toward.sqrt();
-            // World azimuth of the top, for streaks that stay put as the eye turns.
-            let azimuth = p.yaw + top / (1.0 + 0.28 * top * top);
+            // Streaks at the slice's world position: they stay put as the eye turns, and the
+            // nearer slices move more as the ship sails, so the shaft reads as deep.
             *shaft = Shaft {
                 alpha: VIRGA_OPACITY * source * gate * (0.55 + 0.45 * toward),
                 length: 0.25 + 0.45 * ((hash >> 16) & 0xff) as f32 / 255.0,
-                azimuth: azimuth * VIRGA_ACROSS,
+                u: (wx * 0.8 + wz * 0.6) * VIRGA_WORLD,
+                v: (wz * 0.8 - wx * 0.6) * VIRGA_WORLD * 0.2,
                 colour: std::array::from_fn(|c| dark[c] + (lit[c] - dark[c]) * shade),
             };
         }
@@ -720,13 +744,17 @@ impl Clouds {
 /// and more.
 const VIRGA_COLUMNS: usize = 1536;
 
+/// A band's virga: each slice's shafts, column by column.
+type Shafts = [[Shaft; VIRGA_COLUMNS]; VIRGA_SLICES];
+
 /// One column's virga shaft, before its fade and streaks.
 #[derive(Clone, Copy, Debug, Default)]
 struct Shaft {
     alpha: f32,
     length: f32,
-    /// The streak field's column under the shaft's top.
-    azimuth: f32,
+    /// The streak field's coordinates under the slice's top.
+    u: f32,
+    v: f32,
     colour: [f32; 3],
 }
 
