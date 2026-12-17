@@ -101,6 +101,23 @@ Object pixels are capped per mood at or under the mood's own band (night 0.5 ove
 dawn 0.645, gloaming 0.55): a dense splash covers enough pixels to move p99.99. Wu-line sparks
 and trails are not under that cap.
 
+## skyfall: the ocean strike, seen
+
+Open sea is painted by compose, never filled, so a ring displacing the mesh changed only the
+wireframe's line positions: on the frame, almost nothing. Sea cells a ring passes through are
+now filled, in open sea's own painted colour (its line-ink sheen included: filling with the
+plain face colour read as a dark hole), lit by the ring's height and slope towards the sun.
+Measure rings with `SKYFALL_RINGS=0`, which keeps the ship riding them so the frame is the same
+but for the sea: a pair 10 s after a 600 m strike differs over about 2% of a gloaming frame.
+
+Looking out to sea raises a mood's mean luma by itself: the dark mountains leave the frame. At
+gloaming the mean goes from 16.5% at rest to 19% at 25-40 degrees to starboard, dawn from 23%
+to 29%, with no meteor at all; pitching the eye down does little.
+
+Spray carries by its size: quadratic drag (k |v| v / r) stalls fine drops and lets blobs fly,
+so whether drops reach the ship is the strike's range and size, not a rule. A Wu line blends
+towards its colour by coverage, so capping a line's colour caps every pixel it touches.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

@@ -320,6 +320,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_closest_biggest_ocean_strike_keeps_the_ship_within_bounds() {
+        // An impact's ring and its upswell's, at full size 300 m out, on bearings across the
+        // sector strikes land in and abeam.
+        let dt = 1.0 / 120.0;
+        for degrees in [0.0f32, 15.0, 25.0, 40.0, 90.0] {
+            let bearing = terrain::ship_heading(30.0) as f32 + degrees.to_radians();
+            let (x, z) = terrain::ship_position(30.0);
+            let at = (
+                x + 300.0 * f64::from(bearing.sin()),
+                z + 300.0 * f64::from(bearing.cos()),
+            );
+            let rings = [
+                Some(Ring {
+                    x: at.0,
+                    z: at.1,
+                    time: 30.0,
+                    amplitude: meteors::RING_PEAK,
+                }),
+                Some(Ring {
+                    x: at.0,
+                    z: at.1,
+                    time: 31.8,
+                    amplitude: meteors::RING_PEAK * 0.6,
+                }),
+            ];
+            let mut ship = Ship::default();
+            let mut most = [0.0f32; 3];
+            for i in 0..(110 * 120) {
+                let time = i as f64 * dt;
+                ship.step(time, dt, &rings);
+                for (m, v) in most.iter_mut().zip([ship.roll, ship.pitch, ship.heave]) {
+                    *m = m.max(v.abs());
+                }
+            }
+            eprintln!(
+                "RINGCAP {degrees} deg: roll {:.1} deg pitch {:.1} deg heave {:.2} m",
+                most[0].to_degrees(),
+                most[1].to_degrees(),
+                most[2]
+            );
+            assert!(
+                most[0] < 0.21 && most[1] < 0.21 && most[2] < 4.0,
+                "{degrees}: {most:?}"
+            );
+        }
+    }
+
     /// Steps the gaze for `seconds` at 120 Hz from `time`; returns its fastest turn.
     fn run(gaze: &mut Gaze, time: &mut f64, seconds: f64) -> f32 {
         let dt = 1.0 / 120.0;

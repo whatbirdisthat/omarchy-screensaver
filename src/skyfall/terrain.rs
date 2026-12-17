@@ -16,7 +16,7 @@ use std::{
 };
 
 use super::{
-    meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height},
+    meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height, ring_slope},
     mood::{Mood, NIGHT},
     noise::Perlin,
     palette::hex,
@@ -70,6 +70,15 @@ const WRAP: f32 = 0.5;
 /// Lines fade out between these on-screen gaps to their neighbours, in canvas pixels.
 const THIN_GAP: (f32, f32) = (4.0, 10.0);
 const PULSE_STRENGTH: f32 = 0.5;
+/// Ring-wave faces: relief added per ring-crest height of `RING_GLOW_HEIGHT`, and per unit of
+/// the ring's slope towards the sun; levels this fine or finer carry rings, the coarsest of
+/// them at `RING_COARSE_SHARE` of their height.
+const RING_SHADE: f32 = 0.6;
+const RING_TILT: f32 = 8.0;
+const RING_SPACING: f32 = 32.0;
+const RING_COARSE_SHARE: f32 = 0.7;
+/// A sea vertex counts as ringed past this height (m) or slope.
+const RINGED: (f32, f32) = (0.04, 0.002);
 /// A shockwave's ring speed, width and life, in metres, metres and seconds.
 const SHOCK_SPEED: f32 = 1400.0;
 const SHOCK_WIDTH: f32 = 220.0;
@@ -179,6 +188,9 @@ pub struct Vertex {
     /// The ground beyond this vertex, walking away from the eye, does not rise above it on
     /// screen: a silhouette can start here.
     pub crest: bool,
+    /// A ring wave moves the sea here: its faces are filled, shaded by the ring, rather than
+    /// left to compose's flat paint.
+    pub ringed: bool,
 }
 
 /// What a frame's terrain needs from the scene.
@@ -283,6 +295,8 @@ pub struct LevelData {
     crest_only: bool,
     /// The frame's palette and sun, for filling and drawing.
     mood: &'static Mood,
+    /// The canvas focal length, for a ringed sea face's painted colour.
+    focal: f32,
 }
 
 impl LevelData {
@@ -309,6 +323,7 @@ impl LevelData {
             wedge: Wedge::default(),
             crest_only: false,
             mood: &NIGHT,
+            focal: 1371.0,
         }
     }
 
@@ -486,6 +501,7 @@ impl Terrain {
         data.step = if toward >= 0.0 { 1 } else { -1 };
         data.crest_only = self.crest_only;
         data.mood = frame.mood;
+        data.focal = frame.focal;
         spans(&mut data);
         self.vertices(l, &mut data, frame);
     }
@@ -578,7 +594,16 @@ impl Terrain {
         let size = data.store_size as i64;
         let time = frame.time as f32;
         let wave_amp = SWELL * (1.0 - smoothstep(16.0, 48.0, s));
-        let rings_on = s <= 16.0 && frame.rings.iter().any(Option::is_some);
+        let rings_on = s <= RING_SPACING && frame.rings.iter().any(Option::is_some);
+        // The coarsest ringed level carries a little less, so the rings fade out with distance
+        // rather than end.
+        let ring_share = if s > RING_SPACING / 2.0 {
+            RING_COARSE_SHARE
+        } else {
+            1.0
+        };
+        let flat = flat_relief(frame.mood);
+        let sun_h = frame.mood.sun.azimuth.sin_cos();
         // The same for every vertex this frame: each wave's phase in time and at the camera,
         // in f64 and wrapped to a turn; vertices add their offsets from the camera.
         let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
@@ -616,12 +641,13 @@ impl Terrain {
                 // Ring waves, on levels fine enough to carry their crests.
                 let wave = if rings_on && land < 1.0 {
                     let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
-                    wave + frame
-                        .rings
-                        .iter()
-                        .flatten()
-                        .map(|ring| ring_height(ring, wx, wz, frame.time))
-                        .sum::<f32>()
+                    wave + ring_share
+                        * frame
+                            .rings
+                            .iter()
+                            .flatten()
+                            .map(|ring| ring_height(ring, wx, wz, frame.time))
+                            .sum::<f32>()
                 } else {
                     wave
                 };
@@ -728,18 +754,35 @@ impl Terrain {
                         shock_lift(impact, frame.time, wx, wz)
                     })
                     .fold(0.0f32, f32::max);
-                // Ring-wave crests on the sea catch the light too, by their height.
-                let lift = if rings_on && land < 1.0 {
+                // Ring-wave crests on the sea catch the light too, by their height, and their
+                // faces are shaded by the ring: crests and slopes towards the sun lit, troughs
+                // dark.
+                let (lift, relief, ringed) = if rings_on && land < 1.0 {
                     let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
-                    let crest: f32 = frame
-                        .rings
-                        .iter()
-                        .flatten()
-                        .map(|ring| ring_height(ring, wx, wz, frame.time))
-                        .sum();
-                    lift.max((crest / RING_GLOW_HEIGHT).clamp(0.0, 1.0) * (1.0 - land))
+                    let (crest, gx, gz) = frame.rings.iter().flatten().fold(
+                        (0.0f32, 0.0f32, 0.0f32),
+                        |(h, x, z), ring| {
+                            let (dh, dx, dz) = ring_slope(ring, wx, wz, frame.time);
+                            (h + dh, x + dx, z + dz)
+                        },
+                    );
+                    let (crest, gx, gz) = (crest * ring_share, gx * ring_share, gz * ring_share);
+                    let ringed = land == 0.0
+                        && (crest.abs() > RINGED.0 || gx.abs().max(gz.abs()) > RINGED.1);
+                    let relief = if ringed {
+                        (flat + RING_SHADE * crest / RING_GLOW_HEIGHT
+                            - RING_TILT * (gx * sun_h.0 + gz * sun_h.1))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        shade
+                    };
+                    (
+                        lift.max((crest / RING_GLOW_HEIGHT).clamp(0.0, 1.0) * (1.0 - land)),
+                        relief,
+                        ringed,
+                    )
                 } else {
-                    lift
+                    (lift, shade, false)
                 };
                 let sy = frame.cy - frame.focal * rise * inv;
                 if visible {
@@ -759,9 +802,10 @@ impl Terrain {
                     lift,
                     thin_row: 1.0,
                     thin_col: 1.0,
-                    relief: shade,
+                    relief,
                     visible,
                     crest: true,
+                    ringed,
                 };
             }
         }
@@ -884,7 +928,13 @@ fn line_bright(distance: f32, shade: f32) -> f32 {
 /// grid's two families run nearly level, closer together on screen than lines are drawn.
 pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32, mood: &Mood) -> [f32; 3] {
     let distance = focal * CAMERA_HEIGHT / (y - horizon).max(1e-3);
-    let base = face_colour(flat_relief(mood), 0.0, haze(distance, mood), mood);
+    sea_face(distance, focal * canvas_scale, flat_relief(mood), mood)
+}
+
+/// Open sea's colour `distance` metres out, as [`sea_colour`] paints it, for a canvas with
+/// focal length `focal`, lit in `relief`: a ring wave's faces are filled with it.
+pub fn sea_face(distance: f32, focal: f32, relief: f32, mood: &Mood) -> [f32; 3] {
+    let base = face_colour(relief, 0.0, haze(distance, mood), mood);
     // The level whose square reaches this far along the view's diagonal, and its spacing.
     let reach = f64::from(distance) * FRAC_1_SQRT_2;
     let spacing = (0..LEVELS)
@@ -893,8 +943,7 @@ pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32, mood: &Mo
         .find(|&(s, half)| s * half as f64 >= reach)
         .map_or(SPACING * (1u64 << (LEVELS - 1)) as f64, |(s, _)| s) as f32;
     // On-screen gap between neighbouring lines of a family, in canvas pixels.
-    let gap = focal * canvas_scale * CAMERA_HEIGHT * spacing * std::f32::consts::SQRT_2
-        / (distance * distance);
+    let gap = focal * CAMERA_HEIGHT * spacing * std::f32::consts::SQRT_2 / (distance * distance);
     let removed = 1.0 - smoothstep(THIN_GAP.0, THIN_GAP.1, gap);
     let ink = (2.0 / gap.max(1e-3)).min(mood.sheen) * removed;
     let flat_shade = (mood.sun.light()[1].max(0.0) * 6.0).min(1.0);
@@ -1006,7 +1055,8 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
     }
     // Compose paints open sea, as a flat sea face would look: the waves' relief on near faces
     // changed the frame by at most 3 levels, and filling it was a third of the fill's work.
-    if q.iter().all(|v| v.land == 0.0) {
+    // Where a ring wave passes, the sea is filled, shaded by the ring.
+    if q.iter().all(|v| v.land == 0.0 && !v.ringed) {
         return;
     }
     let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
@@ -1030,12 +1080,16 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
     let avg = |f: fn(&Vertex) -> f32| q.iter().map(|v| f(v)).sum::<f32>() / 4.0;
     let mood = data.mood;
     let colour = pack(
-        face_colour(
-            avg(|v| v.relief),
-            avg(|v| v.land),
-            haze(avg(|v| v.depth), mood),
-            mood,
-        ),
+        if q.iter().all(|v| v.land == 0.0) {
+            sea_face(avg(|v| v.depth), data.focal, avg(|v| v.relief), mood)
+        } else {
+            face_colour(
+                avg(|v| v.relief),
+                avg(|v| v.land),
+                haze(avg(|v| v.depth), mood),
+                mood,
+            )
+        },
         mood.face_scale(),
     );
     let code = depth_code(avg(|v| v.depth));
@@ -1463,8 +1517,11 @@ mod tests {
                     .fold(0.0, f32::max)
             })
             .collect();
-        assert!(moved[0] > 0.5 && moved[1] > 0.3, "{moved:?}");
-        assert!(moved[2..].iter().all(|&m| m == 0.0), "{moved:?}");
+        assert!(
+            moved[0] > 0.5 && moved[1] > 0.3 && moved[2] > 0.3,
+            "{moved:?}"
+        );
+        assert!(moved[3..].iter().all(|&m| m == 0.0), "{moved:?}");
         assert!(
             moved.iter().all(|&m| m <= super::super::meteors::RING_PEAK),
             "{moved:?}"
@@ -1682,7 +1739,7 @@ mod tests {
                     *data.vertex(r + 1, c),
                 ];
                 // As fill: open sea is left to compose.
-                if q.iter().all(|v| v.visible) && q.iter().any(|v| v.land > 0.0) {
+                if q.iter().all(|v| v.visible) && q.iter().any(|v| v.land > 0.0 || v.ringed) {
                     let depth = q.iter().map(|v| v.depth).sum::<f32>() / 4.0;
                     faces.push((depth, q.map(|v| (v.sx * 0.5, v.sy * 0.5))));
                 }

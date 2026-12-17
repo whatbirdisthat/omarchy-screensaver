@@ -175,8 +175,11 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
 /// `SKYFALL_EVENT=kind,azimuth,distance,age`: a development hook showing one meteor event in a
 /// headless dump: `kind` is burnup, airburst, mountain, prairie or ocean, struck `age` seconds
 /// before the last frame, `azimuth` degrees off the eye's resting direction and `distance`
-/// metres out (a negative distance lets the shower choose the place). `burnups` fills the sky
-/// with streaks caught mid-flight. The shower's own schedule stops.
+/// metres out (a negative distance lets the shower choose the place). A negative `age` shows
+/// the meteor still on its way: an ocean meteor's approach starts 11 s before it strikes, and
+/// its bearing is held to the open sea ahead to starboard. `burnups` fills the sky with streaks
+/// caught mid-flight. The shower's own schedule stops. `SKYFALL_RINGS=0` leaves ring waves off
+/// the picture (the ship still rides them), to compare a frame with and without them.
 fn event_from_env(animation: &mut Animation, frame_count: usize) {
     let Some(spec) = env::var_os("SKYFALL_EVENT") else {
         return;

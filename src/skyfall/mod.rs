@@ -17,6 +17,7 @@ pub mod palette;
 pub mod profile;
 pub mod ship;
 pub mod sky;
+pub mod splash;
 pub mod terrain;
 pub mod vector;
 
@@ -98,6 +99,8 @@ pub struct Scene {
     draws: Vec<Draw>,
     /// `SKYFALL_ROLL=0` draws the frame unturned, for measuring what the roll costs.
     roll_on: bool,
+    /// Milliseconds spent stepping the shower since the last frame, when profiling.
+    shower_ms: f32,
 }
 
 /// Everything rendering one canvas size needs.
@@ -185,6 +188,7 @@ impl Scene {
             shower: Shower::new(seed),
             draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
+            shower_ms: 0.0,
         }
     }
 
@@ -237,8 +241,12 @@ impl Scene {
         let dt = dt.max(0.0);
         self.ship.step(self.time, dt, &self.shower.rings);
         self.gaze.step(self.time, dt);
+        let stepping = Instant::now();
         self.shower
             .step(self.time, dt, &self.terrain, self.ship.heave);
+        if self.profile.is_some() {
+            self.shower_ms += ms(stepping);
+        }
         if let Some((azimuth, elevation, until)) = self.shower.look {
             self.gaze.look(azimuth, elevation, until);
         }
@@ -335,7 +343,11 @@ impl Scene {
             wedge_tan: full.half_width_tan((height + 2 * margin.1) as f32),
             impacts: self.impacts,
             mood,
-            rings: self.shower.rings,
+            rings: if self.shower.rings_drawn {
+                self.shower.rings
+            } else {
+                [None; meteors::MAX_RINGS]
+            },
         };
         let listing = Instant::now();
         {
@@ -363,7 +375,7 @@ impl Scene {
             self.shower
                 .draw_list(time, mood, height as f32 / 1080.0, &place, &mut self.draws);
         }
-        sample[Stage::ObjectsStep as usize] = ms(listing);
+        sample[Stage::ObjectsStep as usize] = ms(listing) + std::mem::take(&mut self.shower_ms);
         let draws = &self.draws;
         let object_cap = mood.object_cap;
         let target = &mut self.targets[index];
@@ -1449,6 +1461,48 @@ mod tests {
             println!("TRACE horizon={horizon:.1} drawn={drawn:.3}");
         }
     }
+
+    #[test]
+    fn an_ocean_strikes_ring_waves_show_on_the_sea() {
+        // The same gloaming frame ten seconds after a strike 600 m out, rings drawn and not
+        // (the ship rides them either way): pixels in the sea must change, and by enough to see.
+        let (width, height) = (960usize, 540usize);
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.set_threads(2);
+        scene.inject(Kind::Ocean, Some((75f32.to_radians(), 600.0)), 12.0);
+        for _ in 0..(22 * 120) {
+            scene.step(1.0 / 120.0);
+        }
+        let mut on = vec![0u8; width * height * 4];
+        scene
+            .render(&mut on, width as i32, height as i32, 1)
+            .unwrap();
+        scene.shower.rings_drawn = false;
+        let mut off = vec![0u8; width * height * 4];
+        scene
+            .render(&mut off, width as i32, height as i32, 1)
+            .unwrap();
+        let (mut changed, mut most) = (0usize, 0u8);
+        for (a, b) in on.chunks(4).zip(off.chunks(4)) {
+            let d = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+            most = most.max(d);
+            changed += usize::from(d > 3);
+        }
+        let share = changed as f32 / (width * height) as f32;
+        eprintln!(
+            "RINGVIS changed {changed} ({:.2}%), max diff {most}",
+            share * 100.0
+        );
+        assert!(
+            share > RING_SHOWS.0 && most >= RING_SHOWS.1,
+            "{share} {most}"
+        );
+    }
+
+    /// How much of the frame, and by how many levels of 255 at most, a ring must change: set
+    /// between the 0.9% that crest lines over unfilled sea changed and the 2.2% that shaded
+    /// ring faces change.
+    const RING_SHOWS: (f32, u8) = (0.015, 40);
 
     #[test]
     fn render_rejects_a_short_canvas() {

@@ -57,7 +57,8 @@ fn allocations_per_frame(threads: usize, meteors: bool) -> f64 {
         for (i, kind) in kinds.into_iter().enumerate() {
             scene.inject(kind, None, now + 1.8 + 0.2 * i as f64);
         }
-        240
+        // Eight seconds: the ocean splash's crown, its tearing and its jet at their peak.
+        480
     } else {
         30
     };

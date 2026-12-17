@@ -1,0 +1,927 @@
+//! An ocean strike's splash, as a particle system on physical lines. The impact throws up an
+//! inclined crown sheet, leaning downrange for the shallow entry; the sheet thins as it
+//! stretches and tears into ligaments and drops. The cavity's collapse sends up a Worthington
+//! jet that breaks into drops too. Every drop flies ballistically under quadratic drag, so fine
+//! spray stalls and drifts on the wind while blobs carry far: whether any reach the ship
+//! depends only on how close and how big the strike was. Steam rises, spreads and cools; a
+//! whitewater patch marks ground zero. All in fixed pools, made once.
+
+use super::{
+    meteors::{Draw, Point},
+    noise::Rng,
+};
+
+pub const MAX_DROPS: usize = 1536;
+pub const MAX_PUFFS: usize = 48;
+pub const MAX_SHEETS: usize = 2;
+/// Sheet nodes round the crown's rim, and rows of them launched one after another.
+pub const RIM: usize = 40;
+pub const ROWS: usize = 7;
+const MAX_SPLATS: usize = 8;
+
+const GRAVITY: f32 = 9.8;
+/// Quadratic drag on a drop of radius r metres: k |v| v / r, with k = 3 ρ_air C_d / (8 ρ_water)
+/// for a sphere. A 1 cm drop falls at about 20 m/s at most, a 30 cm blob at about 110 m/s.
+const DRAG: f32 = 2.25e-4;
+/// Drop radii in metres: a power law from fine spray to blobs, most of them small.
+const DROP_RADIUS: (f32, f32) = (0.003, 0.6);
+const DROP_SKEW: f32 = 2.5;
+/// The crown: rim radius at size 1 (m), rows launched `ROW_GAP` seconds apart, launch speed at
+/// size 1 (m/s), angle over the sea, and how much faster it throws downrange than up.
+const RIM_RADIUS: f32 = 12.0;
+const ROW_GAP: f32 = 0.15;
+const CROWN_SPEED: f32 = 44.0;
+const CROWN_ANGLE: f32 = 62.0 * std::f32::consts::PI / 180.0;
+const CROWN_BIAS: f32 = 0.6;
+/// A sheet link tears into a ligament and drops past this stretch of its first length.
+const BREAK_STRETCH: f32 = 2.5;
+/// A ligament holds together this long, then pinches into drops (s).
+const LIGAMENT_LIFE: f32 = 0.5;
+/// The Worthington jet: when it rises (s after the strike), its tip's speed at size 1 (m/s),
+/// and drops a second at size 1.
+const JET: (f32, f32) = (1.6, 3.2);
+const JET_SPEED: f32 = 55.0;
+const JET_RATE: f32 = 320.0;
+/// Drops a torn sheet link sprays, besides its ligament.
+const DROPS_PER_TEAR: usize = 10;
+/// Steam: puffs at the strike, the rest over the next seconds; growth (m/s) and life (s).
+const STEAM_BURST: usize = 24;
+const STEAM_RATE: f32 = 8.0;
+const STEAM_GROWTH: f32 = 4.0;
+const STEAM_LIFE: (f32, f32) = (8.0, 14.0);
+/// The wind over the sea, m/s east and north: spray and steam drift on it.
+pub const WIND: [f32; 3] = [3.0, 0.0, 1.5];
+/// The ship's volume round the eye: horizontal reach and top, metres over the sea.
+pub const SHIP_REACH: f32 = 30.0;
+const SHIP_TOP: f32 = 50.0;
+/// A drop on the eye's glass: rises over `SPLAT_RISE` and is gone after `SPLAT_LIFE` (s).
+const SPLAT_RISE: f32 = 0.05;
+const SPLAT_LIFE: f32 = 0.3;
+const WHITEWATER_LIFE: f32 = 20.0;
+const FOAM_LIFE: f32 = 0.5;
+/// The canvas focal length at 1080p, for sizing things by their distance.
+const FOCAL_1080: f32 = 1371.0;
+/// A sheet is retired this long after its strike (s).
+const SHEET_LIFE: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Bit {
+    #[default]
+    Dead,
+    Drop,
+    /// A thread of torn sheet, drawn as a short line, about to pinch into drops.
+    Ligament,
+    /// A spark of foam where a drop fell back.
+    Foam,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Drop {
+    bit: Bit,
+    pos: Point,
+    vel: [f32; 3],
+    /// Radius, metres.
+    r: f32,
+    age: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Puff {
+    alive: bool,
+    pos: Point,
+    vel: [f32; 3],
+    radius: f32,
+    age: f32,
+    life: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Splat {
+    alive: bool,
+    /// From the eye, towards where the drop came from.
+    dir: [f32; 3],
+    age: f32,
+    size: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Node {
+    alive: bool,
+    pos: Point,
+    vel: [f32; 3],
+    /// Whether the sheet still joins this node to the next round the rim.
+    linked: bool,
+    /// The link's first length, and the length it tears at.
+    rest: f32,
+    limit: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sheet {
+    active: bool,
+    origin: Point,
+    time: f64,
+    size: f32,
+    /// The meteor's travel over the sea, a unit vector east and north.
+    down: [f32; 2],
+    nodes: [[Node; RIM]; ROWS],
+    launched: usize,
+    /// Fractional jet drops and steam puffs owed.
+    jet_owed: f32,
+    steam_owed: f32,
+    steam_made: usize,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self {
+            active: false,
+            origin: Point::default(),
+            time: 0.0,
+            size: 0.0,
+            down: [0.0, 1.0],
+            nodes: [[Node::default(); RIM]; ROWS],
+            launched: 0,
+            jet_owed: 0.0,
+            steam_owed: 0.0,
+            steam_made: 0,
+        }
+    }
+}
+
+/// Every splash under way, in fixed pools.
+pub struct Splashes {
+    rng: Rng,
+    drops: Vec<Drop>,
+    cursor: usize,
+    puffs: [Puff; MAX_PUFFS],
+    sheets: Vec<Sheet>,
+    splats: [Splat; MAX_SPLATS],
+    /// The eye, as of the last step.
+    eye: Point,
+    /// Drops that have reached the ship's volume, ever.
+    pub reached: u32,
+}
+
+/// The colours a splash draws in, as sRGB values.
+pub struct Palette {
+    pub water: [f32; 3],
+    pub foam: [f32; 3],
+    pub steam_warm: [f32; 3],
+    pub steam_cool: [f32; 3],
+}
+
+fn sub(a: Point, b: Point) -> [f32; 3] {
+    [(a.x - b.x) as f32, a.y - b.y, (a.z - b.z) as f32]
+}
+
+fn norm(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// A drop radius from the power law, `skew` above one favouring small drops, scaled by `size`.
+fn radius(rng: &mut Rng, skew: f32, size: f32) -> f32 {
+    let u = rng.unit();
+    let ln = (DROP_RADIUS.1 / DROP_RADIUS.0).ln();
+    DROP_RADIUS.0 * (u.powf(skew) * ln).exp() * size.max(0.3)
+}
+
+/// Puts a drop in the next free slot, if any.
+fn emit(drops: &mut [Drop], cursor: &mut usize, drop: Drop) {
+    for _ in 0..drops.len() {
+        let i = *cursor;
+        *cursor = (*cursor + 1) % drops.len();
+        if drops[i].bit == Bit::Dead {
+            drops[i] = drop;
+            return;
+        }
+    }
+}
+
+impl Splashes {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rng: Rng::new(seed ^ 0x5350_4c41),
+            drops: vec![Drop::default(); MAX_DROPS],
+            cursor: 0,
+            puffs: [Puff::default(); MAX_PUFFS],
+            sheets: vec![Sheet::default(); MAX_SHEETS],
+            splats: [Splat::default(); MAX_SPLATS],
+            eye: Point::default(),
+            reached: 0,
+        }
+    }
+
+    /// The eye, as of the last step.
+    pub fn eye(&self) -> Point {
+        self.eye
+    }
+
+    /// Live drops, ligaments and foam: for tests and the budget.
+    pub fn live(&self) -> usize {
+        self.drops.iter().filter(|d| d.bit != Bit::Dead).count()
+    }
+
+    /// A strike at `origin`, `now`: `size` about 0.5 to 1, `down` the meteor's travel over the
+    /// sea as a unit vector east and north.
+    pub fn start(&mut self, origin: Point, now: f64, size: f32, down: [f32; 2]) {
+        let slot = self
+            .sheets
+            .iter()
+            .position(|s| !s.active)
+            .unwrap_or_else(|| {
+                (0..MAX_SHEETS)
+                    .min_by(|&a, &b| self.sheets[a].time.total_cmp(&self.sheets[b].time))
+                    .unwrap_or(0)
+            });
+        self.sheets[slot] = Sheet {
+            active: true,
+            origin,
+            time: now,
+            size,
+            down,
+            ..Sheet::default()
+        };
+        // Flash steam: a burst of puffs off the hot water.
+        for _ in 0..STEAM_BURST {
+            self.puff(origin, size);
+        }
+    }
+
+    fn puff(&mut self, origin: Point, size: f32) {
+        let rng = &mut self.rng;
+        let Some(p) = self.puffs.iter_mut().find(|p| !p.alive) else {
+            return;
+        };
+        *p = Puff {
+            alive: true,
+            pos: origin.offset([
+                rng.range(-10.0, 10.0) * size,
+                rng.range(4.0, 20.0) * size,
+                rng.range(-10.0, 10.0) * size,
+            ]),
+            vel: [
+                rng.range(-6.0, 6.0),
+                rng.range(8.0, 22.0) * size,
+                rng.range(-6.0, 6.0),
+            ],
+            radius: rng.range(8.0, 14.0) * size,
+            age: 0.0,
+            life: rng.range(STEAM_LIFE.0, STEAM_LIFE.1),
+        };
+    }
+
+    /// Advances every splash from `now` by `dt`, with the eye at `eye`.
+    pub fn step(&mut self, now: f64, dt: f32, eye: Point) {
+        self.eye = eye;
+        for s in 0..MAX_SHEETS {
+            if self.sheets[s].active {
+                self.step_sheet(s, now, dt);
+            }
+        }
+        self.move_drops(dt, eye);
+        for p in &mut self.puffs {
+            if !p.alive {
+                continue;
+            }
+            p.age += dt;
+            if p.age >= p.life {
+                p.alive = false;
+                continue;
+            }
+            // Buoyant while hot, then carried by the wind as it spreads.
+            p.vel[1] += 3.0 * (1.0 - p.age / p.life) * dt;
+            for (v, w) in p.vel.iter_mut().zip(WIND) {
+                *v += (w - *v) * 0.4 * dt;
+            }
+            p.radius += STEAM_GROWTH * dt;
+            p.pos = p.pos.offset(p.vel.map(|v| v * dt));
+        }
+        for s in &mut self.splats {
+            if s.alive {
+                s.age += dt;
+                s.alive = s.age < SPLAT_LIFE;
+            }
+        }
+    }
+
+    fn step_sheet(&mut self, s: usize, now: f64, dt: f32) {
+        let Self {
+            rng,
+            drops,
+            cursor,
+            sheets,
+            ..
+        } = self;
+        let sheet = &mut sheets[s];
+        let age = (now - sheet.time) as f32;
+        if age > SHEET_LIFE {
+            sheet.active = false;
+            return;
+        }
+        let size = sheet.size;
+        // Launch the crown's rows as their time comes.
+        while sheet.launched < ROWS && age >= sheet.launched as f32 * ROW_GAP {
+            let j = sheet.launched;
+            let radius = RIM_RADIUS * size;
+            let chord = 2.0 * radius * (std::f32::consts::PI / RIM as f32).sin();
+            let angle = CROWN_ANGLE - 0.04 * j as f32;
+            let (sin_up, cos_up) = angle.sin_cos();
+            for i in 0..RIM {
+                let (st, ct) = (i as f32 * std::f32::consts::TAU / RIM as f32).sin_cos();
+                let downrange = st * sheet.down[0] + ct * sheet.down[1];
+                let speed = CROWN_SPEED
+                    * size
+                    * (1.0 - 0.1 * j as f32)
+                    * (1.0 + CROWN_BIAS * downrange)
+                    * rng.range(0.92, 1.08);
+                sheet.nodes[j][i] = Node {
+                    alive: true,
+                    pos: sheet.origin.offset([st * radius, 0.5, ct * radius]),
+                    vel: [st * cos_up * speed, sin_up * speed, ct * cos_up * speed],
+                    linked: true,
+                    rest: chord,
+                    limit: chord * BREAK_STRETCH * rng.range(0.7, 1.3),
+                };
+            }
+            sheet.launched += 1;
+        }
+        // The jet, as the cavity collapses: fastest first, so its tip leads.
+        if (JET.0..JET.1).contains(&age) {
+            sheet.jet_owed += JET_RATE * size * dt;
+            let through = (age - JET.0) / (JET.1 - JET.0);
+            while sheet.jet_owed >= 1.0 {
+                sheet.jet_owed -= 1.0;
+                let speed = JET_SPEED * size * (1.0 - 0.5 * through) * rng.range(0.7, 1.0);
+                let r = radius(rng, 1.6, size);
+                emit(
+                    drops,
+                    cursor,
+                    Drop {
+                        bit: if rng.unit() < 0.4 {
+                            Bit::Ligament
+                        } else {
+                            Bit::Drop
+                        },
+                        pos: sheet.origin.offset([
+                            rng.range(-3.0, 3.0) * size,
+                            0.0,
+                            rng.range(-3.0, 3.0) * size,
+                        ]),
+                        vel: [rng.range(-4.0, 4.0), speed, rng.range(-4.0, 4.0)],
+                        r,
+                        age: 0.0,
+                    },
+                );
+            }
+        }
+        // Nodes fly as big slabs of water, with little drag.
+        for row in sheet.nodes.iter_mut().take(sheet.launched) {
+            for node in row.iter_mut().filter(|n| n.alive) {
+                let speed = norm(node.vel);
+                let k = DRAG * speed;
+                node.vel = node.vel.map(|v| v / (1.0 + k * dt));
+                node.vel[1] -= GRAVITY * dt;
+                node.pos = node.pos.offset(node.vel.map(|v| v * dt));
+                if node.pos.y < 0.0 && node.vel[1] < 0.0 {
+                    node.alive = false;
+                    emit(
+                        drops,
+                        cursor,
+                        Drop {
+                            bit: Bit::Foam,
+                            pos: Point { y: 0.0, ..node.pos },
+                            ..Drop::default()
+                        },
+                    );
+                    // A slab falling back throws up a little spray of its own.
+                    for _ in 0..3 {
+                        emit(
+                            drops,
+                            cursor,
+                            Drop {
+                                bit: Bit::Drop,
+                                pos: Point { y: 0.1, ..node.pos },
+                                vel: [
+                                    rng.range(-4.0, 4.0),
+                                    rng.range(3.0, 9.0),
+                                    rng.range(-4.0, 4.0),
+                                ],
+                                r: radius(rng, DROP_SKEW, 0.3),
+                                age: 0.0,
+                            },
+                        );
+                    }
+                }
+            }
+            // Stretched links tear: a ligament and a spray of drops along them.
+            for i in 0..RIM {
+                let next = (i + 1) % RIM;
+                let (a, b) = (row[i], row[next]);
+                if !a.alive || !a.linked {
+                    continue;
+                }
+                let length = norm(sub(b.pos, a.pos));
+                if !b.alive || length <= a.limit {
+                    if !b.alive {
+                        row[i].linked = false;
+                    }
+                    continue;
+                }
+                row[i].linked = false;
+                let mid = a.pos.lerp(b.pos, 0.5);
+                let vel: [f32; 3] = std::array::from_fn(|c| (a.vel[c] + b.vel[c]) * 0.5);
+                emit(
+                    drops,
+                    cursor,
+                    Drop {
+                        bit: Bit::Ligament,
+                        pos: mid,
+                        vel,
+                        r: 0.12 * size,
+                        age: 0.0,
+                    },
+                );
+                for _ in 0..DROPS_PER_TEAR {
+                    let t = rng.unit();
+                    emit(
+                        drops,
+                        cursor,
+                        Drop {
+                            bit: Bit::Drop,
+                            pos: a.pos.lerp(b.pos, t),
+                            vel: std::array::from_fn(|c| {
+                                a.vel[c] + (b.vel[c] - a.vel[c]) * t + rng.range(-3.0, 3.0)
+                            }),
+                            r: radius(rng, DROP_SKEW, size),
+                            age: 0.0,
+                        },
+                    );
+                }
+            }
+            // A node with no sheet either side is a blob now.
+            for i in 0..RIM {
+                let prev = (i + RIM - 1) % RIM;
+                let node = row[i];
+                if node.alive && !node.linked && !row[prev].linked {
+                    row[i].alive = false;
+                    emit(
+                        drops,
+                        cursor,
+                        Drop {
+                            bit: Bit::Drop,
+                            pos: node.pos,
+                            vel: node.vel,
+                            r: rng.range(0.15, 0.5) * size,
+                            age: 0.0,
+                        },
+                    );
+                }
+            }
+        }
+        // Steam keeps coming off the hot water for a few seconds.
+        if age < 3.0 && sheet.steam_made < MAX_PUFFS - STEAM_BURST {
+            sheet.steam_owed += STEAM_RATE * dt;
+        }
+        let origin = sheet.origin;
+        let mut owed = 0;
+        while sheet.steam_owed >= 1.0 {
+            sheet.steam_owed -= 1.0;
+            sheet.steam_made += 1;
+            owed += 1;
+        }
+        for _ in 0..owed {
+            self.puff(origin, size);
+        }
+    }
+
+    fn move_drops(&mut self, dt: f32, eye: Point) {
+        let Self {
+            drops,
+            splats,
+            reached,
+            rng,
+            ..
+        } = self;
+        for drop in drops.iter_mut() {
+            match drop.bit {
+                Bit::Dead => continue,
+                Bit::Foam => {
+                    drop.age += dt;
+                    if drop.age >= FOAM_LIFE {
+                        drop.bit = Bit::Dead;
+                    }
+                    continue;
+                }
+                Bit::Ligament | Bit::Drop => {}
+            }
+            drop.age += dt;
+            if drop.bit == Bit::Ligament && drop.age >= LIGAMENT_LIFE {
+                drop.bit = Bit::Drop;
+                drop.r = radius(rng, 1.5, drop.r / 0.12);
+            }
+            // Drag on the air's motion past the drop, implicit so fine spray stays stable.
+            let rel = [drop.vel[0] - WIND[0], drop.vel[1], drop.vel[2] - WIND[2]];
+            let k = DRAG * norm(rel) / drop.r.max(1e-3);
+            drop.vel = std::array::from_fn(|c| WIND[c] + rel[c] / (1.0 + k * dt));
+            drop.vel[1] -= GRAVITY * dt;
+            drop.pos = drop.pos.offset(drop.vel.map(|v| v * dt));
+            let off = sub(drop.pos, eye);
+            if (off[0] * off[0] + off[2] * off[2]).sqrt() < SHIP_REACH
+                && drop.pos.y < SHIP_TOP
+                && drop.pos.y > -1.0
+            {
+                // It reaches the ship: on the eye's glass, seen from where it came.
+                *reached += 1;
+                drop.bit = Bit::Dead;
+                if drop.r > 0.01
+                    && let Some(s) = splats.iter_mut().find(|s| !s.alive)
+                {
+                    let speed = norm(drop.vel).max(1e-3);
+                    *s = Splat {
+                        alive: true,
+                        dir: drop.vel.map(|v| -v / speed),
+                        age: 0.0,
+                        size: (drop.r / 0.2).clamp(0.4, 1.5),
+                    };
+                }
+                continue;
+            }
+            if drop.pos.y < 0.0 && drop.vel[1] < 0.0 {
+                // Back in the sea: a bigger drop leaves a fleck of foam.
+                if drop.r > 0.02 {
+                    *drop = Drop {
+                        bit: Bit::Foam,
+                        pos: Point { y: 0.0, ..drop.pos },
+                        ..Drop::default()
+                    };
+                } else {
+                    drop.bit = Bit::Dead;
+                }
+            }
+        }
+    }
+
+    /// Adds this frame's splash items to `out` through `push`, placed by `place`.
+    pub fn draw_list(
+        &self,
+        time: f64,
+        colours: &Palette,
+        scale: f32,
+        place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
+        out: &mut Vec<Draw>,
+        push: &impl Fn(&mut Vec<Draw>, Draw),
+    ) {
+        let focal = FOCAL_1080 * scale;
+        for sheet in self.sheets.iter().filter(|s| s.active) {
+            let age = (time - sheet.time) as f32;
+            // Whitewater at ground zero, spreading then fading.
+            if age < WHITEWATER_LIFE
+                && let Some(c) = place(sheet.origin)
+            {
+                let fade = 1.0 - age / WHITEWATER_LIFE;
+                let alpha = 0.16 * fade * fade * (age / 0.5).min(1.0);
+                let reach = 34.0 * sheet.size * (age / 3.0).min(1.0) + 4.0;
+                let rim = |k: usize| {
+                    let theta = k as f32 * std::f32::consts::TAU / 16.0;
+                    let (s, co) = theta.sin_cos();
+                    let r = reach * (1.0 + 0.22 * (3.0 * theta + sheet.time as f32).sin());
+                    place(sheet.origin.offset([s * r, 0.0, co * r]))
+                };
+                let mut last = rim(0);
+                for k in 1..=16 {
+                    let next = rim(k);
+                    if let (Some(a), Some(b)) = (last, next) {
+                        push(
+                            out,
+                            Draw::Tri {
+                                points: [(c.0, c.1), (a.0, a.1), (b.0, b.1)],
+                                colour: colours.foam,
+                                alpha,
+                                depth: c.2,
+                            },
+                        );
+                    }
+                    last = next;
+                }
+            }
+            // The crown sheet: translucent quads between rows, lines along the rim.
+            let mut placed = [[None; RIM]; ROWS];
+            for (j, row) in sheet.nodes.iter().enumerate().take(sheet.launched) {
+                for (i, node) in row.iter().enumerate() {
+                    if node.alive {
+                        placed[j][i] = place(node.pos);
+                    }
+                }
+            }
+            for j in 0..sheet.launched {
+                for i in 0..RIM {
+                    let next = (i + 1) % RIM;
+                    let node = sheet.nodes[j][i];
+                    if !node.alive || !node.linked {
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (placed[j][i], placed[j][next]) else {
+                        continue;
+                    };
+                    // Thinner as it stretches.
+                    let length = norm(sub(sheet.nodes[j][next].pos, node.pos));
+                    let thin = (node.rest * 1.5 / length.max(1e-3)).clamp(0.15, 1.0);
+                    let edge = if j == 0 { 0.9 } else { 0.45 };
+                    push(
+                        out,
+                        Draw::Line(
+                            super::vector::End {
+                                x: a.0,
+                                y: a.1,
+                                depth: a.2,
+                                colour: colours.water.map(|c| c * edge * thin),
+                            },
+                            super::vector::End {
+                                x: b.0,
+                                y: b.1,
+                                depth: b.2,
+                                colour: colours.water.map(|c| c * edge * thin),
+                            },
+                        ),
+                    );
+                    if j + 1 < sheet.launched
+                        && sheet.nodes[j + 1][i].linked
+                        && let (Some(c), Some(d)) = (placed[j + 1][next], placed[j + 1][i])
+                    {
+                        let alpha = 0.22 * thin;
+                        let depth = (a.2 + b.2 + c.2 + d.2) * 0.25;
+                        for points in [
+                            [(a.0, a.1), (b.0, b.1), (c.0, c.1)],
+                            [(a.0, a.1), (c.0, c.1), (d.0, d.1)],
+                        ] {
+                            push(
+                                out,
+                                Draw::Tri {
+                                    points,
+                                    colour: colours.water,
+                                    alpha,
+                                    depth,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Steam: soft puffs, warm at first, cooling to the mood's grey.
+        for p in self.puffs.iter().filter(|p| p.alive) {
+            let (Some(c), Some(top)) = (place(p.pos), place(p.pos.offset([0.0, p.radius, 0.0])))
+            else {
+                continue;
+            };
+            let radius = (c.1 - top.1).abs().min(48.0 * scale);
+            if radius < 1.0 {
+                continue;
+            }
+            let warm = (1.0 - p.age / 2.5).clamp(0.0, 1.0);
+            let colour: [f32; 3] = std::array::from_fn(|i| {
+                colours.steam_cool[i] + (colours.steam_warm[i] - colours.steam_cool[i]) * warm
+            });
+            let left = 1.0 - p.age / p.life;
+            push(
+                out,
+                Draw::Puff {
+                    x: c.0,
+                    y: c.1,
+                    radius,
+                    colour,
+                    alpha: 0.22 * left * (p.age / 0.3).min(1.0),
+                    depth: c.2,
+                },
+            );
+        }
+        // Drops: chunky squares by size class, streaks where they move fast on screen.
+        for drop in self.drops.iter().filter(|d| d.bit != Bit::Dead) {
+            let Some(p) = place(drop.pos) else {
+                continue;
+            };
+            match drop.bit {
+                Bit::Foam => {
+                    push(
+                        out,
+                        Draw::Square {
+                            x: p.0,
+                            y: p.1,
+                            size: 1.5 * scale.max(1.0),
+                            colour: colours.foam,
+                            alpha: 0.8 * (1.0 - drop.age / FOAM_LIFE),
+                            depth: p.2,
+                        },
+                    );
+                }
+                Bit::Ligament => {
+                    if let Some(q) = place(drop.pos.offset(drop.vel.map(|v| v * -0.06))) {
+                        push(
+                            out,
+                            Draw::Line(
+                                super::vector::End {
+                                    x: q.0,
+                                    y: q.1,
+                                    depth: q.2,
+                                    colour: colours.water.map(|c| c * 0.4),
+                                },
+                                super::vector::End {
+                                    x: p.0,
+                                    y: p.1,
+                                    depth: p.2,
+                                    colour: colours.water,
+                                },
+                            ),
+                        );
+                    }
+                }
+                Bit::Drop => {
+                    let class = if drop.r > 0.15 {
+                        3.0
+                    } else if drop.r > 0.05 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let seen = 2.0 * drop.r * focal / p.2.max(1.0) * 1.2;
+                    let size = (class * scale.max(1.0)).max(seen).min(24.0 * scale);
+                    // Close by, a drop smears into a streak along its flight.
+                    if p.2 < 150.0
+                        && let Some(q) = place(drop.pos.offset(drop.vel.map(|v| v * -0.04)))
+                    {
+                        let (dx, dy) = (p.0 - q.0, p.1 - q.1);
+                        if dx * dx + dy * dy > size * size {
+                            push(
+                                out,
+                                Draw::Line(
+                                    super::vector::End {
+                                        x: q.0,
+                                        y: q.1,
+                                        depth: q.2,
+                                        colour: colours.water.map(|c| c * 0.3),
+                                    },
+                                    super::vector::End {
+                                        x: p.0,
+                                        y: p.1,
+                                        depth: p.2,
+                                        colour: colours.foam,
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                    push(
+                        out,
+                        Draw::Square {
+                            x: p.0,
+                            y: p.1,
+                            size,
+                            colour: colours.water,
+                            alpha: 0.75,
+                            depth: p.2,
+                        },
+                    );
+                }
+                Bit::Dead => {}
+            }
+        }
+        // Drops on the eye's glass: a soft blob that comes and fades, never a strobe.
+        for s in self.splats.iter().filter(|s| s.alive) {
+            let at = self.eye.offset(s.dir.map(|d| d * 8.0));
+            let Some(p) = place(at) else {
+                continue;
+            };
+            let rise = (s.age / SPLAT_RISE).min(1.0);
+            let fall = ((s.age - SPLAT_RISE) / (SPLAT_LIFE - SPLAT_RISE)).clamp(0.0, 1.0);
+            push(
+                out,
+                Draw::Puff {
+                    x: p.0,
+                    y: p.1,
+                    radius: 46.0 * scale * s.size,
+                    colour: colours.foam,
+                    alpha: 0.3 * rise * rise * (3.0 - 2.0 * rise) * (1.0 - fall) * (1.0 - fall),
+                    depth: 1.0,
+                },
+            );
+        }
+    }
+
+    /// The tallest live jet drop's height, metres: for tests.
+    pub fn jet_top(&self) -> f32 {
+        self.drops
+            .iter()
+            .filter(|d| d.bit != Bit::Dead && d.bit != Bit::Foam)
+            .map(|d| d.pos.y)
+            .fold(0.0, f32::max)
+    }
+
+    /// Live sheet nodes, and intact links: for tests.
+    pub fn sheet(&self) -> (usize, usize) {
+        self.sheets
+            .iter()
+            .filter(|s| s.active)
+            .flat_map(|s| s.nodes.iter().take(s.launched).flatten())
+            .fold((0, 0), |(n, l), node| {
+                (
+                    n + usize::from(node.alive),
+                    l + usize::from(node.alive && node.linked),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One strike `distance` metres from an eye 30 m up, its meteor having come in along
+    /// `down` towards the eye's side: how many drops reach the ship over 20 s.
+    fn reached(distance: f64, size: f32, seed: u64) -> u32 {
+        let mut splashes = Splashes::new(seed);
+        let eye = Point {
+            x: 0.0,
+            y: 30.0,
+            z: 0.0,
+        };
+        // Coming in 20 degrees off the line to the eye.
+        let (s, c) = (200.0f32.to_radians().sin(), 200.0f32.to_radians().cos());
+        splashes.start(
+            Point {
+                x: 0.0,
+                y: 0.0,
+                z: distance,
+            },
+            0.0,
+            size,
+            [s, c],
+        );
+        let dt = 1.0 / 120.0;
+        for i in 0..2400 {
+            splashes.step(i as f64 * f64::from(dt), dt, eye);
+        }
+        splashes.reached
+    }
+
+    #[test]
+    fn drops_reach_the_ship_from_a_close_strike_and_never_from_a_far_one() {
+        let near: Vec<u32> = (1..=6).map(|seed| reached(300.0, 1.0, seed)).collect();
+        let far: Vec<u32> = (1..=6).map(|seed| reached(900.0, 1.0, seed)).collect();
+        eprintln!("REACH near {near:?} far {far:?}");
+        assert!(near.iter().all(|&n| n > 0), "300 m: {near:?}");
+        assert!(far.iter().all(|&n| n == 0), "900 m: {far:?}");
+    }
+
+    /// Live drops, sheet nodes and links, and the tallest drop over a strike's first seconds.
+    #[test]
+    #[ignore]
+    fn splash_census() {
+        let mut splashes = Splashes::new(3);
+        splashes.start(Point::default(), 0.0, 1.0, [0.0, -1.0]);
+        let dt = 1.0 / 120.0;
+        for i in 0..1200 {
+            splashes.step(f64::from(i as f32 * dt), dt, Point::default());
+            if i % 30 == 29 {
+                let (nodes, links) = splashes.sheet();
+                eprintln!(
+                    "SPLASH t={:.2} live={} nodes={nodes} links={links} top={:.0}",
+                    (i + 1) as f32 * dt,
+                    splashes.live(),
+                    splashes.jet_top()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sheet_tears_into_drops_and_the_jet_rises_after_it() {
+        let mut splashes = Splashes::new(3);
+        let eye = Point::default();
+        splashes.start(Point::default(), 0.0, 1.0, [0.0, -1.0]);
+        let dt = 1.0 / 120.0;
+        let at = |until: f64, splashes: &mut Splashes, t: &mut f64| {
+            while *t < until {
+                splashes.step(*t, dt, eye);
+                *t += f64::from(dt);
+            }
+        };
+        let mut t = 0.0;
+        at(0.3, &mut splashes, &mut t);
+        let (nodes, links) = splashes.sheet();
+        assert!(nodes >= RIM && links >= RIM, "{nodes} nodes {links} links");
+        at(1.4, &mut splashes, &mut t);
+        let (nodes, links) = splashes.sheet();
+        let early = splashes.live();
+        // Every row has launched by now; a quarter of the sheet's links at least have torn.
+        assert!(
+            links * 4 < ROWS * RIM * 3,
+            "little tore: {links} links, {nodes} nodes"
+        );
+        assert!(early > 200, "{early} drops");
+        at(3.0, &mut splashes, &mut t);
+        let top = splashes.jet_top();
+        assert!(top > 60.0, "jet top {top}");
+        assert!(splashes.live() <= MAX_DROPS);
+    }
+}

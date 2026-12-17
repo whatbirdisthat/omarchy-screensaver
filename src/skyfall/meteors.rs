@@ -5,19 +5,21 @@
 //! in fixed pools, and drawn each frame from a list of lines, squares and glows.
 
 use super::{
+    camera::wrap_angle,
     mood::Mood,
     noise::Rng,
     palette::{hex, luma},
     ship,
+    splash::{self, Splashes},
     terrain::{self, Terrain},
     vector::{Band, End, line},
 };
 
 pub const MAX_EVENTS: usize = 24;
 pub const MAX_PARTICLES: usize = 1024;
-pub const MAX_RINGS: usize = 4;
+pub const MAX_RINGS: usize = 8;
 /// Draw items a frame can hold; more are dropped.
-pub const MAX_DRAW: usize = 3072;
+pub const MAX_DRAW: usize = 6144;
 
 /// The radiant: where the shower's meteors seem to come from, as a world direction.
 const RADIANT_AZIMUTH: f32 = -0.7;
@@ -26,7 +28,7 @@ const RADIANT_ELEVATION: f32 = 1.05;
 /// every 1-2 min, airbursts now and then.
 const BURN_GAP: (f32, f32) = (4.0, 16.0);
 const IMPACT_GAP: (f32, f32) = (20.0, 40.0);
-const OCEAN_GAP: (f32, f32) = (60.0, 120.0);
+const OCEAN_GAP: (f32, f32) = (50.0, 85.0);
 const AIR_GAP: (f32, f32) = (50.0, 100.0);
 /// The first minutes show every kind: (time, kind).
 const FIRST_CYCLE: [(f64, Kind); 4] = [
@@ -48,7 +50,7 @@ const RING_SPEED: f32 = 15.0;
 const RING_WAVELENGTH: f32 = 150.0;
 const RING_TRAIN: f32 = 450.0;
 const RING_LIFE: f32 = 110.0;
-pub const RING_PEAK: f32 = 7.0;
+pub const RING_PEAK: f32 = 9.0;
 /// A ring crest this high, in metres, lights the sea's lines as fully as the shockwave does.
 pub const RING_GLOW_HEIGHT: f32 = 2.5;
 const GRAVITY: f32 = 9.8;
@@ -57,6 +59,29 @@ const RING_CRESTS: usize = 3;
 const RING_SEGMENTS: usize = 72;
 /// A scheduled impact that found nowhere to land tries again this much later, in seconds.
 const RETRY: f64 = 0.5;
+/// An ocean meteor comes in low over the open sea, never over the mountains: seen from the
+/// eye, it strikes on a bearing in `OCEAN_SECTOR` off the course to starboard (radians), at
+/// `OCEAN_RANGE` metres, coming from a bearing nearer the course, from `ENTRY_DISTANCE` metres
+/// out along a flight path `PATH_ANGLE` over the sea. It shows `APPROACH` seconds before it
+/// strikes, slowing as it nears the water.
+const OCEAN_SECTOR: (f32, f32) = (0.26, 0.7);
+/// Development hooks may ask for any bearing; it is held to this, still clear of the land.
+const HOOK_SECTOR: (f32, f32) = (0.05, 2.1);
+const OCEAN_RANGE: (f32, f32) = (300.0, 900.0);
+const ENTRY_GAP: (f32, f32) = (0.07, 0.5);
+const ENTRY_DISTANCE: f32 = 25_000.0;
+const PATH_ANGLE: (f32, f32) = (0.14, 0.35);
+pub const APPROACH: f64 = 11.0;
+/// How much of its speed an ocean meteor loses over its approach.
+const SLOWING: f32 = 0.75;
+/// The eye stays on an ocean strike this long after it, in seconds, aiming `TRACK_LEAD`
+/// seconds ahead of the meteor on the way in, then this high over the splash (m).
+const OCEAN_HOLD: f64 = 15.0;
+const TRACK_LEAD: f64 = 1.2;
+const SPLASH_SIGHT: f32 = 50.0;
+/// The displaced water's upswell, as the cavity collapses, sends a second ring this long after
+/// the first, at this share of its height.
+const UPSWELL: (f64, f32) = (1.8, 0.6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -92,6 +117,16 @@ impl Kind {
             Self::Ocean => 12.0,
         }
     }
+
+    /// How long before its strike an event of this kind shows, in seconds.
+    fn lead(self) -> f64 {
+        match self {
+            Self::BurnUp => 0.8,
+            Self::Airburst => 1.6,
+            Self::Mountain | Self::Prairie => 1.3,
+            Self::Ocean => APPROACH,
+        }
+    }
 }
 
 /// A world point: metres east (x) and north (z) in full precision, and up (y).
@@ -103,7 +138,7 @@ pub struct Point {
 }
 
 impl Point {
-    fn lerp(self, other: Self, t: f32) -> Self {
+    pub fn lerp(self, other: Self, t: f32) -> Self {
         let t64 = f64::from(t);
         Self {
             x: self.x + (other.x - self.x) * t64,
@@ -112,7 +147,7 @@ impl Point {
         }
     }
 
-    fn offset(self, d: [f32; 3]) -> Self {
+    pub fn offset(self, d: [f32; 3]) -> Self {
         Self {
             x: self.x + f64::from(d[0]),
             y: self.y + d[1],
@@ -133,6 +168,35 @@ pub struct Event {
     /// Brightness and heft, about 0.5 to 1.
     pub size: f32,
     struck: bool,
+}
+
+impl Event {
+    /// How far along its path the meteor is at `time`, 0 to 1: steady for most, slowing over
+    /// the sea for an ocean strike.
+    pub fn progress(&self, time: f64) -> f32 {
+        let span = (self.strike - self.start) as f32;
+        let t = ((time - self.start) as f32 / span.max(1e-3)).clamp(0.0, 1.0);
+        if self.kind == Kind::Ocean {
+            (t - SLOWING * t * t / 2.0) / (1.0 - SLOWING / 2.0)
+        } else {
+            t
+        }
+    }
+
+    /// Where the meteor's head is at `time`.
+    pub fn head(&self, time: f64) -> Point {
+        self.from.lerp(self.to, self.progress(time))
+    }
+
+    /// Its travel over the ground, a unit vector east and north.
+    pub fn down(&self) -> [f32; 2] {
+        let (dx, dz) = (
+            (self.to.x - self.from.x) as f32,
+            (self.to.z - self.from.z) as f32,
+        );
+        let run = dx.hypot(dz).max(1e-3);
+        [dx / run, dz / run]
+    }
 }
 
 /// A ring wave spreading from an ocean impact.
@@ -168,6 +232,31 @@ pub fn ring_height(ring: &Ring, x: f64, z: f64, time: f64) -> f32 {
         * (behind * std::f32::consts::TAU / RING_WAVELENGTH).sin()
 }
 
+/// A ring's height at (x, z) at `time`, and its slope east and north: the crest train's
+/// derivative across the radius, which dominates the slow envelope's.
+pub fn ring_slope(ring: &Ring, x: f64, z: f64, time: f64) -> (f32, f32, f32) {
+    let age = (time - ring.time) as f32;
+    if !(0.0..RING_LIFE).contains(&age) {
+        return (0.0, 0.0, 0.0);
+    }
+    let (dx, dz) = ((x - ring.x) as f32, (z - ring.z) as f32);
+    let r = (dx * dx + dz * dz).sqrt();
+    let behind = RING_SPEED * age - r;
+    if !(0.0..RING_TRAIN).contains(&behind) {
+        return (0.0, 0.0, 0.0);
+    }
+    let envelope = (behind / RING_WAVELENGTH).min(1.0) * (1.0 - behind / RING_TRAIN);
+    let spread = 600.0 / (600.0 + r);
+    let fade = 1.0 - age / RING_LIFE;
+    let k = std::f32::consts::TAU / RING_WAVELENGTH;
+    let (sin, cos) = (behind * k).sin_cos();
+    let a = ring.amplitude * envelope * spread * fade;
+    // Height falls behind the front's travel: d(behind)/dr = -1.
+    let dr = -a * k * cos;
+    let inv = 1.0 / r.max(1.0);
+    (a * sin, dr * dx * inv, dr * dz * inv)
+}
+
 /// What a particle is: how it moves and looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Part {
@@ -179,10 +268,6 @@ enum Part {
     Dust,
     /// A fragment of an airburst, streaking.
     Spark,
-    /// Water thrown up.
-    Splash,
-    /// Steam, rising slowly and fading.
-    Steam,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -196,7 +281,7 @@ struct Particle {
     size: f32,
 }
 
-/// An event a development hook asked for: kind, place (azimuth, distance), and when to start.
+/// An event a development hook asked for: kind, place (azimuth, distance), and when it strikes.
 type Pending = (Kind, Option<(f32, f32)>, f64);
 
 /// The shower: its schedule, its events, their particles and the ocean's rings.
@@ -217,8 +302,13 @@ pub struct Shower {
     pub strikes: [Option<(Kind, Point)>; 4],
     /// The eye's next look, for the scene: azimuth, elevation, until.
     pub look: Option<(f32, f32, f64)>,
-    /// Events asked for by a development hook: kind, place, and when to start.
+    /// Events asked for by a development hook: kind, place, and when they strike.
     pending: [Option<Pending>; 16],
+    /// Ocean strikes' splashes.
+    pub splash: Splashes,
+    /// Whether the rings are drawn: `SKYFALL_RINGS=0` leaves them off the picture (the ship
+    /// still rides them), to measure what they show.
+    pub rings_drawn: bool,
 }
 
 /// The unit vector towards the radiant.
@@ -273,6 +363,8 @@ impl Shower {
             strikes: [None; 4],
             look: None,
             pending: [None; 16],
+            splash: Splashes::new(seed),
+            rings_drawn: std::env::var_os("SKYFALL_RINGS").is_none_or(|v| v != "0"),
         }
     }
 
@@ -290,11 +382,11 @@ impl Shower {
             self.schedule(now, terrain, heave);
         }
         for slot in 0..self.pending.len() {
-            if let Some((kind, place, due)) = self.pending[slot]
-                && now >= due
+            if let Some((kind, place, strike)) = self.pending[slot]
+                && now >= strike - kind.lead()
             {
                 self.pending[slot] = None;
-                self.spawn(kind, now, place, terrain, heave);
+                self.spawn_at(kind, now, place, Some(strike), terrain, heave);
             }
         }
         // Strikes.
@@ -322,7 +414,27 @@ impl Shower {
                 *ring = None;
             }
         }
+        // The eye tracks an ocean meteor down to the water, then holds on the splash.
+        let at = eye(now, heave);
+        for event in self.events.iter().flatten() {
+            // The eye's spring lags by a second or two, so it aims that far ahead, and settles
+            // on the splash column over the strike.
+            if event.kind == Kind::Ocean && now < event.strike {
+                let ahead = event.head(now + TRACK_LEAD);
+                let ahead = if now + TRACK_LEAD >= event.strike {
+                    Point {
+                        y: SPLASH_SIGHT,
+                        ..ahead
+                    }
+                } else {
+                    ahead
+                };
+                let (azimuth, elevation) = direction(at, ahead);
+                self.look = Some((azimuth, elevation.max(-0.1), event.strike + OCEAN_HOLD));
+            }
+        }
         self.move_particles(dt as f32);
+        self.splash.step(now, dt as f32, at);
     }
 
     fn schedule(&mut self, now: f64, terrain: &Terrain, heave: f32) {
@@ -344,8 +456,15 @@ impl Shower {
             self.spawn(Kind::Airburst, now, None, terrain, heave);
             self.next_air = now + f64::from(self.rng.range(AIR_GAP.0, AIR_GAP.1));
         }
-        if now >= self.next_impact {
-            let ocean = now >= self.next_ocean;
+        // An ocean meteor shows long before it strikes, so it sets off early to strike on the
+        // impact's beat, as a ground strike spawned then would.
+        let ocean = self.next_impact >= self.next_ocean;
+        let early = if ocean {
+            APPROACH - Kind::Mountain.lead()
+        } else {
+            0.0
+        };
+        if now >= self.next_impact - early {
             let kind = if ocean {
                 Kind::Ocean
             } else if self.rng.unit() < 0.5 {
@@ -353,14 +472,17 @@ impl Shower {
             } else {
                 Kind::Prairie
             };
-            if self.spawn(kind, now, None, terrain, heave) {
-                self.next_impact = now + f64::from(self.rng.range(IMPACT_GAP.0, IMPACT_GAP.1));
+            let beat = self.next_impact.max(now - early);
+            let strike = ocean.then_some(beat + Kind::Mountain.lead());
+            if self.spawn_at(kind, now, None, strike, terrain, heave) {
+                let base = if ocean { beat } else { now };
+                self.next_impact = base + f64::from(self.rng.range(IMPACT_GAP.0, IMPACT_GAP.1));
                 if ocean {
-                    self.next_ocean = now + f64::from(self.rng.range(OCEAN_GAP.0, OCEAN_GAP.1));
+                    self.next_ocean = base + f64::from(self.rng.range(OCEAN_GAP.0, OCEAN_GAP.1));
                 }
             } else {
                 // Nowhere this time: try again in a moment, somewhere else.
-                self.next_impact = now + RETRY;
+                self.next_impact = now + early + RETRY;
             }
         }
     }
@@ -376,20 +498,38 @@ impl Shower {
         terrain: &Terrain,
         heave: f32,
     ) -> bool {
+        self.spawn_at(kind, now, place, None, terrain, heave)
+    }
+
+    /// As [`Shower::spawn`], striking at `strike` if asked: the event may then be under way
+    /// already.
+    fn spawn_at(
+        &mut self,
+        kind: Kind,
+        now: f64,
+        place: Option<(f32, f32)>,
+        strike: Option<f64>,
+        terrain: &Terrain,
+        heave: f32,
+    ) -> bool {
         let Some(slot) = self.events.iter().position(Option::is_none) else {
             return false;
         };
+        if kind == Kind::Ocean {
+            let strike = strike.unwrap_or(now + APPROACH);
+            let Some(event) = self.ocean(now, strike, place, terrain, heave) else {
+                return false;
+            };
+            self.events[slot] = Some(event);
+            // Nothing else takes the eye until the splash is over.
+            self.last_look = strike + OCEAN_HOLD - LOOK_GAP;
+            return true;
+        }
         let at = eye(now, heave);
         let rest = ship::rest_azimuth(now);
         let r = radiant();
         let mut rng = Rng::new(self.rng.next_u64());
-        // The sea opens towards the bow, away from the coast the eye rests on.
-        let spread = if kind == Kind::Ocean {
-            (0.1, 0.6)
-        } else {
-            (-0.55, 0.55)
-        };
-        let azimuth = rest + place.map_or_else(|| rng.range(spread.0, spread.1), |p| p.0);
+        let azimuth = rest + place.map_or_else(|| rng.range(-0.55, 0.55), |p| p.0);
         let (sa, ca) = azimuth.sin_cos();
         // A world point `distance` metres out along the azimuth, `height` up.
         let out = |distance: f32, height: f32| Point {
@@ -459,6 +599,14 @@ impl Shower {
                 }
             }
         };
+        let event = match strike {
+            Some(strike) => Event {
+                start: event.start + strike - event.strike,
+                strike,
+                ..event
+            },
+            None => event,
+        };
         self.events[slot] = Some(event);
         // The eye follows what deserves it: impacts, airbursts, big streaks overhead.
         let notable = match kind {
@@ -479,14 +627,69 @@ impl Shower {
     /// development hook, to show one event at a known moment.
     pub fn inject(&mut self, kind: Kind, place: Option<(f32, f32)>, strike: f64) {
         self.scheduled = false;
-        let lead = match kind {
-            Kind::BurnUp => 0.8,
-            Kind::Airburst => 1.6,
-            _ => 1.3,
-        };
         if let Some(slot) = self.pending.iter().position(Option::is_none) {
-            self.pending[slot] = Some((kind, place, strike - lead));
+            self.pending[slot] = Some((kind, place, strike));
         }
+    }
+
+    /// An ocean meteor striking at `strike`: a target on open sea ahead to starboard, and a
+    /// low path in from the open sea, its ground track clear of land.
+    fn ocean(
+        &mut self,
+        now: f64,
+        strike: f64,
+        place: Option<(f32, f32)>,
+        terrain: &Terrain,
+        heave: f32,
+    ) -> Option<Event> {
+        let start = strike - APPROACH;
+        let at = eye(now, heave);
+        let heading = terrain::ship_heading(now) as f32;
+        let mut rng = Rng::new(self.rng.next_u64());
+        let bearing = match place {
+            Some((azimuth, _)) => {
+                let off = wrap_angle(ship::rest_azimuth(now) + azimuth - heading);
+                off.clamp(HOOK_SECTOR.0, HOOK_SECTOR.1)
+            }
+            None => rng.range(OCEAN_SECTOR.0, OCEAN_SECTOR.1),
+        };
+        let (sa, ca) = (heading + bearing).sin_cos();
+        let target = match place {
+            Some((_, distance)) => Some(Point {
+                x: at.x + f64::from(sa * distance),
+                y: 0.0,
+                z: at.z + f64::from(ca * distance),
+            }),
+            None => find_target(Kind::Ocean, at, sa, ca, terrain, &mut rng),
+        }?;
+        let entry = (bearing - rng.range(ENTRY_GAP.0, ENTRY_GAP.1)).max(HOOK_SECTOR.0 * 0.6);
+        let (se, ce) = (heading + entry).sin_cos();
+        let mut from = Point {
+            x: at.x + f64::from(se * ENTRY_DISTANCE),
+            y: 0.0,
+            z: at.z + f64::from(ce * ENTRY_DISTANCE),
+        };
+        let run = (from.x - target.x).hypot(from.z - target.z) as f32;
+        let t = rng.unit();
+        let angle = PATH_ANGLE.0 + (PATH_ANGLE.1 - PATH_ANGLE.0) * t * t;
+        from.y = run * angle.tan();
+        // Its ground track stays over the sea.
+        let over_sea = (0..=12).all(|k| {
+            let p = from.lerp(target, k as f32 / 12.0);
+            terrain.ground_at(p.x, p.z)[1] == 0.0
+        });
+        if !over_sea {
+            return None;
+        }
+        Some(Event {
+            kind: Kind::Ocean,
+            start,
+            strike,
+            from,
+            to: target,
+            size: rng.range(0.8, 1.0),
+            struck: false,
+        })
     }
 
     /// An event lands or bursts: particles, and the scene's strikes.
@@ -565,52 +768,28 @@ impl Shower {
                 }
             }
             Kind::Ocean => {
-                for _ in 0..170 {
-                    let vel = [
-                        rng.range(-12.0, 12.0),
-                        rng.range(30.0, 95.0),
-                        rng.range(-12.0, 12.0),
-                    ];
-                    self.emit(
-                        Part::Splash,
-                        at,
-                        vel,
-                        rng.range(2.5, 5.0),
-                        rng.range(2.5, 4.0),
-                    );
-                }
-                for _ in 0..40 {
-                    let vel = [
-                        rng.range(-6.0, 6.0),
-                        rng.range(6.0, 20.0),
-                        rng.range(-6.0, 6.0),
-                    ];
-                    self.emit(
-                        Part::Steam,
-                        at,
-                        vel,
-                        rng.range(6.0, 11.0),
-                        rng.range(8.0, 14.0),
-                    );
-                }
-                let slot = self
-                    .rings
-                    .iter()
-                    .position(Option::is_none)
-                    .unwrap_or_else(|| {
-                        (0..MAX_RINGS)
-                            .min_by(|&a, &b| {
-                                let t = |i: usize| self.rings[i].map_or(f64::MAX, |r| r.time);
-                                t(a).total_cmp(&t(b))
-                            })
-                            .unwrap_or(0)
+                self.splash.start(at, now, event.size, event.down());
+                // The impact's ring, then the upswell's as the cavity collapses.
+                for (delay, share) in [(0.0, 1.0), UPSWELL] {
+                    let slot = self
+                        .rings
+                        .iter()
+                        .position(Option::is_none)
+                        .unwrap_or_else(|| {
+                            (0..MAX_RINGS)
+                                .min_by(|&a, &b| {
+                                    let t = |i: usize| self.rings[i].map_or(f64::MAX, |r| r.time);
+                                    t(a).total_cmp(&t(b))
+                                })
+                                .unwrap_or(0)
+                        });
+                    self.rings[slot] = Some(Ring {
+                        x: at.x,
+                        z: at.z,
+                        time: now + delay,
+                        amplitude: RING_PEAK * event.size * share,
                     });
-                self.rings[slot] = Some(Ring {
-                    x: at.x,
-                    z: at.z,
-                    time: now,
-                    amplitude: RING_PEAK * event.size,
-                });
+                }
             }
         }
     }
@@ -639,10 +818,9 @@ impl Shower {
                 continue;
             }
             let (gravity, drag) = match p.part {
-                Part::Debris | Part::Splash => (GRAVITY, 0.05),
+                Part::Debris => (GRAVITY, 0.05),
                 Part::Spark => (GRAVITY * 0.5, 0.6),
                 Part::Dust => (-1.0, 0.45),
-                Part::Steam => (-2.0, 0.3),
                 Part::Dead => (0.0, 0.0),
             };
             p.vel[1] -= gravity * dt;
@@ -650,7 +828,7 @@ impl Shower {
             p.vel = p.vel.map(|v| v * keep);
             p.pos = p.pos.offset(p.vel.map(|v| v * dt));
             // Rock and water stop at the ground or the sea.
-            if matches!(p.part, Part::Debris | Part::Splash) && p.pos.y < 0.0 && p.vel[1] < 0.0 {
+            if p.part == Part::Debris && p.pos.y < 0.0 && p.vel[1] < 0.0 {
                 p.part = Part::Dead;
             }
         }
@@ -689,10 +867,13 @@ impl Shower {
             hex(mood.dust),
             hex(mood.water),
         );
+        let eye_now = self.splash.eye();
         for event in self.events() {
             let t = (time - event.start) as f32;
             let span = (event.strike - event.start) as f32;
-            if t >= 0.0 && t < span {
+            if event.kind == Kind::Ocean && t >= 0.0 && t < span {
+                approach(event, time, eye_now, mood, scale, place, out, &push);
+            } else if t >= 0.0 && t < span {
                 // The streak: its head, and a trail behind.
                 let s = t / span;
                 let bright = match event.kind {
@@ -818,9 +999,17 @@ impl Shower {
                 }
             }
         }
-        // Ring crests: a circle per crest behind each front, lit by its height.
-        for ring in self.rings.iter().flatten() {
+        // Ring crests: a circle per crest behind each front, lit by its height, and warmed
+        // for a few seconds by the flash and the hot steam over the strike.
+        let rings: &[Option<Ring>] = if self.rings_drawn { &self.rings } else { &[] };
+        for ring in rings.iter().flatten() {
             let age = (time - ring.time) as f32;
+            if age < 0.0 {
+                continue;
+            }
+            let warm = (1.0 - age / 4.0).max(0.0);
+            let water: [f32; 3] =
+                std::array::from_fn(|i| water[i] + (ember[i] - water[i]) * 0.5 * warm * warm);
             let front = RING_SPEED * age;
             for crest in 0..RING_CRESTS {
                 // The first crest rides just behind a young front.
@@ -869,6 +1058,19 @@ impl Shower {
                 }
             }
         }
+        self.splash.draw_list(
+            time,
+            &splash::Palette {
+                water,
+                foam: water.map(|c| (c * 1.25).min(255.0)),
+                steam_warm: ember.map(|c| c * 0.8),
+                steam_cool: std::array::from_fn(|i| (water[i] + hex(mood.haze)[i]) * 0.5),
+            },
+            scale,
+            place,
+            out,
+            &push,
+        );
         for particle in &self.particles {
             if particle.part == Part::Dead {
                 continue;
@@ -884,8 +1086,6 @@ impl Shower {
                     (ember.map(|c| c * (0.35 + 0.65 * hot)), 0.9)
                 }
                 Part::Dust => (dust, 0.55 * left),
-                Part::Splash => (water, 0.6 * left),
-                Part::Steam => (water, 0.4 * left),
                 Part::Spark => (head, left),
                 Part::Dead => continue,
             };
@@ -929,6 +1129,160 @@ impl Shower {
     }
 }
 
+/// An ocean meteor on its way in: a faint point low over the sea that brightens and grows, its
+/// 8-bit head chunkier as it closes, its glow lighting a glint path on the water beneath it,
+/// and just before it strikes, the pressure wake its low pass drags across the sea.
+#[allow(clippy::too_many_arguments)]
+fn approach(
+    event: &Event,
+    time: f64,
+    eye: Point,
+    mood: &Mood,
+    scale: f32,
+    place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
+    out: &mut Vec<Draw>,
+    push: &impl Fn(&mut Vec<Draw>, Draw),
+) {
+    let (head, trail, water) = (
+        hex(mood.meteor_head),
+        hex(mood.meteor_trail),
+        hex(mood.water),
+    );
+    let s = event.progress(time);
+    let at = event.head(time);
+    let far = splash_distance(event.from, eye).max(1.0);
+    let close = (1.0 - splash_distance(at, eye) / far).clamp(0.0, 1.0);
+    let bright = (0.12 + 0.88 * close * close.sqrt()) * event.size;
+    let length = splash_distance(event.from, event.to).max(1.0);
+    let tail = event.from.lerp(event.to, (s - 2500.0 / length).max(0.0));
+    let Some(b) = place(at) else {
+        return;
+    };
+    if let Some(a) = place(tail) {
+        push(
+            out,
+            Draw::Line(
+                End {
+                    x: a.0,
+                    y: a.1,
+                    depth: a.2,
+                    colour: trail.map(|c| c * 0.05 * bright),
+                },
+                End {
+                    x: b.0,
+                    y: b.1,
+                    depth: b.2,
+                    colour: trail.map(|c| c * bright),
+                },
+            ),
+        );
+    }
+    // Whole pixels, two to eight across: chunkier as it closes.
+    let chunk = (2.0 + 6.0 * close * close) as u32 as f32 * scale.max(1.0);
+    push(
+        out,
+        Draw::Square {
+            x: b.0,
+            y: b.1,
+            size: chunk,
+            colour: head,
+            alpha: bright.min(1.0),
+            depth: b.2,
+        },
+    );
+    push(
+        out,
+        Draw::Glow {
+            x: b.0,
+            y: b.1,
+            core: (2.0 + 4.0 * close) * scale,
+            radius: (10.0 + 40.0 * close * close) * scale,
+            colour: head,
+            strength: (0.15 + 0.45 * close * close) * event.size,
+            depth: b.2,
+        },
+    );
+    // The glint path: its light caught by the waves between the horizon under it and its
+    // mirror image, as short level dashes that twinkle, the column widening towards the eye.
+    let low = (1.0 - at.y / 1500.0).clamp(0.0, 1.0);
+    let horizon = Point {
+        x: eye.x + (at.x - eye.x) * 3.0,
+        y: 0.0,
+        z: eye.z + (at.z - eye.z) * 3.0,
+    };
+    if low > 0.0
+        && let (Some(h), Some(m)) = (place(horizon), place(Point { y: -at.y, ..at }))
+    {
+        const DASHES: usize = 16;
+        for n in 0..DASHES {
+            let f = (n as f32 + 0.5) / DASHES as f32;
+            let down = f * f.sqrt();
+            let (x, y) = (h.0 + (m.0 - h.0) * down, h.1 + (m.1 - h.1) * down);
+            let phase = n as f32 * 2.399;
+            let twinkle = 0.5 + 0.5 * (time as f32 * 7.0 + phase).sin();
+            let wide = (2.0 + 22.0 * f) * scale * (0.4 + close);
+            let x = x + wide * (phase * 3.7).sin();
+            let half = (2.0 + 9.0 * f) * scale;
+            let level = 0.4 * low * bright * twinkle * (1.0 - 0.6 * f);
+            let colour = head.map(|c| c * level);
+            push(
+                out,
+                Draw::Line(
+                    End {
+                        x: x - half,
+                        y,
+                        depth: m.2,
+                        colour,
+                    },
+                    End {
+                        x: x + half,
+                        y,
+                        depth: m.2,
+                        colour,
+                    },
+                ),
+            );
+        }
+    }
+    // The pressure wake: a short V of disturbed crests behind the point under it.
+    let skim = (1.0 - at.y / 200.0).clamp(0.0, 1.0);
+    if skim > 0.0 {
+        let down = event.down();
+        let nadir = Point { y: 0.0, ..at };
+        for side in [-1.0f32, 1.0] {
+            let (s, c) = (0.42 * side).sin_cos();
+            let back = [-(down[0] * c - down[1] * s), -(down[0] * s + down[1] * c)];
+            let reach = 90.0 * skim;
+            let end = nadir.offset([back[0] * reach, 0.0, back[1] * reach]);
+            if let (Some(a), Some(b)) = (place(nadir), place(end)) {
+                push(
+                    out,
+                    Draw::Line(
+                        End {
+                            x: a.0,
+                            y: a.1,
+                            depth: a.2,
+                            colour: water.map(|c| c * 0.8 * skim),
+                        },
+                        End {
+                            x: b.0,
+                            y: b.1,
+                            depth: b.2,
+                            colour: water.map(|c| c * 0.1 * skim),
+                        },
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Horizontal and vertical distance between two points, metres.
+fn splash_distance(a: Point, b: Point) -> f32 {
+    let (dx, dy, dz) = ((a.x - b.x) as f32, a.y - b.y, (a.z - b.z) as f32);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// A crest point placed on the canvas, with its height, if it is in front of the eye.
 fn place_crest(
     (point, height): (Point, f32),
@@ -957,7 +1311,7 @@ fn find_target(
     };
     match kind {
         Kind::Ocean => {
-            let distance = rng.range(450.0, 900.0);
+            let distance = rng.range(OCEAN_RANGE.0, OCEAN_RANGE.1);
             let (point, land) = probe(distance);
             // Open water all round, so the rings have sea to spread on.
             let open = (0..8).all(|i| {
@@ -996,6 +1350,22 @@ pub enum Draw {
         alpha: f32,
         depth: f32,
     },
+    /// A flat triangle laid over the scene at `alpha`.
+    Tri {
+        points: [(f32, f32); 3],
+        colour: [f32; 3],
+        alpha: f32,
+        depth: f32,
+    },
+    /// A soft disc laid over the scene: `alpha` at its centre, nothing at `radius`.
+    Puff {
+        x: f32,
+        y: f32,
+        radius: f32,
+        colour: [f32; 3],
+        alpha: f32,
+        depth: f32,
+    },
     /// Light added round a point: bright within about `core`, a dim halo out to `radius`.
     Glow {
         x: f32,
@@ -1026,6 +1396,23 @@ pub fn draw(
                 {
                     continue;
                 }
+                // A Wu line blends towards its colour by coverage, so a colour under the cap
+                // keeps every pixel it touches under it.
+                let held = |c: [f32; 3]| {
+                    let y = luma(c);
+                    let cap = cap - 0.5 / 255.0;
+                    if y > cap { c.map(|v| v * cap / y) } else { c }
+                };
+                let (a, b) = (
+                    End {
+                        colour: held(a.colour),
+                        ..a
+                    },
+                    End {
+                        colour: held(b.colour),
+                        ..b
+                    },
+                );
                 line(band, a, b, visible);
             }
             Draw::Square {
@@ -1046,6 +1433,66 @@ pub fn draw(
                     |px, py, pixel| {
                         if visible(px, py, depth) {
                             blend(pixel, colour, alpha, 0.0, cap);
+                        }
+                    },
+                );
+            }
+            Draw::Tri {
+                points,
+                colour,
+                alpha,
+                depth,
+            } => {
+                let [a, b, c] = points;
+                // Counter-clockwise on screen, so each edge function is positive inside.
+                let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+                if area.abs() < 0.5 {
+                    continue;
+                }
+                let (b, c) = if area < 0.0 { (c, b) } else { (b, c) };
+                let edge = |p: (f32, f32), q: (f32, f32), x: f32, y: f32| {
+                    (q.0 - p.0) * (y - p.1) - (q.1 - p.1) * (x - p.0)
+                };
+                let capped = luma(colour) > cap;
+                each_pixel(
+                    band,
+                    a.0.min(b.0).min(c.0),
+                    a.1.min(b.1).min(c.1),
+                    a.0.max(b.0).max(c.0),
+                    a.1.max(b.1).max(c.1),
+                    |px, py, pixel| {
+                        let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                        if edge(a, b, x, y) >= 0.0
+                            && edge(b, c, x, y) >= 0.0
+                            && edge(c, a, x, y) >= 0.0
+                            && visible(px, py, depth)
+                        {
+                            lay(pixel, colour, alpha, capped, cap);
+                        }
+                    },
+                );
+            }
+            Draw::Puff {
+                x,
+                y,
+                radius,
+                colour,
+                alpha,
+                depth,
+            } => {
+                let inv_r = 1.0 / (radius * radius).max(1e-3);
+                let capped = luma(colour) > cap;
+                each_pixel(
+                    band,
+                    x - radius,
+                    y - radius,
+                    x + radius,
+                    y + radius,
+                    |px, py, pixel| {
+                        let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+                        let edge = 1.0 - (dx * dx + dy * dy) * inv_r;
+                        if edge > 0.0 && visible(px, py, depth) {
+                            lay(pixel, colour, alpha * edge * edge, capped, cap);
                         }
                     },
                 );
@@ -1111,6 +1558,22 @@ fn each_pixel(
             f(px, py, &mut band.pixels[i..i + 3]);
         }
     }
+}
+
+/// Lays `colour` over a BGR pixel at `alpha`. A colour under the cap laid over pixels under it
+/// stays under it, so only a `capped` colour pays for the luma check.
+fn lay(pixel: &mut [u8], colour: [f32; 3], alpha: f32, capped: bool, cap: f32) {
+    if capped {
+        blend(pixel, colour, alpha, 0.0, cap);
+        return;
+    }
+    let mix = |old: u8, new: f32| {
+        let old = f32::from(old);
+        (old + (new - old) * alpha + 0.5).clamp(0.0, 255.0) as u8
+    };
+    pixel[2] = mix(pixel[2], colour[0]);
+    pixel[1] = mix(pixel[1], colour[1]);
+    pixel[0] = mix(pixel[0], colour[2]);
 }
 
 /// Lays `colour` over a BGR pixel at `alpha`, adds `add` of it on top, and keeps the result
@@ -1275,6 +1738,59 @@ mod tests {
                 "t={time}: {lit} lit lines"
             );
         }
+    }
+
+    #[test]
+    fn ocean_meteors_come_in_low_over_open_sea_never_over_the_mountains() {
+        let terrain = Terrain::new(1);
+        let mut shower = Shower::new(5);
+        shower.scheduled = false;
+        let mut spawned = 0;
+        for k in 0..60 {
+            let now = 100.0 + f64::from(k) * 37.0;
+            shower.events = [None; MAX_EVENTS];
+            if !shower.spawn(Kind::Ocean, now, None, &terrain, 0.0) {
+                continue;
+            }
+            spawned += 1;
+            let event = *shower.events().next().expect("an ocean event");
+            let heading = terrain::ship_heading(now) as f32;
+            let at = eye(now, 0.0);
+            // It strikes 300-900 m out, on open sea, after showing for the whole approach.
+            let range = splash_distance(
+                Point {
+                    y: at.y,
+                    ..event.to
+                },
+                at,
+            );
+            assert!((290.0..=910.0).contains(&range), "{k}: {range} m");
+            assert_eq!(terrain.ground_at(event.to.x, event.to.z)[1], 0.0, "{k}");
+            assert!((event.strike - event.start - APPROACH).abs() < 1e-6);
+            // Low: under 21 degrees over the sea at first sight.
+            let first = direction(at, event.head(event.start)).1;
+            assert!(
+                first < 0.37 && first > 0.0,
+                "{k}: first seen {first} rad up"
+            );
+            for step in 0..=44 {
+                let time = event.start + APPROACH * f64::from(step) / 44.0;
+                let head = event.head(time);
+                // Seen to starboard of the course, never over the coast to port.
+                let bearing = wrap_angle(direction(eye(time, 0.0), head).0 - heading);
+                assert!(
+                    bearing > 0.0 && bearing < std::f32::consts::PI,
+                    "{k} at {time:.1}: bearing {bearing}"
+                );
+                // And over open sea all the way in.
+                assert_eq!(
+                    terrain.ground_at(head.x, head.z)[1],
+                    0.0,
+                    "{k} at {time:.1}"
+                );
+            }
+        }
+        assert!(spawned >= 40, "only {spawned} of 60 found open sea");
     }
 
     #[test]
