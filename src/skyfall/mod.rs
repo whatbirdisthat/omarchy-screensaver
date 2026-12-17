@@ -245,8 +245,13 @@ impl Scene {
         self.ship.step(self.time, dt, &self.shower.rings);
         self.gaze.step(self.time, dt);
         let stepping = Instant::now();
-        self.shower
-            .step(self.time, dt, &self.terrain, self.ship.heave);
+        self.shower.step(
+            self.time,
+            dt,
+            &self.terrain,
+            self.ship.heave,
+            self.ship.motion(),
+        );
         if self.profile.is_some() {
             self.shower_ms += ms(stepping);
         }
@@ -949,10 +954,15 @@ fn sky_cover(y: usize, horizon: f32) -> f32 {
     (horizon - y as f32).clamp(0.0, 1.0)
 }
 
+/// Where a sun behind the eye is placed, in pixels: far off any frame, squared still finite.
+const SUN_AWAY: f32 = -1.0e5;
+
 fn sun_spot(projector: &Projector, mood: &Mood) -> SunSpot {
+    // A sun behind the eye sits far off the frame, finite: the cloud pass does arithmetic with
+    // its position, and NaN there turned every cloudy pixel, and then the sky, black.
     let (x, y) = projector
         .project(mood.sun.azimuth, mood.sun.elevation.tan())
-        .unwrap_or((f32::NAN, f32::NAN));
+        .unwrap_or((SUN_AWAY, SUN_AWAY));
     SunSpot {
         x,
         y,
@@ -1464,6 +1474,152 @@ mod tests {
             scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
             let drawn = boundary(&canvas, w, (740, 776));
             println!("TRACE horizon={horizon:.1} drawn={drawn:.3}");
+        }
+    }
+
+    #[test]
+    fn after_an_ocean_strike_the_eye_follows_the_crest_in_and_waits_for_the_ship() {
+        let mut scene = Scene::with_mood(1, &mood::NIGHT);
+        scene.set_threads(1);
+        let strike = 12.0;
+        scene.inject(Kind::Ocean, Some((75f32.to_radians(), 700.0)), strike);
+        let dt = 1.0 / 120.0;
+        let (mut tracked, mut checked, mut worst) = (0, 0, (0.0f32, 0.0f32));
+        let (mut arrived, mut ended, mut origin) = (None::<f64>, None::<f64>, None);
+        let mut roll_peak = (0.0f32, 0.0f64);
+        let mut rest_off = None;
+        for tick in 0..(110 * 120) {
+            scene.step(dt);
+            let now = scene.time;
+            if let Some(watch) = scene.shower.watch {
+                origin = Some(watch.origin);
+                if let Some(a) = watch.arrived {
+                    arrived.get_or_insert(a);
+                }
+            } else if origin.is_some() && ended.is_none() {
+                ended = Some(now);
+            }
+            // The ship's answer, watched or not: its largest roll in the 40 s after the crest.
+            if arrived.is_some_and(|a| now - a < 40.0) && scene.ship.roll.abs() > roll_peak.0 {
+                roll_peak = (scene.ship.roll.abs(), now);
+            }
+            if ended.is_some_and(|e| (now - e - 15.0).abs() < dt / 2.0) {
+                rest_off = Some((scene.gaze.yaw - ship::REST_YAW).abs());
+            }
+            // While the crest is still well out, the eye holds the strike's bearing (the
+            // crest crosses the line to the ship there) and pitches down to the crest.
+            let (Some(watch), true) = (scene.shower.watch, tick % 12 == 0) else {
+                continue;
+            };
+            if now < strike + 8.0 || watch.arrived.is_some() {
+                continue;
+            }
+            let (x, z) = terrain::ship_position(now);
+            let (dx, dz) = ((watch.origin.x - x) as f32, (watch.origin.z - z) as f32);
+            let remaining = dx.hypot(dz) - meteors::leading_crest(now - watch.strike);
+            if remaining < 150.0 {
+                continue;
+            }
+            let bearing = dx.atan2(dz);
+            let crest_el = (-(terrain::CAMERA_HEIGHT + scene.ship.heave)).atan2(remaining);
+            let heading = terrain::ship_heading(now) as f32;
+            let yaw_off = camera::wrap_angle(heading + scene.gaze.yaw - bearing).abs();
+            let pitch_off = (scene.gaze.pitch - crest_el).abs();
+            worst = (worst.0.max(yaw_off), worst.1.max(pitch_off));
+            checked += 1;
+            tracked += usize::from(yaw_off < 0.1 && pitch_off < 0.08);
+        }
+        eprintln!(
+            "WATCH tracked {tracked}/{checked}, worst yaw {:.1} pitch {:.1} deg; arrived {arrived:?}, roll peak {:.2} deg at {:.1}, ended {ended:?}, rest off {rest_off:?}",
+            worst.0.to_degrees(),
+            worst.1.to_degrees(),
+            roll_peak.0.to_degrees(),
+            roll_peak.1
+        );
+        assert!(checked >= 30, "{checked}");
+        assert!(tracked * 10 >= checked * 9, "{tracked} of {checked}");
+        let (arrived, ended) = (arrived.expect("the crest arrived"), ended.expect("ended"));
+        // It waits for the ship: past the roll's peak, and some seconds of its decay.
+        assert!(
+            ended > roll_peak.1 + 2.0,
+            "ended {ended} roll peak {}",
+            roll_peak.1
+        );
+        assert!(
+            ended > arrived && ended - strike <= 80.5,
+            "{arrived} {ended}"
+        );
+        // Then it looks away, back to rest.
+        assert!(rest_off.is_some_and(|off| off < 0.3), "{rest_off:?}");
+    }
+
+    #[test]
+    fn looking_away_from_the_sun_keeps_the_sky_and_clouds() {
+        // Every mood, the eye turned straight away from the sun and a little down, as the
+        // crest watch can turn it: the clouds stay finite and the sky keeps its colour.
+        for mood in [&mood::NIGHT, &mood::DAWN, &mood::GLOAMING] {
+            let (width, height) = (480usize, 270usize);
+            let mut scene = Scene::with_mood(1, mood);
+            scene.set_threads(2);
+            scene.shower.scheduled = false;
+            scene.look(mood.sun.azimuth + std::f32::consts::PI, -0.25, 999.0);
+            let mut canvas = vec![0u8; width * height * 4];
+            for _ in 0..(20 * 120) {
+                scene.step(1.0 / 120.0);
+            }
+            for _ in 0..3 {
+                scene
+                    .render(&mut canvas, width as i32, height as i32, 1)
+                    .unwrap();
+            }
+            let broken = scene.targets[0]
+                .quarter
+                .iter()
+                .filter(|q| q.iter().any(|v| !v.is_finite()))
+                .count();
+            // The top rows are sky, whatever the pitch: compare them with the frame below.
+            let top = luma_stats(&canvas[..width * 20 * 4]).mean;
+            eprintln!("AWAY broken {broken} top luma {top:.3}");
+            assert_eq!(broken, 0, "non-finite cloud pixels");
+            assert!(top > 0.01, "the sky went black: {top}");
+        }
+    }
+
+    /// The black sky after an ocean strike's watch: sky luma and the view and ship, per second
+    /// around its onset, rendering every tick as the headless run does.
+    #[test]
+    #[ignore]
+    fn black_sky_probe() {
+        let (width, height) = (480usize, 270usize);
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.set_threads(4);
+        scene.inject(Kind::Ocean, Some((75f32.to_radians(), 700.0)), 12.0);
+        let mut canvas = vec![0u8; width * height * 4];
+        for tick in 0..(56 * 120) {
+            scene.step(1.0 / 120.0);
+            scene
+                .render(&mut canvas, width as i32, height as i32, 1)
+                .unwrap();
+            if tick % 60 == 0 && scene.time > 44.0 {
+                let top = luma_stats(&canvas[..width * 20 * 4]).mean;
+                let view = scene.view();
+                eprintln!(
+                    "BLACK t={:.1} top-luma {top:.3} yaw {:.3} pitch {:.3} roll {:.4} heave {:.2} gaze ({:.3},{:.3}) targets {} quarter-nan {}",
+                    scene.time,
+                    view.yaw,
+                    view.pitch,
+                    view.roll,
+                    scene.ship.heave,
+                    scene.gaze.yaw,
+                    scene.gaze.pitch,
+                    scene.targets.len(),
+                    scene.targets[0]
+                        .quarter
+                        .iter()
+                        .filter(|q| q.iter().any(|v| !v.is_finite()))
+                        .count()
+                );
+            }
         }
     }
 

@@ -79,6 +79,19 @@ const SLOWING: f32 = 0.75;
 const OCEAN_HOLD: f64 = 15.0;
 const TRACK_LEAD: f64 = 1.2;
 const SPLASH_SIGHT: f32 = 50.0;
+/// After an ocean strike the eye holds on the splash this long (s), then follows the leading
+/// ring crest in towards the ship, looking no nearer than `NEAR_WATER` metres; the crest has
+/// reached the hull within `HULL` metres. It looks back to rest once the ship's motion has
+/// peaked and fallen to `SETTLE.1` of its peak at least `SETTLE.0` s later, or `SETTLE.2` s
+/// after the crest arrived, and in any case by `WATCH_CAP` s after the strike: a ring takes
+/// 20-60 s to cross 300-900 m of deep water.
+const SPLASH_HOLD: f64 = 6.0;
+const NEAR_WATER: f32 = 120.0;
+const HULL: f32 = 70.0;
+const SETTLE: (f64, f32, f64) = (4.0, 0.6, 25.0);
+const WATCH_CAP: f64 = 80.0;
+/// The ship's motion is smoothed over this long (s) before its peak is judged.
+const MOTION_SMOOTHING: f32 = 2.0;
 /// The displaced water's upswell, as the cavity collapses, sends a second ring this long after
 /// the first, at this share of its height.
 const UPSWELL: (f64, f32) = (1.8, 0.6);
@@ -257,6 +270,24 @@ pub fn ring_slope(ring: &Ring, x: f64, z: f64, time: f64) -> (f32, f32, f32) {
     (a * sin, dr * dx * inv, dr * dz * inv)
 }
 
+/// The eye's watch on an ocean strike's ring as it comes in to the ship.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watch {
+    pub origin: Point,
+    pub strike: f64,
+    /// When the leading crest reached the hull.
+    pub arrived: Option<f64>,
+    /// The ship's motion, smoothed, and its peak since the crest arrived, and when.
+    motion: f32,
+    peak: f32,
+    peak_time: f64,
+}
+
+/// The leading crest's distance from its ring's origin, `age` seconds after the strike.
+pub fn leading_crest(age: f64) -> f32 {
+    RING_SPEED * age as f32 - 0.25 * RING_WAVELENGTH
+}
+
 /// What a particle is: how it moves and looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Part {
@@ -309,6 +340,8 @@ pub struct Shower {
     /// Whether the rings are drawn: `SKYFALL_RINGS=0` leaves them off the picture (the ship
     /// still rides them), to measure what they show.
     pub rings_drawn: bool,
+    /// The eye's watch on the last ocean strike's ring, while it lasts.
+    pub watch: Option<Watch>,
 }
 
 /// The unit vector towards the radiant.
@@ -365,6 +398,7 @@ impl Shower {
             pending: [None; 16],
             splash: Splashes::new(seed),
             rings_drawn: std::env::var_os("SKYFALL_RINGS").is_none_or(|v| v != "0"),
+            watch: None,
         }
     }
 
@@ -374,7 +408,7 @@ impl Shower {
     }
 
     /// Advances the shower from `time` by `dt`: schedules, moves, strikes.
-    pub fn step(&mut self, time: f64, dt: f64, terrain: &Terrain, heave: f32) {
+    pub fn step(&mut self, time: f64, dt: f64, terrain: &Terrain, heave: f32, motion: f32) {
         self.strikes = [None; 4];
         self.look = None;
         let now = time + dt;
@@ -433,8 +467,53 @@ impl Shower {
                 self.look = Some((azimuth, elevation.max(-0.1), event.strike + OCEAN_HOLD));
             }
         }
+        self.watch_ring(now, dt as f32, at, motion);
         self.move_particles(dt as f32);
         self.splash.step(now, dt as f32, at);
+    }
+
+    /// After the splash, the eye follows the ring's leading crest along the line from the
+    /// strike to the ship, pitching down as it nears, then watches the near water until the
+    /// ship's answer has peaked and settled. Nothing else takes the eye meanwhile.
+    fn watch_ring(&mut self, now: f64, dt: f32, at: Point, motion: f32) {
+        let Some(watch) = &mut self.watch else {
+            return;
+        };
+        let age = now - watch.strike;
+        let (dx, dz) = (
+            (at.x - watch.origin.x) as f32,
+            (at.z - watch.origin.z) as f32,
+        );
+        let distance = dx.hypot(dz).max(1.0);
+        let crest = leading_crest(age);
+        watch.motion += (motion - watch.motion) * (dt / MOTION_SMOOTHING).min(1.0);
+        if watch.arrived.is_none() && crest >= distance - HULL {
+            watch.arrived = Some(now);
+        }
+        if watch.arrived.is_some() && watch.motion > watch.peak {
+            watch.peak = watch.motion;
+            watch.peak_time = now;
+        }
+        let settled = watch.arrived.is_some_and(|arrived| {
+            now - arrived > SETTLE.2
+                || (now - watch.peak_time > SETTLE.0 && watch.motion < SETTLE.1 * watch.peak)
+        });
+        if settled || age > WATCH_CAP {
+            self.watch = None;
+            return;
+        }
+        if age < SPLASH_HOLD {
+            return;
+        }
+        let along = crest.clamp(0.0, (distance - NEAR_WATER).max(0.0)) / distance;
+        let aim = Point {
+            x: watch.origin.x + f64::from(dx * along),
+            y: 0.0,
+            z: watch.origin.z + f64::from(dz * along),
+        };
+        let (azimuth, elevation) = direction(at, aim);
+        self.look = Some((azimuth, elevation.max(-0.4), now + 1.0));
+        self.last_look = now;
     }
 
     fn schedule(&mut self, now: f64, terrain: &Terrain, heave: f32) {
@@ -769,6 +848,14 @@ impl Shower {
             }
             Kind::Ocean => {
                 self.splash.start(at, now, event.size, event.down());
+                self.watch = Some(Watch {
+                    origin: at,
+                    strike: now,
+                    arrived: None,
+                    motion: 0.0,
+                    peak: 0.0,
+                    peak_time: now,
+                });
                 // The impact's ring, then the upswell's as the cavity collapses.
                 for (delay, share) in [(0.0, 1.0), UPSWELL] {
                     let slot = self
@@ -1666,7 +1753,7 @@ mod tests {
         for i in 0..18_000 {
             let time = i as f64 * dt;
             let before: Vec<Event> = shower.events().copied().collect();
-            shower.step(time, dt, &terrain, 0.0);
+            shower.step(time, dt, &terrain, 0.0, 0.0);
             for event in shower.events() {
                 if event.kind == Kind::BurnUp && !before.iter().any(|e| e == event) {
                     burns += 1;

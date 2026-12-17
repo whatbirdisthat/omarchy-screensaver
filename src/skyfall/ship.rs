@@ -32,7 +32,7 @@ const HEAVE: Motion = Motion {
 /// The head keeps itself partly level against the hull's roll.
 const ROLL_SEEN: f32 = 0.7;
 /// The gaze at rest: this far to port of the course, towards the coast, level.
-const REST_YAW: f32 = -50.0 * std::f32::consts::PI / 180.0;
+pub const REST_YAW: f32 = -50.0 * std::f32::consts::PI / 180.0;
 /// The gaze wanders this far either side of rest, over these periods in seconds.
 const WANDER: (f32, f32) = (0.12, 0.025);
 const WANDER_PERIODS: (f64, f64) = (47.0, 31.0);
@@ -73,6 +73,13 @@ pub struct Ship {
 }
 
 impl Ship {
+    /// How hard the hull is moving: its roll and pitch rates and a share of its heave rate,
+    /// combined (radians a second, about).
+    pub fn motion(&self) -> f32 {
+        let heave = self.heave_rate * 0.03;
+        (self.roll_rate * self.roll_rate + self.pitch_rate * self.pitch_rate + heave * heave).sqrt()
+    }
+
     /// Advances the hull from `time` by `dt` seconds, on the swell and any `rings`.
     pub fn step(&mut self, time: f64, dt: f64, rings: &[Option<Ring>]) {
         let mut t = time;

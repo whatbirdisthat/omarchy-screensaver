@@ -1039,6 +1039,57 @@ mod tests {
     /// enough to rain, how much the gate lets through, and the virga's largest alpha.
     #[test]
     #[ignore]
+    fn nan_probe() {
+        let clouds = Clouds::new(1, &crate::skyfall::mood::GLOAMING);
+        for pitch_deg in [-5.0f32, -10.0, -14.0, -17.0, -20.0] {
+            for yaw in [1.0f32, 1.5, 1.8, 2.0] {
+                for time in [20.0, 50.0] {
+                    let mut view = crate::skyfall::camera::View::provisional(0.0);
+                    view.yaw = yaw;
+                    view.pitch = pitch_deg.to_radians();
+                    view.roll = 0.0;
+                    let projector = Projector::new(&view, 480, 270);
+                    let frame = CloudFrame {
+                        projector,
+                        drift: Clouds::drift(time),
+                        sun: (0.0, 0.0),
+                        sun_radius: 1.0,
+                        sun_heading: [0.3f32.sin(), 0.3f32.cos()],
+                        rows: Rows::All,
+                        layers: 0b111,
+                        virga: 0.0,
+                        virga_fall: 0.0,
+                    };
+                    let mut out = vec![[0.0f32; 4]; 480 * 270];
+                    clouds.render(&mut out, 480, 270, &frame, 1, &BandClock::new(false));
+                    let bad: Vec<usize> = (0..270)
+                        .filter(|&y| {
+                            out[y * 480..(y + 1) * 480]
+                                .iter()
+                                .any(|p| p.iter().any(|v| !v.is_finite()))
+                        })
+                        .collect();
+                    if !bad.is_empty() {
+                        let y = bad[0];
+                        let x = out[y * 480..(y + 1) * 480]
+                            .iter()
+                            .position(|p| p.iter().any(|v| !v.is_finite()))
+                            .unwrap_or(0);
+                        let (up, forward) = projector.row_ray(y as f32 + 0.5);
+                        eprintln!(
+                            "NAN pitch {pitch_deg} yaw {yaw} t {time}: {} rows, first {y} x {x} (horizon {:.1}) up {up:.5} fwd {forward:.4} value {:?}",
+                            bad.len(),
+                            projector.horizon,
+                            out[y * 480 + x]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn virga_probe() {
         let clouds = Clouds::new(1, &crate::skyfall::mood::GLOAMING);
         for yaw in [-1.0f32, -0.3, 0.3, 1.0, 2.0, 3.0] {
