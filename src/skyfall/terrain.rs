@@ -331,6 +331,25 @@ impl LevelData {
         &self.vertices[row * SIDE + col]
     }
 
+    /// A hash of every vertex in the walked spans: for telling frames apart in probes.
+    #[cfg(test)]
+    pub fn vertex_hash(&self) -> u64 {
+        let mut h = 0u64;
+        for r in 0..self.side {
+            let (lo, hi) = self.spans[r];
+            for c in lo as usize..hi as usize {
+                let v = self.vertex(r, c);
+                for f in [
+                    v.sx, v.sy, v.bright, v.thin_row, v.thin_col, v.lift, v.relief,
+                ] {
+                    h = h.wrapping_mul(1_000_003) ^ u64::from(f.to_bits());
+                }
+                h = h.wrapping_mul(31) ^ u64::from(v.crest) ^ (u64::from(v.visible) << 1);
+            }
+        }
+        h
+    }
+
     /// Whether vertex (row, col) was worked out this frame.
     fn has(&self, row: usize, col: usize) -> bool {
         let (lo, hi) = self.spans[row];
@@ -1384,11 +1403,6 @@ pub fn draw_lines(
     let top = band.first_row as f32 - 2.0;
     let bottom = (band.first_row + band.rows) as f32 + 2.0;
     let width = band.width as f32;
-    let rows = band.first_row as f32..(band.first_row + band.rows) as f32;
-    // Whether a canvas point lies in this band, behind nearer faces.
-    let hidden = |x: f32, y: f32, d: f32| {
-        (0.0..width).contains(&x) && rows.contains(&y) && !visible(x as usize, y as usize, d)
-    };
     let mood = levels.first().map_or(&NIGHT, |data| data.mood);
     let segment = |band: &mut Band, a: &Vertex, b: &Vertex, fade: f32| {
         if !a.visible || !b.visible || fade <= 0.0 {
@@ -1410,18 +1424,8 @@ pub fn draw_lines(
         if ba.max(bb) < 0.02 {
             return;
         }
-        // Behind a ridge at both ends and in the middle: not worth stepping.
-        let middle = (
-            (a.sx + b.sx) * 0.5,
-            (a.sy + b.sy) * 0.5,
-            (a.depth + b.depth) * 0.5,
-        );
-        if hidden(a.sx, a.sy, a.depth)
-            && hidden(b.sx, b.sy, b.depth)
-            && hidden(middle.0, middle.1, middle.2)
-        {
-            return;
-        }
+        // No skipping a segment hidden at its ends and middle: which band judged it decided
+        // whether its pixels in between were drawn, so frames changed with the band cuts.
         let end = |v: &Vertex, bright: f32| End {
             x: v.sx,
             y: v.sy,

@@ -131,9 +131,21 @@ across a view, so it gated all or nothing. A row's shafts are the row above's sh
 trail, so each band works out one table of columns and a pixel only fades it and samples the
 streaks: that took virga from about 0.35 ms of the cloud stage to 0.08.
 
-Headless frames are not byte-stable from run to run: a few near-horizon pixels differ by up to
-about 20 levels, at M5.1 as since (bands are cut by measured timing). Compare across builds with
-that noise in mind, or on the cloud buffer itself.
+Headless frames were not byte-stable from run to run (fixed at M6): draw_lines skipped a
+segment whose ends and middle were hidden, judged only for points inside the drawing band, so
+whether the pixels between were drawn depended on where the timing-cut bands fell. Any shortcut
+a band takes must give the same pixels whatever the cut; `band_cuts_never_change_a_frame`
+renders every tick at 1 and 4 threads and compares. Probing it: final buffers equal but canvas
+not, then vertex hashes equal, pointed at the drawing step.
+
+With SKYFALL_PROFILE on, a frame also times each cloud layer and the sun on their own: about
+4.5 ms of extra work a frame on the i5-2400S. Compare the `frame` stage, not the harness's
+render time, when profiling.
+
+Steam puffs were 90% of the splash's drawing (a quarter of a millisecond here, more than a
+millisecond on the i5-2400S at p99 x5): big soft discs blended per pixel, with a roll-turned
+depth lookup each. Drawn at half resolution, one falloff and one depth look per 2x2 block, they
+cost half.
 
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 

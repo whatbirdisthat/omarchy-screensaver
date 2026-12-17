@@ -1570,22 +1570,7 @@ pub fn draw(
                 alpha,
                 depth,
             } => {
-                let inv_r = 1.0 / (radius * radius).max(1e-3);
-                let capped = luma(colour) > cap;
-                each_pixel(
-                    band,
-                    x - radius,
-                    y - radius,
-                    x + radius,
-                    y + radius,
-                    |px, py, pixel| {
-                        let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
-                        let edge = 1.0 - (dx * dx + dy * dy) * inv_r;
-                        if edge > 0.0 && visible(px, py, depth) {
-                            lay(pixel, colour, alpha * edge * edge, capped, cap);
-                        }
-                    },
-                );
+                puff(band, (x, y), radius, colour, alpha, depth, visible, cap);
             }
             Draw::Glow {
                 x,
@@ -1619,6 +1604,66 @@ pub fn draw(
         }
     }
     let _ = width;
+}
+
+/// Blocks a puff spans across, at most; a wider puff is drawn smaller.
+const PUFF_BLOCKS: usize = 160;
+/// A puff's weight under which it is left out: less than a level of 255 at most contrast.
+const PUFF_FAINT: f32 = 0.004;
+
+/// A soft disc at half resolution: each 2x2 block of canvas pixels takes one falloff and one
+/// look at the scenery (whose depth is half resolution too), laid over its four pixels.
+#[allow(clippy::too_many_arguments)]
+fn puff(
+    band: &mut Band,
+    (x, y): (f32, f32),
+    radius: f32,
+    colour: [f32; 3],
+    alpha: f32,
+    depth: f32,
+    visible: &impl Fn(usize, usize, f32) -> bool,
+    cap: f32,
+) {
+    let radius = radius.min(PUFF_BLOCKS as f32 - 1.0);
+    let inv_r = 1.0 / (radius * radius).max(1e-3);
+    let capped = luma(colour) > cap;
+    let (first, rows, width) = (band.first_row, band.rows, band.width);
+    let y0 = (y - radius).max(first as f32);
+    let y1 = (y + radius).min((first + rows) as f32 - 1.0);
+    let x0 = (x - radius).max(0.0);
+    let x1 = (x + radius).min(width as f32 - 1.0);
+    if y1 < y0 || x1 < x0 {
+        return;
+    }
+    let (y0, y1, x0, x1) = (y0 as usize, y1 as usize, x0 as usize, x1 as usize);
+    let (b0, b1) = (x0 / 2, x1 / 2);
+    let mut weight = [0.0f32; PUFF_BLOCKS + 1];
+    let mut block_row = usize::MAX;
+    for py in y0..=y1 {
+        if py / 2 != block_row {
+            block_row = py / 2;
+            let cy = (block_row * 2 + 1) as f32 - y;
+            for (b, w) in (b0..=b1).zip(weight.iter_mut()) {
+                let cx = (b * 2 + 1) as f32 - x;
+                let edge = 1.0 - (cx * cx + cy * cy) * inv_r;
+                // Under PUFF_FAINT a block moves no pixel a whole level: leave it.
+                let weight = alpha * edge.max(0.0) * edge.max(0.0);
+                *w = if weight > PUFF_FAINT && visible(b * 2, block_row * 2, depth) {
+                    weight
+                } else {
+                    0.0
+                };
+            }
+        }
+        let row = (py - first) * width;
+        for px in x0..=x1 {
+            let w = weight[px / 2 - b0];
+            if w > 0.0 {
+                let i = (row + px) * 4;
+                lay(&mut band.pixels[i..i + 3], colour, w, capped, cap);
+            }
+        }
+    }
 }
 
 /// Calls `f` for each canvas pixel of this band inside the box.

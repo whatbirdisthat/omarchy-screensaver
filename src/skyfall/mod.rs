@@ -1260,6 +1260,43 @@ mod tests {
     }
 
     #[test]
+    fn band_cuts_never_change_a_frame() {
+        // Four threads cut their bands by measured cost, which moves every frame; one thread
+        // draws everything in one band. Rendered every tick over the mountains, the frames
+        // must be identical byte for byte, flat and turned.
+        for rolled in [false, true] {
+            let run = |threads: usize| {
+                let (width, height) = (960usize, 540usize);
+                let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+                scene.set_threads(threads);
+                scene.roll_on = rolled;
+                scene.shower.scheduled = false;
+                let mut canvas = vec![0u8; width * height * 4];
+                let mut frames = Vec::new();
+                for tick in 0..(5 * 120) {
+                    scene.step(1.0 / 120.0);
+                    if tick >= 4 * 120 {
+                        scene
+                            .render(&mut canvas, width as i32, height as i32, 1)
+                            .unwrap();
+                        if tick % 20 == 0 {
+                            frames.push(canvas.clone());
+                        }
+                    }
+                }
+                frames
+            };
+            let (one, four) = (run(1), run(4));
+            for (i, (a, b)) in one.iter().zip(&four).enumerate() {
+                assert!(
+                    a == b,
+                    "rolled {rolled}: frame {i} differs between 1 and 4 threads"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_same_seed_renders_the_same_bytes() {
         let a = frame(7, 4.0, 320, 180, 4);
         assert_eq!(a, frame(7, 4.0, 320, 180, 4));
@@ -1582,6 +1619,164 @@ mod tests {
             eprintln!("AWAY broken {broken} top luma {top:.3}");
             assert_eq!(broken, 0, "non-finite cloud pixels");
             assert!(top > 0.01, "the sky went black: {top}");
+        }
+    }
+
+    /// Renders the same moment with the bands cut evenly, then cut skewed, and lists where the
+    /// two frames differ: band edges must not change a pixel.
+    fn band_cut_diff(rolled: bool) -> Vec<(usize, usize, u8)> {
+        let (width, height) = (1920usize, 1080usize);
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.set_threads(4);
+        scene.roll_on = rolled;
+        scene.shower.scheduled = false;
+        for _ in 0..(20 * 120) {
+            scene.step(1.0 / 120.0);
+        }
+        let mut canvas = vec![0u8; width * height * 4];
+        // Two frames first, so every cloud row is drawn and the buffers exist.
+        for _ in 0..2 {
+            scene
+                .render(&mut canvas, width as i32, height as i32, 1)
+                .unwrap();
+        }
+        let frame = |skew: bool, scene: &mut Scene| {
+            for t in &mut scene.targets {
+                let n = t.row_cost.len();
+                for (y, c) in t.row_cost.iter_mut().enumerate() {
+                    *c = if skew && y < n / 3 { 7.0 } else { 1.0 };
+                }
+                let n = t.turn_cost.len();
+                for (y, c) in t.turn_cost.iter_mut().enumerate() {
+                    *c = if skew && y > n / 2 { 5.0 } else { 1.0 };
+                }
+            }
+            let mut out = vec![0u8; width * height * 4];
+            // Two frames, so both interlace phases are drawn at this same moment.
+            for _ in 0..2 {
+                for t in &mut scene.targets {
+                    let n = t.row_cost.len();
+                    for (y, c) in t.row_cost.iter_mut().enumerate() {
+                        *c = if skew && y < n / 3 { 7.0 } else { 1.0 };
+                    }
+                    let n = t.turn_cost.len();
+                    for (y, c) in t.turn_cost.iter_mut().enumerate() {
+                        *c = if skew && y > n / 2 { 5.0 } else { 1.0 };
+                    }
+                }
+                scene
+                    .render(&mut out, width as i32, height as i32, 1)
+                    .unwrap();
+            }
+            out
+        };
+        let even = frame(false, &mut scene);
+        let skewed = frame(true, &mut scene);
+        let mut diffs = Vec::new();
+        for (i, (a, b)) in even.chunks(4).zip(skewed.chunks(4)).enumerate() {
+            let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            if d > 0 {
+                diffs.push((i % width, i / width, d));
+            }
+        }
+        diffs
+    }
+
+    /// The same 1080p gloaming moment rendered by fresh scenes, every tick as headless does:
+    /// how many distinct frames come out, at one thread and at four.
+    #[test]
+    #[ignore]
+    fn race_probe() {
+        for threads in [1usize, 4] {
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..5 {
+                let (width, height) = (960usize, 540usize);
+                let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+                scene.set_threads(threads);
+                scene.shower.scheduled = false;
+                scene.roll_on = std::env::var_os("RACE_ROLL").is_some();
+                scene.terrain_on = std::env::var_os("RACE_NOTERRAIN").is_none();
+                let mut canvas = vec![0u8; width * height * 4];
+                for _ in 0..(8 * 120) {
+                    scene.step(1.0 / 120.0);
+                    if std::env::var_os("RACE_ZERO").is_some() {
+                        canvas.fill(0);
+                    }
+                    scene
+                        .render(&mut canvas, width as i32, height as i32, 1)
+                        .unwrap();
+                }
+                for (l, level) in scene.terrain.levels.iter().enumerate() {
+                    let h = level.read().expect("lock").vertex_hash();
+                    eprintln!("RACE level {l} hash {h:016x}");
+                }
+                let t = &scene.targets[0];
+                let mut keys = canvas;
+                keys.extend(t.terrain_colour.iter().flat_map(|c| c.to_le_bytes()));
+                let canvas_len = width * height * 4;
+                let colour_len = t.terrain_colour.len() * 4;
+                keys.extend(t.terrain_depth.iter().flat_map(|d| d.to_le_bytes()));
+                keys.extend(
+                    t.quarter
+                        .iter()
+                        .flat_map(|q| q.iter().flat_map(|v| v.to_le_bytes())),
+                );
+                let depth_len = t.terrain_depth.len() * 2;
+                if frames.is_empty() {
+                    eprintln!(
+                        "RACE parts: canvas 0..{canvas_len}, colour ..{}, depth ..{}, quarter ..",
+                        canvas_len + colour_len,
+                        canvas_len + colour_len + depth_len
+                    );
+                }
+                frames.push(keys);
+            }
+            let distinct = (0..frames.len())
+                .filter(|&i| (0..i).all(|j| frames[j] != frames[i]))
+                .count();
+            let worst = frames[1..]
+                .iter()
+                .map(|f| {
+                    f.iter()
+                        .zip(&frames[0])
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            eprintln!("RACE threads {threads}: {distinct} distinct of 5, worst {worst}");
+            for f in &frames[1..] {
+                let spots: Vec<usize> = f
+                    .iter()
+                    .zip(&frames[0])
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, _)| i)
+                    .step_by(4)
+                    .take(16)
+                    .collect();
+                eprintln!("RACE   at {spots:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn band_cut_probe() {
+        for rolled in [false, true] {
+            let diffs = band_cut_diff(rolled);
+            let rows: std::collections::BTreeMap<usize, usize> =
+                diffs.iter().fold(Default::default(), |mut m, &(_, y, _)| {
+                    *m.entry(y).or_default() += 1;
+                    m
+                });
+            eprintln!(
+                "BANDCUT rolled {rolled}: {} pixels, max {}, rows {:?}",
+                diffs.len(),
+                diffs.iter().map(|d| d.2).max().unwrap_or(0),
+                rows.iter().take(20).collect::<Vec<_>>()
+            );
         }
     }
 
