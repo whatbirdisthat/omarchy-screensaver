@@ -1042,6 +1042,31 @@ impl Compose<'_> {
         let thresholds: [f32; 8] = std::array::from_fn(|x| bayer_threshold(x, y));
         for start in (0..out.len()).step_by(SEGMENT) {
             let end = (start + SEGMENT).min(out.len());
+            // Solid terrain at either end of the segment hides the sky behind it: those pixels
+            // take the ground's colour straight, and sky, stars, sun and clouds are worked out
+            // only between, from a multiple of 8 so the lanes keep their dither thresholds.
+            let solid = |packed: &u32| packed >> 24 == 255;
+            let packs = &terrain_colour[start..end];
+            let first = packs.iter().position(|p| !solid(p)).unwrap_or(packs.len());
+            let last = packs
+                .iter()
+                .rposition(|p| !solid(p))
+                .map_or(first, |i| i + 1);
+            let (inner_start, inner_end) = (
+                start + first / 8 * 8,
+                (start + last.div_ceil(8) * 8).min(end),
+            );
+            for x in (start..inner_start).chain(inner_end.max(inner_start)..end) {
+                let ground = terrain::unpack(terrain_colour[x], face_scale);
+                out[x] = dither_pixel(
+                    cap_luma(ground.map(|c| c * self.gain), luma_cap),
+                    thresholds[x & 7],
+                );
+            }
+            if inner_end <= inner_start {
+                continue;
+            }
+            let (start, end) = (inner_start, inner_end);
             let colours = &mut segment[..end - start];
             colours.fill(base);
             if sun_row {
@@ -1776,6 +1801,59 @@ mod tests {
                 diffs.len(),
                 diffs.iter().map(|d| d.2).max().unwrap_or(0),
                 rows.iter().take(20).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// How much of the sky above the horizon solid terrain hides, at rest and out to sea, at
+    /// half resolution (what the cloud and sky work could skip behind a silhouette).
+    #[test]
+    #[ignore]
+    fn silhouette_probe() {
+        for (name, yaw) in [("rest", -50.0f32), ("sea", 25.0)] {
+            let (width, height) = (1920usize, 1080usize);
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(4);
+            scene.shower.scheduled = false;
+            let heading = terrain::ship_heading(0.0) as f32;
+            scene.look(heading + yaw.to_radians(), 0.017, 999.0);
+            let mut canvas = vec![0u8; width * height * 4];
+            for _ in 0..(20 * 120) {
+                scene.step(1.0 / 120.0);
+            }
+            for _ in 0..2 {
+                scene
+                    .render(&mut canvas, width as i32, height as i32, 1)
+                    .unwrap();
+            }
+            let view = scene.view();
+            let t = &scene.targets[0];
+            let (fw, fh) = (t.fb.width, t.fb.height);
+            let horizon = Projector::new(&view, width, height)
+                .shifted(t.margin.0 as f32, t.margin.1 as f32)
+                .scaled(2.0)
+                .horizon;
+            let sky_rows = (horizon.max(0.0) as usize).min(fh);
+            let (mut sky, mut hidden, mut low_band, mut low_hidden) = (0usize, 0usize, 0, 0);
+            for y in 0..sky_rows {
+                // The low cloud layer shows up to about 10 degrees: the costliest rows.
+                let low = (horizon - y as f32)
+                    / Projector::new(&view, width, height).scaled(2.0).focal
+                    < 0.17;
+                for x in 0..fw {
+                    let solid = t.terrain_colour[y * fw + x] >> 24 == 255;
+                    sky += 1;
+                    hidden += usize::from(solid);
+                    if low {
+                        low_band += 1;
+                        low_hidden += usize::from(solid);
+                    }
+                }
+            }
+            eprintln!(
+                "SILHOUETTE {name}: {:.1}% of sky pixels hidden ({hidden}/{sky}); low-layer band {:.1}% hidden",
+                100.0 * hidden as f32 / sky.max(1) as f32,
+                100.0 * low_hidden as f32 / low_band.max(1) as f32
             );
         }
     }
