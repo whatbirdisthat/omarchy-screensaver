@@ -3,7 +3,7 @@
 //! world cells and time; the shoreline is found once per stretch of coast and kept.
 
 use super::{
-    meteors::{Draw, Point},
+    meteors::{Draw, Point, RING_LIFE, Ring, leading_crest},
     splash::WIND,
     terrain::{self, Terrain},
     vector::End,
@@ -31,6 +31,18 @@ const SHORE_SEARCH: (f32, f32) = (600.0, 6000.0);
 const SHORE_NEW: usize = 3;
 /// Ground this high (m) this far inland of the shore makes it a cliff, not a beach.
 const CLIFF: (f32, f32) = (80.0, 40.0);
+/// A ring's crest grows this much as the sea shoals to the shore (Green's law, about a tenth
+/// of the depth), breaks if it is at least `BREAKS` metres there, and its foam lingers about
+/// `SURGE_LIFE` seconds.
+const SHOAL: f32 = 1.8;
+const BREAKS: f32 = 0.25;
+const SURGE_LIFE: f32 = 12.0;
+/// At most this many breakers a step.
+pub const BREAKERS: usize = 4;
+
+/// A ring breaking on the shore: where, the way out to sea (unit, east and north), how high
+/// (m), and how much a cliff (0 a beach, 1 a cliff).
+pub type Breaker = (Point, [f32; 2], f32, f32);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Shore {
@@ -39,6 +51,10 @@ struct Shore {
     point: Point,
     /// 0 for a beach, 1 for a cliff.
     cliff: f32,
+    /// The last few rings to break here (their strike times), the latest's height, and when.
+    rings: [f64; 4],
+    surge: f32,
+    surge_at: f64,
 }
 
 /// The shore the ship sails along, sampled and kept.
@@ -46,6 +62,8 @@ pub struct Surf {
     shores: [Shore; SHORES],
     /// Index of the sample whose slot each slot holds; `i64::MIN` for none yet.
     held: [i64; SHORES],
+    /// Rings broken on the shore so far, counting each place.
+    pub breaks: u32,
 }
 
 impl Default for Surf {
@@ -53,6 +71,7 @@ impl Default for Surf {
         Self {
             shores: [Shore::default(); SHORES],
             held: [i64::MIN; SHORES],
+            breaks: 0,
         }
     }
 }
@@ -73,8 +92,63 @@ fn unit(h: u32, shift: u32) -> f32 {
 }
 
 impl Surf {
+    /// Finds shoreline samples for the stretch of coast round the ship at `now`, a few a step,
+    /// and breaks the `rings` whose leading crests have reached them.
+    pub fn step(
+        &mut self,
+        now: f64,
+        terrain: &Terrain,
+        rings: &[Option<Ring>],
+    ) -> [Option<Breaker>; BREAKERS] {
+        let mut breakers = [None; BREAKERS];
+        let mut count = 0;
+        for (slot, shore) in self.shores.iter_mut().enumerate() {
+            if !shore.found || self.held[slot] != shore.index {
+                continue;
+            }
+            for ring in rings.iter().flatten() {
+                let age = now - ring.time;
+                if age <= 0.0 || shore.rings.iter().any(|&t| (t - ring.time).abs() < 1e-6) {
+                    continue;
+                }
+                let (dx, dz) = (
+                    (ring.x - shore.point.x) as f32,
+                    (ring.z - shore.point.z) as f32,
+                );
+                let distance = dx.hypot(dz).max(1.0);
+                let crest = leading_crest(age);
+                // Just arrived: the crest has come this far, and no further than a stride.
+                if crest < distance || crest > distance + 60.0 {
+                    continue;
+                }
+                shore.rings.rotate_right(1);
+                shore.rings[0] = ring.time;
+                let deep = ring.amplitude * 600.0 / (600.0 + distance)
+                    * (1.0 - age as f32 / RING_LIFE).max(0.0);
+                let height = deep * SHOAL;
+                if height < BREAKS {
+                    continue;
+                }
+                shore.surge = height;
+                shore.surge_at = now;
+                self.breaks += 1;
+                if count < BREAKERS {
+                    breakers[count] = Some((
+                        shore.point,
+                        [dx / distance, dz / distance],
+                        height,
+                        shore.cliff,
+                    ));
+                    count += 1;
+                }
+            }
+        }
+        self.find(now, terrain);
+        breakers
+    }
+
     /// Finds shoreline samples for the stretch of coast round the ship at `now`, a few a step.
-    pub fn step(&mut self, now: f64, terrain: &Terrain) {
+    fn find(&mut self, now: f64, terrain: &Terrain) {
         let here = (now / SHORE_STEP) as i64;
         let mut made = 0;
         for index in here - SHORE_BEHIND..here + SHORE_AHEAD {
@@ -165,7 +239,16 @@ impl Surf {
             }
             let swell = terrain::sea_height(shore.point.x, shore.point.z, time);
             let pulse = (0.5 + swell / 2.5).clamp(0.0, 1.0);
-            let colour = foam.map(|c| c * (0.18 + 0.22 * pulse) * (0.7 + 0.3 * shore.cliff));
+            // A ring broken here leaves the foam brighter for a while.
+            let since = (time - shore.surge_at) as f32;
+            let surge = if (0.0..SURGE_LIFE).contains(&since) {
+                (shore.surge / 1.5).min(1.0) * (1.0 - since / SURGE_LIFE)
+            } else {
+                0.0
+            };
+            let colour = foam.map(|c| {
+                c * ((0.18 + 0.22 * pulse) * (0.7 + 0.3 * shore.cliff) + 0.6 * surge).min(1.0)
+            });
             let next = place(Point {
                 y: 0.5,
                 ..shore.point
@@ -248,6 +331,7 @@ fn find_shore(index: i64, terrain: &Terrain) -> Shore {
             z: pz,
         },
         cliff: (inland / CLIFF.1).clamp(0.0, 1.0),
+        ..Shore::default()
     }
 }
 
@@ -311,7 +395,7 @@ mod tests {
         let terrain = Terrain::new(1);
         let mut surf = Surf::default();
         for k in 0..40 {
-            surf.step(f64::from(k) * 0.01, &terrain);
+            surf.step(f64::from(k) * 0.01, &terrain, &[]);
         }
         let found: Vec<f32> = surf
             .shores

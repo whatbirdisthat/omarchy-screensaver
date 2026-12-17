@@ -25,19 +25,74 @@ pub const MAX_DRAW: usize = 6144;
 /// The radiant: where the shower's meteors seem to come from, as a world direction.
 const RADIANT_AZIMUTH: f32 = -0.7;
 const RADIANT_ELEVATION: f32 = 1.05;
-/// Pacing, in seconds: burn-ups several a minute, impacts every 20-40 s, an ocean impact
-/// every 1-2 min, airbursts now and then.
-const BURN_GAP: (f32, f32) = (4.0, 16.0);
-const IMPACT_GAP: (f32, f32) = (20.0, 40.0);
-const OCEAN_GAP: (f32, f32) = (50.0, 85.0);
-const AIR_GAP: (f32, f32) = (50.0, 100.0);
-/// The first minutes show every kind: (time, kind).
-const FIRST_CYCLE: [(f64, Kind); 4] = [
-    (32.0, Kind::Airburst),
-    (55.0, Kind::Mountain),
-    (88.0, Kind::Ocean),
-    (130.0, Kind::Prairie),
+/// Pacing: notable events come as a Poisson process, on average every `NOTABLE_GAP` seconds
+/// (each gap held to `NOTABLE_CLAMP`), burn-ups every `BURN_MEAN`; both quicken and slacken
+/// together with the shower's slow swell, so it has flurries and lulls. The first notable
+/// event comes within `FIRST_NOTABLE` seconds; an ocean strike follows another's no sooner
+/// than `OCEAN_COOL` seconds after it.
+const NOTABLE_GAP: f32 = 28.0;
+const NOTABLE_CLAMP: (f32, f32) = (6.0, 90.0);
+const BURN_MEAN: f32 = 7.0;
+const BURN_CLAMP: (f32, f32) = (1.0, 25.0);
+const FIRST_NOTABLE: (f32, f32) = (12.0, 45.0);
+const OCEAN_COOL: f64 = 60.0;
+/// The shower's swell: two slow waves (periods in seconds), moving the rate between these
+/// multiples of its mean.
+const SWELL_PERIODS: (f64, f64) = (170.0, 67.0);
+const SWELL_RATE: (f32, f32) = (0.35, 1.65);
+/// A notable event, and how often each comes: weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Mountain,
+    Prairie,
+    Ocean,
+    Coast,
+    Airburst,
+    Bolide,
+    DoubleOcean,
+    Earthgrazer,
+}
+pub const PICKS: usize = 8;
+const MIX: [(Pick, u32); PICKS] = [
+    (Pick::Mountain, 22),
+    (Pick::Prairie, 14),
+    (Pick::Ocean, 18),
+    (Pick::Coast, 10),
+    (Pick::Airburst, 14),
+    (Pick::Bolide, 8),
+    (Pick::DoubleOcean, 4),
+    (Pick::Earthgrazer, 6),
 ];
+
+impl Pick {
+    fn is_ocean(self) -> bool {
+        matches!(self, Self::Ocean | Self::Coast | Self::DoubleOcean)
+    }
+}
+/// A fragmenting bolide strikes a mountain this many more times, these seconds apart, within
+/// this azimuth of the first (radians).
+const BOLIDE_MORE: (f32, f32) = (1.0, 4.99);
+const BOLIDE_GAP: (f32, f32) = (0.4, 1.4);
+const BOLIDE_SPREAD: f32 = 0.035;
+/// A double ocean strike's second meteor strikes this much later (s).
+const DOUBLE_GAP: (f32, f32) = (5.0, 12.0);
+/// An earthgrazer skims the upper air for this long (s), between points this far off (m),
+/// this high (m), this far either side of its bearing (radians).
+const GRAZER_TIME: f64 = 9.0;
+const GRAZER_REACH: f32 = 400_000.0;
+const GRAZER_HEIGHT: f32 = 100_000.0;
+const GRAZER_SWEEP: f32 = 1.2;
+/// A coast strike lands to port between the ship and the shore, on a bearing in
+/// `COAST_SECTOR` off the course (radians, negative to port), `COAST_SHORT` metres short of
+/// the shore, coming in from starboard on a bearing in `COAST_ENTRY`, ahead of the ship over
+/// open sea; the eye watches its ring to the shore for up to `COAST_CAP` seconds, lingering
+/// `COAST_LINGER` once it breaks there.
+const COAST_SECTOR: (f32, f32) = (-1.4, -0.35);
+const COAST_SHORT: (f32, f32) = (800.0, 1500.0);
+const COAST_ENTRY: (f32, f32) = (0.35, 0.9);
+const COAST_CAP: f64 = 150.0;
+const COAST_LINGER: f64 = 10.0;
+const COAST_REACH: f32 = 40.0;
 /// The eye follows notable events no more often than this, in seconds.
 const LOOK_GAP: f64 = 12.0;
 /// A flash rises over this long, then decays over the next, in seconds: never a strobe.
@@ -50,7 +105,7 @@ const FLASH_FALL: f32 = 0.4;
 const RING_SPEED: f32 = 15.0;
 const RING_WAVELENGTH: f32 = 150.0;
 const RING_TRAIN: f32 = 450.0;
-const RING_LIFE: f32 = 110.0;
+pub const RING_LIFE: f32 = 110.0;
 pub const RING_PEAK: f32 = 9.0;
 /// A ring crest this high, in metres, lights the sea's lines as fully as the shockwave does.
 pub const RING_GLOW_HEIGHT: f32 = 2.5;
@@ -104,6 +159,10 @@ pub enum Kind {
     Mountain,
     Prairie,
     Ocean,
+    /// An ocean strike towards the shore, whose rings break on the coast.
+    Coast,
+    /// A meteor skimming the upper air across the whole sky.
+    Earthgrazer,
 }
 
 impl Kind {
@@ -114,21 +173,31 @@ impl Kind {
             "mountain" => Self::Mountain,
             "prairie" => Self::Prairie,
             "ocean" => Self::Ocean,
+            "coast" => Self::Coast,
+            "earthgrazer" => Self::Earthgrazer,
             _ => return None,
         })
     }
 
     fn strikes_ground(self) -> bool {
-        matches!(self, Self::Mountain | Self::Prairie | Self::Ocean)
+        matches!(
+            self,
+            Self::Mountain | Self::Prairie | Self::Ocean | Self::Coast
+        )
+    }
+
+    /// An ocean strike: in low over the sea, splashing, raising rings.
+    pub fn is_ocean(self) -> bool {
+        matches!(self, Self::Ocean | Self::Coast)
     }
 
     /// How long after its strike an event's glow and particles last, in seconds.
     fn aftermath(self) -> f64 {
         match self {
-            Self::BurnUp => 0.0,
+            Self::BurnUp | Self::Earthgrazer => 0.0,
             Self::Airburst => 3.0,
             Self::Mountain | Self::Prairie => 16.0,
-            Self::Ocean => 12.0,
+            Self::Ocean | Self::Coast => 12.0,
         }
     }
 
@@ -138,7 +207,8 @@ impl Kind {
             Self::BurnUp => 0.8,
             Self::Airburst => 1.6,
             Self::Mountain | Self::Prairie => 1.3,
-            Self::Ocean => APPROACH,
+            Self::Ocean | Self::Coast => APPROACH,
+            Self::Earthgrazer => GRAZER_TIME,
         }
     }
 }
@@ -190,7 +260,7 @@ impl Event {
     pub fn progress(&self, time: f64) -> f32 {
         let span = (self.strike - self.start) as f32;
         let t = ((time - self.start) as f32 / span.max(1e-3)).clamp(0.0, 1.0);
-        if self.kind == Kind::Ocean {
+        if self.kind.is_ocean() {
             (t - SLOWING * t * t / 2.0) / (1.0 - SLOWING / 2.0)
         } else {
             t
@@ -282,6 +352,10 @@ pub struct Watch {
     motion: f32,
     peak: f32,
     peak_time: f64,
+    /// Where the crest is watched to: the shore, for a coast strike; else the ship.
+    pub toward: Option<Point>,
+    /// The watch ends by this long after the strike, whatever.
+    cap: f64,
 }
 
 /// The leading crest's distance from its ring's origin, `age` seconds after the strike.
@@ -323,10 +397,15 @@ pub struct Shower {
     particles: Vec<Particle>,
     pub rings: [Option<Ring>; MAX_RINGS],
     next_burn: f64,
-    next_air: f64,
-    next_impact: f64,
-    next_ocean: f64,
-    first: usize,
+    next_notable: f64,
+    /// No ocean strike starts before this.
+    ocean_ready: f64,
+    /// The swell's phases, in turns.
+    swell: (f64, f64),
+    /// How many of each notable event have started.
+    pub picked: [u32; PICKS],
+    /// Coast strikes' shore points, by strike time.
+    shores: [Option<(f64, Point)>; 4],
     /// Whether to schedule meteors at all; a development hook turns it off to show one.
     pub scheduled: bool,
     last_look: f64,
@@ -377,23 +456,20 @@ fn direction(from: Point, to: Point) -> (f32, f32) {
 impl Shower {
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed ^ 0x4d45_5445);
-        let mut gap = |range: (f32, f32)| f64::from(rng.range(range.0, range.1));
-        let (next_burn, next_air, next_impact, next_ocean) = (
-            4.0 + gap((0.0, 4.0)),
-            FIRST_CYCLE[3].0 + gap(AIR_GAP),
-            FIRST_CYCLE[3].0 + gap(IMPACT_GAP),
-            FIRST_CYCLE[3].0 + gap(OCEAN_GAP),
-        );
+        let next_burn = f64::from(rng.range(2.0, 8.0));
+        let next_notable = f64::from(rng.range(FIRST_NOTABLE.0, FIRST_NOTABLE.1));
+        let swell = (f64::from(rng.unit()), f64::from(rng.unit()));
         Self {
             rng,
             events: [None; MAX_EVENTS],
             particles: vec![Particle::default(); MAX_PARTICLES],
             rings: [None; MAX_RINGS],
             next_burn,
-            next_air,
-            next_impact,
-            next_ocean,
-            first: 0,
+            next_notable,
+            ocean_ready: 0.0,
+            swell,
+            picked: [0; PICKS],
+            shores: [None; 4],
             scheduled: true,
             last_look: f64::MIN,
             strikes: [None; 4],
@@ -458,7 +534,7 @@ impl Shower {
             // From the moment it shows, the eye aims between the meteor (a second or so ahead,
             // for its spring's lag) and the splash to come, leaning onto the splash as it nears,
             // so it is turned and settled when the meteor strikes.
-            if event.kind == Kind::Ocean && now < event.strike {
+            if event.kind.is_ocean() && now < event.strike {
                 let splash = Point {
                     y: SPLASH_SIGHT,
                     ..event.to
@@ -472,7 +548,15 @@ impl Shower {
             }
         }
         self.watch_ring(now, dt as f32, at, motion);
-        self.surf.step(now, terrain);
+        // Rings reaching the shore break there: a splash-up at a cliff, a run-up on a beach.
+        for (point, seaward, height, cliff) in self
+            .surf
+            .step(now, terrain, &self.rings)
+            .into_iter()
+            .flatten()
+        {
+            self.splash.breaker(point, seaward, height, cliff);
+        }
         self.move_particles(dt as f32);
         self.splash.step(now, dt as f32, at);
     }
@@ -485,14 +569,20 @@ impl Shower {
             return;
         };
         let age = now - watch.strike;
+        let target = watch.toward.unwrap_or(at);
         let (dx, dz) = (
-            (at.x - watch.origin.x) as f32,
-            (at.z - watch.origin.z) as f32,
+            (target.x - watch.origin.x) as f32,
+            (target.z - watch.origin.z) as f32,
         );
         let distance = dx.hypot(dz).max(1.0);
         let crest = leading_crest(age);
         watch.motion += (motion - watch.motion) * (dt / MOTION_SMOOTHING).min(1.0);
-        if watch.arrived.is_none() && crest >= distance - HULL {
+        let reach = if watch.toward.is_some() {
+            COAST_REACH
+        } else {
+            HULL
+        };
+        if watch.arrived.is_none() && crest >= distance - reach {
             watch.arrived = Some(now);
         }
         if watch.arrived.is_some() && watch.motion > watch.peak {
@@ -500,17 +590,27 @@ impl Shower {
             watch.peak_time = now;
         }
         let settled = watch.arrived.is_some_and(|arrived| {
-            now - arrived > SETTLE.2
-                || (now - watch.peak_time > SETTLE.0 && watch.motion < SETTLE.1 * watch.peak)
+            if watch.toward.is_some() {
+                // At the shore: linger on the breakers a while.
+                now - arrived > COAST_LINGER
+            } else {
+                now - arrived > SETTLE.2
+                    || (now - watch.peak_time > SETTLE.0 && watch.motion < SETTLE.1 * watch.peak)
+            }
         });
-        if settled || age > WATCH_CAP {
+        if settled || age > watch.cap {
             self.watch = None;
             return;
         }
         if age < SPLASH_HOLD {
             return;
         }
-        let along = crest.clamp(0.0, (distance - NEAR_WATER).max(0.0)) / distance;
+        let nearest = if watch.toward.is_some() {
+            0.0
+        } else {
+            NEAR_WATER
+        };
+        let along = crest.clamp(0.0, (distance - nearest).max(0.0)) / distance;
         let aim = Point {
             x: watch.origin.x + f64::from(dx * along),
             y: 0.0,
@@ -522,52 +622,99 @@ impl Shower {
     }
 
     fn schedule(&mut self, now: f64, terrain: &Terrain, heave: f32) {
-        // The first cycle's events wait for somewhere to happen, tick by tick.
-        while self.first < FIRST_CYCLE.len() && now >= FIRST_CYCLE[self.first].0 {
-            if !self.spawn(FIRST_CYCLE[self.first].1, now, None, terrain, heave) {
-                break;
-            }
-            self.first += 1;
-        }
+        let rate = self.swell_rate(now);
         if now >= self.next_burn {
             self.spawn(Kind::BurnUp, now, None, terrain, heave);
-            self.next_burn = now + f64::from(self.rng.range(BURN_GAP.0, BURN_GAP.1));
+            self.next_burn = now + self.gap(BURN_MEAN, BURN_CLAMP, rate);
         }
-        if self.first < FIRST_CYCLE.len() {
+        if now < self.next_notable {
             return;
         }
-        if now >= self.next_air {
-            self.spawn(Kind::Airburst, now, None, terrain, heave);
-            self.next_air = now + f64::from(self.rng.range(AIR_GAP.0, AIR_GAP.1));
-        }
-        // An ocean meteor shows long before it strikes, so it sets off early to strike on the
-        // impact's beat, as a ground strike spawned then would.
-        let ocean = self.next_impact >= self.next_ocean;
-        let early = if ocean {
-            APPROACH - Kind::Mountain.lead()
-        } else {
-            0.0
-        };
-        if now >= self.next_impact - early {
-            let kind = if ocean {
-                Kind::Ocean
-            } else if self.rng.unit() < 0.5 {
-                Kind::Mountain
-            } else {
-                Kind::Prairie
-            };
-            let beat = self.next_impact.max(now - early);
-            let strike = ocean.then_some(beat + Kind::Mountain.lead());
-            if self.spawn_at(kind, now, None, strike, terrain, heave) {
-                let base = if ocean { beat } else { now };
-                self.next_impact = base + f64::from(self.rng.range(IMPACT_GAP.0, IMPACT_GAP.1));
-                if ocean {
-                    self.next_ocean = base + f64::from(self.rng.range(OCEAN_GAP.0, OCEAN_GAP.1));
-                }
-            } else {
-                // Nowhere this time: try again in a moment, somewhere else.
-                self.next_impact = now + early + RETRY;
+        let pick = self.pick(now);
+        if self.start(pick, now, terrain, heave) {
+            self.picked[pick as usize] += 1;
+            if pick.is_ocean() {
+                self.ocean_ready = now + APPROACH + OCEAN_COOL;
             }
+            self.next_notable = now + self.gap(NOTABLE_GAP, NOTABLE_CLAMP, rate);
+        } else {
+            // Nowhere this time: try again in a moment, perhaps something else.
+            self.next_notable = now + RETRY;
+        }
+    }
+
+    /// The shower's rate now, as a multiple of its mean: two slow waves, seeded.
+    pub fn swell_rate(&self, now: f64) -> f32 {
+        let wave =
+            |period: f64, phase: f64| ((now / period + phase) * std::f64::consts::TAU).sin() as f32;
+        let n = 0.5
+            + 0.5
+                * (0.6 * wave(SWELL_PERIODS.0, self.swell.0)
+                    + 0.4 * wave(SWELL_PERIODS.1, self.swell.1));
+        SWELL_RATE.0 + (SWELL_RATE.1 - SWELL_RATE.0) * n
+    }
+
+    /// An exponential gap with `mean` seconds at a rate of 1, held to `clamp`.
+    fn gap(&mut self, mean: f32, clamp: (f32, f32), rate: f32) -> f64 {
+        let u = self.rng.unit().max(1e-6);
+        f64::from((-u.ln() * mean / rate.max(1e-3)).clamp(clamp.0, clamp.1))
+    }
+
+    /// A notable event from the mix; no ocean strike while the last one's is still on.
+    fn pick(&mut self, now: f64) -> Pick {
+        let ocean_ok = now >= self.ocean_ready;
+        let allowed = |p: &Pick| ocean_ok || !p.is_ocean();
+        let total: u32 = MIX.iter().filter(|(p, _)| allowed(p)).map(|m| m.1).sum();
+        let mut r = (self.rng.unit() * total as f32) as u32;
+        for &(p, w) in MIX.iter().filter(|(p, _)| allowed(p)) {
+            if r < w {
+                return p;
+            }
+            r -= w;
+        }
+        Pick::Mountain
+    }
+
+    /// Starts a notable event: one meteor, or a bolide's fragments, or two ocean strikes.
+    fn start(&mut self, pick: Pick, now: f64, terrain: &Terrain, heave: f32) -> bool {
+        let one = |kind| (kind, None);
+        let (kind, place) = match pick {
+            Pick::Mountain => one(Kind::Mountain),
+            Pick::Prairie => one(Kind::Prairie),
+            Pick::Ocean | Pick::DoubleOcean => one(Kind::Ocean),
+            Pick::Coast => one(Kind::Coast),
+            Pick::Airburst => one(Kind::Airburst),
+            Pick::Earthgrazer => one(Kind::Earthgrazer),
+            Pick::Bolide => (Kind::Mountain, Some((self.rng.range(-0.55, 0.55), 0.0))),
+        };
+        if !self.spawn(kind, now, place, terrain, heave) {
+            return false;
+        }
+        match pick {
+            Pick::Bolide => {
+                // Fragments strike the same mountainside, one after another.
+                let azimuth = place.map_or(0.0, |p| p.0);
+                let more = self.rng.range(BOLIDE_MORE.0, BOLIDE_MORE.1) as usize;
+                let mut at = now + Kind::Mountain.lead();
+                for _ in 0..more {
+                    at += f64::from(self.rng.range(BOLIDE_GAP.0, BOLIDE_GAP.1));
+                    let a = azimuth + self.rng.range(-BOLIDE_SPREAD, BOLIDE_SPREAD);
+                    self.queue(Kind::Mountain, Some((a, 0.0)), at);
+                }
+            }
+            Pick::DoubleOcean => {
+                let at = now + APPROACH + f64::from(self.rng.range(DOUBLE_GAP.0, DOUBLE_GAP.1));
+                self.queue(Kind::Ocean, None, at);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Queues an event of `kind` to strike at `strike`.
+    fn queue(&mut self, kind: Kind, place: Option<(f32, f32)>, strike: f64) {
+        if let Some(slot) = self.pending.iter().position(Option::is_none) {
+            self.pending[slot] = Some((kind, place, strike));
         }
     }
 
@@ -599,9 +746,9 @@ impl Shower {
         let Some(slot) = self.events.iter().position(Option::is_none) else {
             return false;
         };
-        if kind == Kind::Ocean {
+        if kind.is_ocean() {
             let strike = strike.unwrap_or(now + APPROACH);
-            let Some(event) = self.ocean(now, strike, place, terrain, heave) else {
+            let Some(event) = self.ocean(kind, now, strike, place, terrain, heave) else {
                 return false;
             };
             self.events[slot] = Some(event);
@@ -658,16 +805,31 @@ impl Shower {
                     struck: false,
                 }
             }
-            Kind::Mountain | Kind::Prairie | Kind::Ocean => {
+            Kind::Earthgrazer => {
+                // In low on one side of the sky, out low on the other, skimming the upper air.
+                let (s0, c0) = (azimuth - GRAZER_SWEEP).sin_cos();
+                let (s1, c1) = (azimuth + GRAZER_SWEEP).sin_cos();
+                Event {
+                    kind,
+                    start: now,
+                    strike: now + GRAZER_TIME,
+                    from: at.offset([s0 * GRAZER_REACH, GRAZER_HEIGHT, c0 * GRAZER_REACH]),
+                    to: at.offset([s1 * GRAZER_REACH, GRAZER_HEIGHT, c1 * GRAZER_REACH]),
+                    size,
+                    struck: false,
+                }
+            }
+            Kind::Mountain | Kind::Prairie | Kind::Ocean | Kind::Coast => {
                 let target = match place {
-                    Some((_, distance)) => {
+                    // A distance of zero or less: find somewhere along this bearing.
+                    Some((_, distance)) if distance > 0.0 => {
                         let [height, _] = terrain.ground_at(
                             at.x + f64::from(sa * distance),
                             at.z + f64::from(ca * distance),
                         );
                         Some(out(distance, height))
                     }
-                    None => find_target(kind, at, sa, ca, terrain, &mut rng),
+                    _ => find_target(kind, at, sa, ca, terrain, &mut rng),
                 };
                 let Some(target) = target else {
                     return false;
@@ -692,14 +854,20 @@ impl Shower {
             None => event,
         };
         self.events[slot] = Some(event);
-        // The eye follows what deserves it: impacts, airbursts, big streaks overhead.
+        // The eye follows what deserves it: impacts, airbursts, big streaks overhead, and an
+        // earthgrazer at the middle of its run.
         let notable = match kind {
             Kind::BurnUp => size > 0.9 && direction(at, event.to).1 > 0.8,
             _ => true,
         };
         if notable && now - self.last_look >= LOOK_GAP {
             self.last_look = now;
-            let (azimuth, elevation) = direction(at, event.to);
+            let focus = if kind == Kind::Earthgrazer {
+                event.from.lerp(event.to, 0.5)
+            } else {
+                event.to
+            };
+            let (azimuth, elevation) = direction(at, focus);
             let hold = event.strike + if kind == Kind::BurnUp { 1.0 } else { 4.0 };
             self.look = Some((azimuth, elevation.max(0.02), hold));
         }
@@ -720,6 +888,7 @@ impl Shower {
     /// low path in from the open sea, its ground track clear of land.
     fn ocean(
         &mut self,
+        kind: Kind,
         now: f64,
         strike: f64,
         place: Option<(f32, f32)>,
@@ -730,23 +899,57 @@ impl Shower {
         let at = eye(now, heave);
         let heading = terrain::ship_heading(now) as f32;
         let mut rng = Rng::new(self.rng.next_u64());
+        let coast = kind == Kind::Coast;
+        let (sector, hooked) = if coast {
+            (COAST_SECTOR, COAST_SECTOR)
+        } else {
+            (OCEAN_SECTOR, HOOK_SECTOR)
+        };
         let bearing = match place {
             Some((azimuth, _)) => {
                 let off = wrap_angle(ship::rest_azimuth(now) + azimuth - heading);
-                off.clamp(HOOK_SECTOR.0, HOOK_SECTOR.1)
+                off.clamp(hooked.0, hooked.1)
             }
-            None => rng.range(OCEAN_SECTOR.0, OCEAN_SECTOR.1),
+            None => rng.range(sector.0, sector.1),
         };
         let (sa, ca) = (heading + bearing).sin_cos();
-        let target = match place {
-            Some((_, distance)) => Some(Point {
+        // A coast strike lands short of the shore on its bearing.
+        let shore = if coast {
+            let ahead = |d: f32| {
+                let (x, z) = (at.x + f64::from(sa * d), at.z + f64::from(ca * d));
+                (Point { x, y: 0.0, z }, terrain.ground_at(x, z)[1])
+            };
+            let mut d = 300.0;
+            while d < 6000.0 && ahead(d).1 < 0.5 {
+                d += 50.0;
+            }
+            let short = d - rng.range(COAST_SHORT.0, COAST_SHORT.1);
+            if d >= 6000.0 || short < 300.0 {
+                return None;
+            }
+            Some((ahead(d).0, short))
+        } else {
+            None
+        };
+        let target = match (place, shore) {
+            (_, Some((_, short))) => Some(Point {
+                x: at.x + f64::from(sa * short),
+                y: 0.0,
+                z: at.z + f64::from(ca * short),
+            }),
+            (Some((_, distance)), None) => Some(Point {
                 x: at.x + f64::from(sa * distance),
                 y: 0.0,
                 z: at.z + f64::from(ca * distance),
             }),
-            None => find_target(Kind::Ocean, at, sa, ca, terrain, &mut rng),
+            (None, None) => find_target(Kind::Ocean, at, sa, ca, terrain, &mut rng),
         }?;
-        let entry = (bearing - rng.range(ENTRY_GAP.0, ENTRY_GAP.1)).max(HOOK_SECTOR.0 * 0.6);
+        // A coast meteor comes in from starboard, over open sea ahead of the ship.
+        let entry = if coast {
+            rng.range(COAST_ENTRY.0, COAST_ENTRY.1)
+        } else {
+            (bearing - rng.range(ENTRY_GAP.0, ENTRY_GAP.1)).max(HOOK_SECTOR.0 * 0.6)
+        };
         let (se, ce) = (heading + entry).sin_cos();
         let mut from = Point {
             x: at.x + f64::from(se * ENTRY_DISTANCE),
@@ -765,8 +968,13 @@ impl Shower {
         if !over_sea {
             return None;
         }
+        if let Some((point, _)) = shore
+            && let Some(slot) = self.shores.iter().position(Option::is_none)
+        {
+            self.shores[slot] = Some((strike, point));
+        }
         Some(Event {
-            kind: Kind::Ocean,
+            kind,
             start,
             strike,
             from,
@@ -786,7 +994,7 @@ impl Shower {
         let mut rng = Rng::new(self.rng.next_u64());
         let at = event.to;
         match event.kind {
-            Kind::BurnUp => {}
+            Kind::BurnUp | Kind::Earthgrazer => {}
             Kind::Airburst => {
                 // Fragments rush on along the meteor's line, spreading.
                 let along = [
@@ -851,9 +1059,22 @@ impl Shower {
                     );
                 }
             }
-            Kind::Ocean => {
+            Kind::Ocean | Kind::Coast => {
                 self.splash.start(at, now, event.size, event.down());
+                // A coast strike's watch follows its ring to the shore.
+                let toward = self
+                    .shores
+                    .iter_mut()
+                    .find(|s| s.is_some_and(|(t, _)| (t - event.strike).abs() < 1e-6))
+                    .and_then(Option::take)
+                    .map(|(_, point)| point);
                 self.watch = Some(Watch {
+                    toward,
+                    cap: if toward.is_some() {
+                        COAST_CAP
+                    } else {
+                        WATCH_CAP
+                    },
                     origin: at,
                     strike: now,
                     arrived: None,
@@ -964,13 +1185,13 @@ impl Shower {
         for event in self.events() {
             let t = (time - event.start) as f32;
             let span = (event.strike - event.start) as f32;
-            if event.kind == Kind::Ocean && t >= 0.0 && t < span {
+            if event.kind.is_ocean() && t >= 0.0 && t < span {
                 approach(event, time, eye_now, mood, scale, place, out, &push);
             } else if t >= 0.0 && t < span {
                 // The streak: its head, and a trail behind.
                 let s = t / span;
                 let bright = match event.kind {
-                    Kind::BurnUp => (s * std::f32::consts::PI).sin(),
+                    Kind::BurnUp | Kind::Earthgrazer => (s * std::f32::consts::PI).sin(),
                     _ => 0.35 + 0.65 * s,
                 } * event.size;
                 let tail = (s - 0.35).max(0.0);
@@ -1022,7 +1243,7 @@ impl Shower {
                 }
             }
             let after = (time - event.strike) as f32;
-            if after >= 0.0 && event.kind != Kind::BurnUp {
+            if after >= 0.0 && !matches!(event.kind, Kind::BurnUp | Kind::Earthgrazer) {
                 let Some(p) = place(event.to) else {
                     continue;
                 };
@@ -1033,7 +1254,7 @@ impl Shower {
                 if level > 0.0 {
                     let reach = match event.kind {
                         Kind::Airburst => 90.0,
-                        Kind::Ocean => 70.0,
+                        Kind::Ocean | Kind::Coast => 70.0,
                         _ => 110.0,
                     };
                     push(
@@ -1797,67 +2018,99 @@ mod tests {
         assert!(level(FLASH_RISE + FLASH_FALL) < 1e-6);
     }
 
-    /// Ten minutes of shower over the real terrain at 30 Hz: when each kind first strikes, and
-    /// every ground strike's time and kind.
-    fn shower_run() -> ([Option<f64>; 5], Vec<(f64, Kind)>, usize) {
-        let terrain = Terrain::new(1);
-        let mut shower = Shower::new(1);
-        let kinds = [
-            Kind::BurnUp,
-            Kind::Airburst,
-            Kind::Mountain,
-            Kind::Prairie,
-            Kind::Ocean,
-        ];
-        let (mut first, mut strikes, mut burns) = ([None; 5], Vec::new(), 0);
-        let dt = 1.0 / 30.0;
-        for i in 0..18_000 {
+    /// A shower of `seed` over the real terrain at 20 Hz for `seconds`: when each notable event
+    /// started, when each ocean meteor struck, how many burn-ups, and how many of each pick.
+    fn shower_run(
+        seed: u64,
+        terrain: &Terrain,
+        seconds: f64,
+    ) -> (Vec<f64>, Vec<f64>, usize, [u32; PICKS]) {
+        let mut shower = Shower::new(seed);
+        let dt = 1.0 / 20.0;
+        let (mut notable, mut oceans, mut burns) = (Vec::new(), Vec::new(), 0);
+        for i in 0..(seconds * 20.0) as usize {
             let time = i as f64 * dt;
-            let before: Vec<Event> = shower.events().copied().collect();
-            shower.step(time, dt, &terrain, 0.0, 0.0);
-            for event in shower.events() {
-                if event.kind == Kind::BurnUp && !before.iter().any(|e| e == event) {
-                    burns += 1;
+            let (picked, before): (u32, Vec<Event>) = (
+                shower.picked.iter().sum(),
+                shower.events().copied().collect(),
+            );
+            shower.step(time, dt, terrain, 0.0, 0.0);
+            if shower.picked.iter().sum::<u32>() != picked {
+                notable.push(time + dt);
+            }
+            burns += shower
+                .events()
+                .filter(|e| e.kind == Kind::BurnUp && !before.contains(e))
+                .count();
+            for (kind, _) in shower.strikes.into_iter().flatten() {
+                if kind.is_ocean() {
+                    oceans.push(time + dt);
                 }
             }
-            for (kind, _) in shower.strikes.into_iter().flatten() {
-                strikes.push((time + dt, kind));
-            }
-            for event in shower.events() {
-                let k = kinds.iter().position(|&k| k == event.kind).unwrap_or(0);
-                first[k].get_or_insert(time + dt);
-            }
         }
-        (first, strikes, burns)
+        (notable, oceans, burns, shower.picked)
     }
 
     #[test]
-    fn the_shower_shows_every_kind_in_three_minutes_then_keeps_its_pace() {
-        let (first, strikes, burns) = shower_run();
-        for (k, at) in first.iter().enumerate() {
-            assert!(at.is_some_and(|t| t < 180.0), "kind {k} first at {at:?}");
+    fn the_shower_waxes_and_wanes_but_keeps_its_promises() {
+        let terrain = Terrain::new(1);
+        let (minutes, seeds) = (8.0, 12u64);
+        let (mut gaps, mut kinds_seen, mut totals, mut burns) =
+            (Vec::new(), Vec::new(), [0u32; PICKS], 0);
+        for seed in 1..=seeds {
+            let (notable, oceans, burned, picked) = shower_run(seed, &terrain, minutes * 60.0);
+            // Something notable within the first minute, every run.
+            assert!(
+                notable.first().is_some_and(|&t| t < 60.0),
+                "seed {seed}: {notable:?}"
+            );
+            gaps.extend(notable.windows(2).map(|w| w[1] - w[0]));
+            // Ocean strikes keep their distance, but for a double strike's second: no more
+            // close pairs than doubles started.
+            let mut close = 0;
+            for w in oceans.windows(2) {
+                let gap = w[1] - w[0];
+                close += u32::from(gap < 15.0);
+                assert!(
+                    !(15.0..OCEAN_COOL - 1.0).contains(&gap),
+                    "seed {seed}: {oceans:?}"
+                );
+            }
+            assert!(
+                close <= picked[Pick::DoubleOcean as usize],
+                "seed {seed}: {close} close pairs, {} doubles: {oceans:?}",
+                picked[Pick::DoubleOcean as usize]
+            );
+            kinds_seen.push(picked.iter().filter(|&&n| n > 0).count());
+            for (total, n) in totals.iter_mut().zip(picked) {
+                *total += n;
+            }
+            burns += burned;
         }
-        // After the first cycle: impacts every 20-40 s, the sea every 1-2 minutes.
-        let later: Vec<f64> = strikes
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        let (shortest, longest) = gaps
             .iter()
-            .filter(|(t, k)| *t > 180.0 && *k != Kind::Airburst)
-            .map(|(t, _)| *t)
-            .collect();
-        for pair in later.windows(2) {
-            let gap = pair[1] - pair[0];
-            assert!((15.0..=45.0).contains(&gap), "impact gap {gap}: {later:?}");
-        }
-        let oceans: Vec<f64> = strikes
-            .iter()
-            .filter(|(t, k)| *t > 180.0 && *k == Kind::Ocean)
-            .map(|(t, _)| *t)
-            .collect();
-        assert!(oceans.len() >= 3, "{oceans:?}");
-        for pair in oceans.windows(2) {
-            assert!(pair[1] - pair[0] <= 130.0, "{oceans:?}");
-        }
-        // Several burn-ups a minute.
-        assert!(burns >= 3 * 10, "{burns} burn-ups in ten minutes");
+            .fold((f64::MAX, 0.0f64), |(lo, hi), &g| (lo.min(g), hi.max(g)));
+        eprintln!(
+            "PACE mean gap {mean:.1} s, {shortest:.1}..{longest:.1}; kinds per run {kinds_seen:?}; totals {totals:?}; burn-ups {:.1} a minute",
+            burns as f64 / (minutes * seeds as f64)
+        );
+        assert!((18.0..40.0).contains(&mean), "mean gap {mean}");
+        // Flurries and lulls.
+        assert!(shortest < 12.0 && longest > 50.0, "{shortest} {longest}");
+        // Every kind comes up, and a run sees most of them.
+        assert!(totals.iter().all(|&n| n > 0), "{totals:?}");
+        assert!(kinds_seen.iter().all(|&k| k >= 5), "{kinds_seen:?}");
+        assert!(burns as f64 / (minutes * seeds as f64) >= 3.0, "{burns}");
+    }
+
+    #[test]
+    fn each_run_is_its_own_but_a_seed_repeats() {
+        let terrain = Terrain::new(1);
+        let a = shower_run(1, &terrain, 150.0).0;
+        let b = shower_run(2, &terrain, 150.0).0;
+        assert_ne!(a, b, "two seeds, the same show");
+        assert_eq!(a, shower_run(1, &terrain, 150.0).0, "one seed, two shows");
     }
 
     #[test]

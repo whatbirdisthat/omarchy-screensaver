@@ -65,6 +65,12 @@ const FOCAL_1080: f32 = 1371.0;
 const SHEET_LIFE: f32 = 24.0;
 /// Drops a slam of strength 1 throws from the bow.
 const BOW_SPRAY: f32 = 160.0;
+/// A breaker on the shore: spray up a cliff this many times the wave's height (m), drops per
+/// metre of wave and at most, spread this far along the shore either side (m).
+const SPLASH_UP: f32 = 14.0;
+const BREAKER_DROPS: f32 = 120.0;
+const BREAKER_MOST: usize = 360;
+const BREAKER_SPREAD: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Bit {
@@ -308,6 +314,43 @@ impl Splashes {
                     size: rng.range(0.6, 1.2),
                 };
             }
+        }
+    }
+
+    /// A ring breaking on the shore at `point`, `height` metres high there: a cliff throws a
+    /// sheet of spray up its face and back out to sea along `seaward` (a unit vector east and
+    /// north), a beach a low run-up of foam and spray.
+    pub fn breaker(&mut self, point: Point, seaward: [f32; 2], height: f32, cliff: f32) {
+        let Self {
+            rng, drops, cursor, ..
+        } = self;
+        let along = [seaward[1], -seaward[0]];
+        // Up to the height a splash-up of this wave would reach against a cliff.
+        let rise = SPLASH_UP * height * (0.25 + 0.75 * cliff);
+        let up = (2.0 * GRAVITY * rise).sqrt();
+        let count = ((BREAKER_DROPS * height) as usize).min(BREAKER_MOST);
+        for _ in 0..count {
+            let spread = rng.range(-BREAKER_SPREAD, BREAKER_SPREAD);
+            let out = rng.range(1.0, 7.0) * (1.0 - 0.5 * cliff);
+            emit(
+                drops,
+                cursor,
+                Drop {
+                    bit: if rng.unit() < 0.25 {
+                        Bit::Ligament
+                    } else {
+                        Bit::Drop
+                    },
+                    pos: point.offset([along[0] * spread, 0.5, along[1] * spread]),
+                    vel: [
+                        seaward[0] * out + along[0] * rng.range(-2.0, 2.0),
+                        up * rng.range(0.5, 1.0),
+                        seaward[1] * out + along[1] * rng.range(-2.0, 2.0),
+                    ],
+                    r: radius(rng, DROP_SKEW, height.min(2.0)),
+                    age: 0.0,
+                },
+            );
         }
     }
 

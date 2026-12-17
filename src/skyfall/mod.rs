@@ -1374,7 +1374,11 @@ mod tests {
 
     #[test]
     fn frames_stay_within_the_luma_limits() {
+        // The scenery's own limits. Meteors are off: a flash at this small size covers far
+        // more than the brightest 0.01% of pixels, and objects are held to their own cap
+        // (max 50% over a small area) by `meteors::blend`.
         let mut scene = Scene::new(3);
+        scene.shower.scheduled = false;
         let mut canvas = vec![0u8; 480 * 270 * 4];
         let mut last = 0.0;
         for seconds in [2.0, 10.0, 25.0, 40.0, 61.0] {
@@ -1969,6 +1973,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_coast_strikes_rings_break_on_the_shore_while_the_eye_watches() {
+        // A coast strike to port, its ring watched to the shore, where it breaks.
+        let mut scene = Scene::with_mood(1, &mood::NIGHT);
+        scene.set_threads(1);
+        let strike = 12.0;
+        // Rest is 50 degrees to port of the course; the strike lands about 80 to port.
+        scene.inject(Kind::Coast, Some((-30f32.to_radians(), 1.0)), strike);
+        let dt = 1.0 / 120.0;
+        let (mut toward, mut arrived, mut ended, mut first_break) = (None, None, None, None);
+        for _ in 0..(180 * 120) {
+            scene.step(dt);
+            let now = scene.time;
+            match scene.shower.watch {
+                Some(w) => {
+                    toward = toward.or(w.toward);
+                    arrived = arrived.or(w.arrived);
+                }
+                None if toward.is_some() && ended.is_none() => ended = Some(now),
+                None => {}
+            }
+            if first_break.is_none() && scene.shower.surf.breaks > 0 {
+                first_break = Some(now);
+            }
+        }
+        eprintln!(
+            "COAST toward {toward:?} arrived {arrived:?} first break {first_break:?} ended {ended:?} breaks {}",
+            scene.shower.surf.breaks
+        );
+        // Each of the strike's two rings breaks once at each place along the shore, at most.
+        let breaks = scene.shower.surf.breaks;
+        assert!((1..=128).contains(&breaks), "{breaks} breaks");
+        let shore = toward.expect("the watch looked to the shore");
+        let (x, z) = terrain::ship_position(strike);
+        let off = (shore.x - x).hypot(shore.z - z);
+        assert!((800.0..6000.0).contains(&off), "shore {off} m off");
+        let (arrived, broke, ended) = (
+            arrived.expect("the crest reached the shore"),
+            first_break.expect("the ring broke on the shore"),
+            ended.expect("the watch ended"),
+        );
+        // The ring breaks as the crest arrives, and the eye lingers on it, within the cap.
+        assert!(
+            (broke - arrived).abs() < 10.0,
+            "broke {broke} arrived {arrived}"
+        );
+        assert!(
+            ended > arrived + 5.0 && ended - strike <= 150.5,
+            "{arrived} {ended}"
+        );
     }
 
     #[test]
