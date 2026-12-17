@@ -11,6 +11,7 @@ use super::{
     palette::{hex, luma},
     ship,
     splash::{self, Splashes},
+    surf::Surf,
     terrain::{self, Terrain},
     vector::{Band, End, line},
 };
@@ -342,6 +343,8 @@ pub struct Shower {
     pub rings_drawn: bool,
     /// The eye's watch on the last ocean strike's ring, while it lasts.
     pub watch: Option<Watch>,
+    /// Whitecaps and the shore's foam.
+    pub surf: Surf,
 }
 
 /// The unit vector towards the radiant.
@@ -399,6 +402,7 @@ impl Shower {
             splash: Splashes::new(seed),
             rings_drawn: std::env::var_os("SKYFALL_RINGS").is_none_or(|v| v != "0"),
             watch: None,
+            surf: Surf::default(),
         }
     }
 
@@ -468,6 +472,7 @@ impl Shower {
             }
         }
         self.watch_ring(now, dt as f32, at, motion);
+        self.surf.step(now, terrain);
         self.move_particles(dt as f32);
         self.splash.step(now, dt as f32, at);
     }
@@ -937,6 +942,7 @@ impl Shower {
         time: f64,
         mood: &Mood,
         scale: f32,
+        gain: f32,
         place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
         out: &mut Vec<Draw>,
     ) {
@@ -1147,6 +1153,16 @@ impl Shower {
                 }
             }
         }
+        // Surf is always there, so it fades in with the scene.
+        self.surf.draw_list(
+            time,
+            self.splash.eye(),
+            water.map(|c| (c * 1.25).min(255.0) * gain),
+            scale,
+            place,
+            out,
+            &push,
+        );
         self.splash.draw_list(
             time,
             &splash::Palette {
@@ -1865,7 +1881,14 @@ mod tests {
                 .count()
         };
         for (time, at_least) in [(2.0, 1), (8.0, 1), (20.0, 2)] {
-            shower.draw_list(time, &crate::skyfall::mood::NIGHT, 1.0, &place, &mut out);
+            shower.draw_list(
+                time,
+                &crate::skyfall::mood::NIGHT,
+                1.0,
+                1.0,
+                &place,
+                &mut out,
+            );
             let lit = count(&out);
             eprintln!("RINGDRAW t={time}: {} items, {lit} lit lines", out.len());
             assert!(

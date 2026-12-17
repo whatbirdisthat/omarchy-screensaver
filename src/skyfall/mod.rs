@@ -18,6 +18,7 @@ pub mod profile;
 pub mod ship;
 pub mod sky;
 pub mod splash;
+pub mod surf;
 pub mod terrain;
 pub mod vector;
 
@@ -402,8 +403,14 @@ impl Scene {
                 };
                 Some((x, y, depth))
             };
-            self.shower
-                .draw_list(time, mood, height as f32 / 1080.0, &place, &mut self.draws);
+            self.shower.draw_list(
+                time,
+                mood,
+                height as f32 / 1080.0,
+                gain,
+                &place,
+                &mut self.draws,
+            );
         }
         sample[Stage::ObjectsStep as usize] = ms(listing) + std::mem::take(&mut self.shower_ms);
         let draws = &self.draws;
@@ -1825,6 +1832,31 @@ mod tests {
                 rows.iter().take(20).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// What the scene lists to draw out to sea with no events: whitecaps should be there.
+    #[test]
+    #[ignore]
+    fn surf_probe() {
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.shower.scheduled = false;
+        let heading = terrain::ship_heading(0.0) as f32;
+        scene.look(heading + 0.44, 0.0, 999.0);
+        let mut canvas = vec![0u8; 960 * 540 * 4];
+        for _ in 0..(20 * 120) {
+            scene.step(1.0 / 120.0);
+        }
+        scene.render(&mut canvas, 960, 540, 1).unwrap();
+        let lines = scene
+            .draws
+            .iter()
+            .filter(|d| matches!(d, Draw::Line(..)))
+            .count();
+        eprintln!(
+            "SURF draws {} lines {lines}, eye {:?}",
+            scene.draws.len(),
+            scene.shower.splash.eye()
+        );
     }
 
     /// When a strike 350 m nearly dead ahead slams the bow, for dumps: each slam's time after
