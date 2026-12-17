@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Hull length and beam, in metres: where the swell is sampled.
-const LENGTH: f64 = 140.0;
+pub const LENGTH: f64 = 140.0;
 const BEAM: f64 = 24.0;
 /// Each motion's natural period in seconds and damping ratio, and how much of the swell's
 /// slope the hull follows: a big hull averages the waves along it.
@@ -29,6 +29,20 @@ const HEAVE: Motion = Motion {
     damping: 0.35,
     follow: 0.7,
 };
+/// Pitch follows the slope over the forward half as well as end to end, by this share: a ring
+/// wave about a hull's length long lifts the bow while bow and stern sit level.
+const BOW_SHARE: f32 = 0.5;
+/// Slamming: a bow that rose `SLAM_LIFT` metres clear of the water under it and comes back
+/// down faster than `SLAM_SPEED` (m/s) relative to it slams. The pitch rate keeps
+/// `SLAM_KEEP` of itself, and the camera jolts at `JOLT_HZ` for `JOLT_LIFE` seconds, up to
+/// `JOLT_PITCH` radians and `JOLT_HEAVE` metres at a slam of strength 1.
+pub const SLAM_LIFT: f32 = 3.0;
+pub const SLAM_SPEED: f32 = 3.0;
+const SLAM_KEEP: f32 = 0.3;
+const JOLT_HZ: f32 = 8.0;
+const JOLT_LIFE: f32 = 0.28;
+const JOLT_PITCH: f32 = 0.004;
+const JOLT_HEAVE: f32 = 0.12;
 /// The head keeps itself partly level against the hull's roll.
 const ROLL_SEEN: f32 = 0.7;
 /// The gaze at rest: this far to port of the course, towards the coast, level.
@@ -70,6 +84,15 @@ pub struct Ship {
     pitch_rate: f32,
     pub heave: f32,
     heave_rate: f32,
+    /// The bow's height over the water under it, beyond its height in still water, and
+    /// whether it has lifted clear since it was last in.
+    pub clearance: f32,
+    lifted: bool,
+    /// Slams so far, and the last one's time and strength.
+    pub slams: u32,
+    pub slam: Option<(f64, f32)>,
+    /// The camera's jolt now: pitch (radians) and heave (metres).
+    pub jolt: (f32, f32),
 }
 
 impl Ship {
@@ -106,12 +129,40 @@ impl Ship {
         };
         let (bow, stern) = (sea(LENGTH / 2.0, 0.0), sea(-LENGTH / 2.0, 0.0));
         let (port, starboard) = (sea(0.0, -BEAM / 2.0), sea(0.0, BEAM / 2.0));
+        let middle = sea(0.0, 0.0);
         let roll = ((port - starboard) / BEAM as f32).atan();
-        let pitch = ((bow - stern) / LENGTH as f32).atan();
+        let pitch = (((bow - stern) / LENGTH as f32) * (1.0 - BOW_SHARE)
+            + ((bow - middle) / (LENGTH / 2.0) as f32) * BOW_SHARE)
+            .atan();
         let heave = (bow + stern + port + starboard) / 4.0;
         ROLL.step(&mut self.roll, &mut self.roll_rate, roll, dt);
         PITCH.step(&mut self.pitch, &mut self.pitch_rate, pitch, dt);
         HEAVE.step(&mut self.heave, &mut self.heave_rate, heave, dt);
+        // The bow over the water under it: lifted clear, then back in fast, it slams.
+        let bow_height = self.heave + self.pitch.sin() * (LENGTH / 2.0) as f32;
+        let clearance = bow_height - bow;
+        let speed = (clearance - self.clearance) / dt.max(1e-6);
+        self.clearance = clearance;
+        if clearance > SLAM_LIFT {
+            self.lifted = true;
+        } else if clearance < 0.0 && self.lifted {
+            self.lifted = false;
+            if -speed > SLAM_SPEED {
+                let strength = (-speed / SLAM_SPEED - 1.0).clamp(0.2, 2.0);
+                self.pitch_rate *= SLAM_KEEP;
+                self.slams += 1;
+                self.slam = Some((time, strength));
+            }
+        }
+        self.jolt = match self.slam {
+            Some((at, strength)) if ((time - at) as f32) < JOLT_LIFE => {
+                let t = (time - at) as f32;
+                let fade = (1.0 - t / JOLT_LIFE) * (1.0 - t / JOLT_LIFE);
+                let shake = (t * JOLT_HZ * std::f32::consts::TAU).sin() * fade * strength;
+                (-JOLT_PITCH * shake, -JOLT_HEAVE * shake)
+            }
+            _ => (0.0, 0.0),
+        };
     }
 }
 
@@ -213,7 +264,7 @@ pub fn view(ship: &Ship, gaze: &Gaze, time: f64, base: &View) -> View {
     let tilt = ship.roll * c + ship.pitch * s;
     View {
         yaw: wrap(heading + gaze.yaw),
-        pitch: gaze.pitch + nod,
+        pitch: gaze.pitch + nod + ship.jolt.0,
         roll: tilt * ROLL_SEEN,
         ..*base
     }
@@ -325,6 +376,60 @@ mod tests {
             rocked[0] < 0.21 && rocked[1] < 0.21 && rocked[2] < 4.0,
             "{rocked:?}"
         );
+    }
+
+    #[test]
+    fn a_close_strike_ahead_slams_the_bow_and_the_swell_alone_does_not() {
+        // Ten calm minutes, then each of a few strikes 300-450 m ahead: impact and upswell
+        // rings at full size.
+        let dt = 1.0 / 120.0;
+        let ride = |rings: &[Option<Ring>], seconds: f64| {
+            let mut ship = Ship::default();
+            let (mut low, mut high) = (0.0f32, 0.0f32);
+            // Each re-entry: the peak clearance before it and the speed down through zero.
+            let (mut peak, mut was, mut entries) = (0.0f32, 0.0f32, Vec::new());
+            for i in 0..(seconds * 120.0) as usize {
+                ship.step(i as f64 * dt, dt, rings);
+                if i > 2400 {
+                    low = low.min(ship.clearance);
+                    high = high.max(ship.clearance);
+                    peak = peak.max(ship.clearance);
+                    if was >= 0.0 && ship.clearance < 0.0 {
+                        entries.push((peak, (was - ship.clearance) / dt as f32));
+                        peak = 0.0;
+                    }
+                }
+                was = ship.clearance;
+            }
+            entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!(
+                "SLAM entries (peak, speed) fastest: {:?}",
+                &entries[..entries.len().min(6)]
+            );
+            (ship.slams, low, high, ship.slam)
+        };
+        let calm = ride(&[], 600.0);
+        eprintln!("SLAM calm: {calm:?}");
+        assert_eq!(calm.0, 0, "the swell alone slammed: {calm:?}");
+        for (distance, off) in [(300.0f64, 0.0f32), (350.0, 10.0), (450.0, -10.0)] {
+            let bearing = terrain::ship_heading(30.0) as f32 + off.to_radians();
+            let (x, z) = terrain::ship_position(30.0);
+            let at = (
+                x + distance * f64::from(bearing.sin()),
+                z + distance * f64::from(bearing.cos()),
+            );
+            let ring = |time: f64, share: f32| {
+                Some(Ring {
+                    x: at.0,
+                    z: at.1,
+                    time,
+                    amplitude: meteors::RING_PEAK * share,
+                })
+            };
+            let struck = ride(&[ring(30.0, 1.0), ring(31.8, 0.6)], 110.0);
+            eprintln!("SLAM strike {distance} m {off} deg: {struck:?}");
+            assert!(struck.0 >= 1, "{distance} m: no slam {struck:?}");
+        }
     }
 
     #[test]

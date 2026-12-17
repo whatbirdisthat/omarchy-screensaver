@@ -242,7 +242,27 @@ impl Scene {
 
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
+        let slams = self.ship.slams;
         self.ship.step(self.time, dt, &self.shower.rings);
+        // A slam throws spray from the bow.
+        if self.ship.slams != slams
+            && let Some((_, strength)) = self.ship.slam
+        {
+            let (x, z) = terrain::ship_position(self.time + dt);
+            let (s, c) = terrain::ship_heading(self.time + dt).sin_cos();
+            let half = ship::LENGTH / 2.0;
+            let bow = meteors::Point {
+                x: x + s * half,
+                y: 0.0,
+                z: z + c * half,
+            };
+            self.shower.splash.bow_spray(
+                bow,
+                [s as f32, c as f32],
+                strength,
+                terrain::SPEED as f32,
+            );
+        }
         self.gaze.step(self.time, dt);
         let stepping = Instant::now();
         self.shower.step(
@@ -339,7 +359,7 @@ impl Scene {
         let terrain_frame = TerrainFrame {
             camera_x,
             camera_z,
-            camera_height: terrain::CAMERA_HEIGHT + self.ship.heave,
+            camera_height: terrain::CAMERA_HEIGHT + self.ship.heave + self.ship.jolt.1,
             time,
             sin_yaw,
             cos_yaw,
@@ -359,8 +379,10 @@ impl Scene {
         };
         let listing = Instant::now();
         {
-            let (cam_y, (sin_yaw, cos_yaw)) =
-                (terrain::CAMERA_HEIGHT + self.ship.heave, view.yaw.sin_cos());
+            let (cam_y, (sin_yaw, cos_yaw)) = (
+                terrain::CAMERA_HEIGHT + self.ship.heave + self.ship.jolt.1,
+                view.yaw.sin_cos(),
+            );
             let place = |p: meteors::Point| -> Option<(f32, f32, f32)> {
                 let (rx, ry, rz) = (
                     (p.x - camera_x) as f32,
@@ -1802,6 +1824,27 @@ mod tests {
                 diffs.iter().map(|d| d.2).max().unwrap_or(0),
                 rows.iter().take(20).collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// When a strike 350 m nearly dead ahead slams the bow, for dumps: each slam's time after
+    /// the strike and strength.
+    #[test]
+    #[ignore]
+    fn slam_probe() {
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.inject(Kind::Ocean, Some((40f32.to_radians(), 350.0)), 12.0);
+        let mut slams = 0;
+        for _ in 0..(90 * 120) {
+            scene.step(1.0 / 120.0);
+            if scene.ship.slams != slams {
+                slams = scene.ship.slams;
+                eprintln!(
+                    "SLAMAT {:.2} s after the strike: {:?}",
+                    scene.time - 12.0,
+                    scene.ship.slam
+                );
+            }
         }
     }
 

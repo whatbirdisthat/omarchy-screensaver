@@ -147,6 +147,23 @@ millisecond on the i5-2400S at p99 x5): big soft discs blended per pixel, with a
 depth lookup each. Drawn at half resolution, one falloff and one depth look per 2x2 block, they
 cost half.
 
+## skyfall: shelved, a silhouette-first cloud pass
+
+Working out the terrain's silhouette first and drawing clouds only above it was measured, not
+built: at rest solid terrain hides 15.6% of the sky pixels (55% of the low layer's band, where
+it costs most), out to sea 1.0% (`silhouette_probe`). On the i5-2400S that is about 0.25 ms of
+frame at rest and nothing facing the sea, against a previous-frame silhouette's staleness at
+its edges. Compose does skip sky work behind solid terrain, exactly, from the current fill.
+
+## skyfall: the bow slams
+
+A ring wave about a hull's length long lifts bow and stern together, so pitch from bow minus
+stern barely moved; the forward half's slope (bow minus middle) carries it. A slam is a bow
+that rose clear and comes back down fast relative to the water under it. Thresholds came from
+the two populations: ten calm minutes at most 2.2 m clear and 1.9 m/s back in, strikes 300-450 m
+ahead 4.6-6.7 m and 5.1-7.9 m/s; set at 3 m and 3 m/s. Calm is guarded by both together:
+lowering either alone left calm quiet.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

@@ -63,6 +63,8 @@ const FOAM_LIFE: f32 = 0.5;
 const FOCAL_1080: f32 = 1371.0;
 /// A sheet is retired this long after its strike (s).
 const SHEET_LIFE: f32 = 24.0;
+/// Drops a slam of strength 1 throws from the bow.
+const BOW_SPRAY: f32 = 160.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Bit {
@@ -245,6 +247,67 @@ impl Splashes {
         // Flash steam: a burst of puffs off the hot water.
         for _ in 0..STEAM_BURST {
             self.puff(origin, size);
+        }
+    }
+
+    /// The bow slamming into the sea at `origin`: a wide sheet of spray thrown up and out to
+    /// either side, carried forward at the ship's speed along `forward` (a unit vector east and
+    /// north), more for a harder slam; a hard one throws drops on the eye's glass too.
+    pub fn bow_spray(&mut self, origin: Point, forward: [f32; 2], strength: f32, speed: f32) {
+        let Self {
+            rng,
+            drops,
+            cursor,
+            splats,
+            eye,
+            ..
+        } = self;
+        let side = [forward[1], -forward[0]];
+        let count = (BOW_SPRAY * strength) as usize;
+        for _ in 0..count {
+            let out = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+            let along = rng.range(-6.0, 6.0);
+            let sideways = out * rng.range(3.0, 11.0) * strength.sqrt();
+            let up = rng.range(5.0, 15.0) * strength.sqrt();
+            emit(
+                drops,
+                cursor,
+                Drop {
+                    bit: if rng.unit() < 0.2 {
+                        Bit::Ligament
+                    } else {
+                        Bit::Drop
+                    },
+                    pos: origin.offset([
+                        forward[0] * along + side[0] * out * 6.0,
+                        0.5,
+                        forward[1] * along + side[1] * out * 6.0,
+                    ]),
+                    vel: [
+                        forward[0] * speed + side[0] * sideways,
+                        up,
+                        forward[1] * speed + side[1] * sideways,
+                    ],
+                    r: radius(rng, DROP_SKEW, 0.5 * strength),
+                    age: 0.0,
+                },
+            );
+        }
+        if strength > 1.0 {
+            let to = sub(origin, *eye);
+            let n = norm(to).max(1.0);
+            for s in splats.iter_mut().filter(|s| !s.alive).take(2) {
+                *s = Splat {
+                    alive: true,
+                    dir: [
+                        to[0] / n + rng.range(-0.15, 0.15),
+                        to[1] / n + rng.range(0.0, 0.2),
+                        to[2] / n + rng.range(-0.15, 0.15),
+                    ],
+                    age: 0.0,
+                    size: rng.range(0.6, 1.2),
+                };
+            }
         }
     }
 
