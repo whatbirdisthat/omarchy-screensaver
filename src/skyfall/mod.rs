@@ -101,6 +101,8 @@ pub struct Scene {
     roll_on: bool,
     /// Milliseconds spent stepping the shower since the last frame, when profiling.
     shower_ms: f32,
+    /// `SKYFALL_VIRGA=0` draws no virga, for A/B dumps and profiles.
+    virga_on: bool,
 }
 
 /// Everything rendering one canvas size needs.
@@ -189,6 +191,7 @@ impl Scene {
             draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
             shower_ms: 0.0,
+            virga_on: std::env::var_os("SKYFALL_VIRGA").is_none_or(|v| v != "0"),
         }
     }
 
@@ -412,6 +415,8 @@ impl Scene {
             sun_heading: [sun_sin, sun_cos],
             rows: cloud_rows(target.frames, turning),
             layers: 0b111,
+            virga: if self.virga_on { mood.virga } else { 0.0 },
+            virga_fall: clouds::virga_fall(time),
         };
         target.frames += 1;
         let Target {
@@ -1460,6 +1465,57 @@ mod tests {
             let drawn = boundary(&canvas, w, (740, 776));
             println!("TRACE horizon={horizon:.1} drawn={drawn:.3}");
         }
+    }
+
+    #[test]
+    fn virga_shows_under_the_low_clouds() {
+        // Gloaming frames with and without virga, the eye on several bearings: some show it,
+        // faintly, low over the horizon.
+        let (width, height) = (960usize, 540usize);
+        let mut shown = 0;
+        for (i, yaw) in [-0.9f32, -0.3, 0.3, 0.9, 1.6].into_iter().enumerate() {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(2);
+            scene.shower.scheduled = false;
+            let heading = terrain::ship_heading(0.0) as f32;
+            scene.look(heading + yaw, 0.02, 999.0);
+            for _ in 0..(20 * 120) {
+                scene.step(1.0 / 120.0);
+            }
+            // Cloud rows are interlaced: three frames each so every row is drawn either way.
+            let mut on = vec![0u8; width * height * 4];
+            for _ in 0..3 {
+                scene
+                    .render(&mut on, width as i32, height as i32, 1)
+                    .unwrap();
+            }
+            let quarter_on = scene.targets[0].quarter.clone();
+            scene.virga_on = false;
+            let mut off = vec![0u8; width * height * 4];
+            for _ in 0..3 {
+                scene
+                    .render(&mut off, width as i32, height as i32, 1)
+                    .unwrap();
+            }
+            let alpha = quarter_on
+                .iter()
+                .zip(&scene.targets[0].quarter)
+                .map(|(a, b)| (a[3] - b[3]).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("VIRGASCENE {i}: largest quarter alpha change {alpha:.3}");
+            let (mut changed, mut most) = (0usize, 0u8);
+            for (a, b) in on.chunks(4).zip(off.chunks(4)) {
+                let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                most = most.max(d);
+                changed += usize::from(d > 2);
+            }
+            eprintln!("VIRGASCENE {i} yaw {yaw}: changed {changed}, max {most}");
+            shown += usize::from(changed > 200);
+            // Faint: it covers no more than 18% of the sky behind it. (Measured on the cloud
+            // buffer: a frame's largest pixel change here includes a few levels of band noise.)
+            assert!(alpha <= 0.181, "yaw {yaw}: virga covers {alpha}");
+        }
+        assert!(shown >= 2, "virga showed on {shown} of 5 bearings");
     }
 
     #[test]

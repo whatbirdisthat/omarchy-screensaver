@@ -417,19 +417,19 @@ impl Shower {
         // The eye tracks an ocean meteor down to the water, then holds on the splash.
         let at = eye(now, heave);
         for event in self.events.iter().flatten() {
-            // The eye's spring lags by a second or two, so it aims that far ahead, and settles
-            // on the splash column over the strike.
+            // From the moment it shows, the eye aims between the meteor (a second or so ahead,
+            // for its spring's lag) and the splash to come, leaning onto the splash as it nears,
+            // so it is turned and settled when the meteor strikes.
             if event.kind == Kind::Ocean && now < event.strike {
-                let ahead = event.head(now + TRACK_LEAD);
-                let ahead = if now + TRACK_LEAD >= event.strike {
-                    Point {
-                        y: SPLASH_SIGHT,
-                        ..ahead
-                    }
-                } else {
-                    ahead
+                let splash = Point {
+                    y: SPLASH_SIGHT,
+                    ..event.to
                 };
-                let (azimuth, elevation) = direction(at, ahead);
+                let (head_az, head_el) = direction(at, event.head(now + TRACK_LEAD));
+                let (splash_az, splash_el) = direction(at, splash);
+                let lean = 0.5 + 0.5 * event.progress(now + TRACK_LEAD);
+                let azimuth = head_az + wrap_angle(splash_az - head_az) * lean;
+                let elevation = head_el + (splash_el - head_el) * lean;
                 self.look = Some((azimuth, elevation.max(-0.1), event.strike + OCEAN_HOLD));
             }
         }
@@ -1035,7 +1035,9 @@ impl Shower {
                 for k in 1..=RING_SEGMENTS {
                     let next = place_crest(at(k), place);
                     if let (Some((a, ha)), Some((b, hb))) = (last, next) {
-                        let lit = |h: f32| (h / RING_GLOW_HEIGHT).clamp(0.0, 1.0);
+                        // A young ring is small and low: it is lit up to twice as bright.
+                        let young = 1.0 + (1.0 - age / 6.0).max(0.0);
+                        let lit = |h: f32| (h / RING_GLOW_HEIGHT * young).clamp(0.0, young);
                         push(
                             out,
                             Draw::Line(
@@ -1399,6 +1401,7 @@ pub fn draw(
                 // A Wu line blends towards its colour by coverage, so a colour under the cap
                 // keeps every pixel it touches under it.
                 let held = |c: [f32; 3]| {
+                    let c = c.map(|v| v.min(255.0));
                     let y = luma(c);
                     let cap = cap - 0.5 / 255.0;
                     if y > cap { c.map(|v| v * cap / y) } else { c }

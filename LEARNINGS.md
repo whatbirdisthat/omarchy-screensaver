@@ -114,9 +114,26 @@ Looking out to sea raises a mood's mean luma by itself: the dark mountains leave
 gloaming the mean goes from 16.5% at rest to 19% at 25-40 degrees to starboard, dawn from 23%
 to 29%, with no meteor at all; pitching the eye down does little.
 
+Decided: a mood's mean luma may run over its band while the eye faces open sea (an ocean strike
+turns it there); the peak and max caps stay hard. The luma gates in tests/cli.rs look from rest.
+
 Spray carries by its size: quadratic drag (k |v| v / r) stalls fine drops and lets blobs fly,
 so whether drops reach the ship is the strike's range and size, not a rule. A Wu line blends
 towards its colour by coverage, so capping a line's colour caps every pixel it touches.
+
+## skyfall: virga
+
+Rain shafts hang from the low layer's base, about 5 degrees up: lower, and the mountains hide
+them wherever the eye rests. Drawn in the sky's own colour they vanish; they show as slate
+against the bright horizon and glow towards the sun. Which places rain is a hash of cells in
+the low layer's own drifting field: a coarse sample of a smooth field was nearly constant
+across a view, so it gated all or nothing. A row's shafts are the row above's shifted by the
+trail, so each band works out one table of columns and a pixel only fades it and samples the
+streaks: that took virga from about 0.35 ms of the cloud stage to 0.08.
+
+Headless frames are not byte-stable from run to run: a few near-horizon pixels differ by up to
+about 20 levels, at M5.1 as since (bands are cut by measured timing). Compare across builds with
+that noise in mind, or on the cloud buffer itself.
 
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 

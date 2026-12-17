@@ -55,6 +55,8 @@ pub struct Mood {
     pub dust: u32,
     pub water: u32,
     pub object_cap: f32,
+    /// How strongly virga shows under the low clouds, 0 to 1.
+    pub virga: f32,
 }
 
 /// Today's dusk: deep violet, an ember sun, bottle-green wireframe.
@@ -114,6 +116,7 @@ pub static NIGHT: Mood = Mood {
     dust: 0x5a4a3a,
     water: 0x4a7070,
     object_cap: 0.5,
+    virga: 0.3,
 };
 
 /// Golden dawn: a low gold sun, apricot and honey fading up into pale clear blue, cool
@@ -173,6 +176,7 @@ pub static DAWN: Mood = Mood {
     dust: 0x8a7a6a,
     water: 0xd8e4e8,
     object_cap: 0.645,
+    virga: 1.0,
 };
 
 /// Gloaming: deep muted blues, slate and violet, a dim disc on the horizon under a pink and
@@ -232,6 +236,7 @@ pub static GLOAMING: Mood = Mood {
     dust: 0x5a5068,
     water: 0xa8b8d0,
     object_cap: 0.55,
+    virga: 1.0,
 };
 
 impl Mood {

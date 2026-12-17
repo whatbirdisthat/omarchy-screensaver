@@ -9,7 +9,7 @@
 use super::{
     camera::Projector,
     fb::costed_bands,
-    fft::{Fft2, spectral_pair},
+    fft::{Fft2, spectral_pair, stretched_pair},
     mood::Mood,
     noise::Rng,
     profile::BandClock,
@@ -19,6 +19,33 @@ use super::{
 const FIELD: usize = 256;
 const WARP: usize = 64;
 const RAMP_LUT: usize = 256;
+/// Virga: rain shafts hanging from the low layer's base that evaporate before the sea. The
+/// streak field is a square of `STREAK_W` texels, fine across and smooth down.
+const STREAK_W: usize = FIELD;
+const STREAK_H: usize = FIELD;
+const STREAK_STRETCH: f32 = 10.0;
+/// The tangent of elevation of the cloud base the shafts hang from.
+const VIRGA_BASE: f32 = 0.09;
+/// The most a shaft covers the sky behind it.
+const VIRGA_OPACITY: f32 = 0.55;
+/// It is faint: no more than this.
+const VIRGA_MOST: f32 = 0.18;
+/// Low-layer cover from which cloud starts to rain.
+const VIRGA_RAINS: f32 = 0.2;
+/// Streak texels per radian of world azimuth (six tiles a turn, so the azimuth wraps
+/// seamlessly), and down a shaft from base to horizon.
+const VIRGA_ACROSS: f32 = 6.0 * STREAK_W as f32 / std::f32::consts::TAU;
+const VIRGA_DOWN: f32 = 40.0;
+/// How far a shaft's foot trails downwind of its top, in tangent of azimuth, at the horizon.
+const VIRGA_SHEAR: f32 = 0.06;
+/// Which places rain: cells of the low layer's field, this many texels across and along,
+/// drifting with it; this share of them rain.
+const VIRGA_CELL: (f32, f32) = (16.0, 16.0);
+const VIRGA_RAINING: f32 = 0.4;
+/// The forward-scattering asymmetry of the rain's light towards the sun.
+const VIRGA_FORWARD: f32 = 0.55;
+/// Where on the mood's dark cloud ramp the rain's shadow sits.
+const VIRGA_SLATE: f32 = 0.3;
 
 /// One cloud layer's look and motion.
 pub struct Layer {
@@ -252,6 +279,16 @@ impl Level {
 
 /// `x.floor() as i32` without a libm call on CPUs lacking SSE4.1. An exact negative integer
 /// comes out one low, with a fraction of 1, which interpolates to the same value.
+/// A well-mixed 32-bit hash of a cell.
+fn cell_hash(i: i32, j: i32) -> u32 {
+    let mut h = (i as u32).wrapping_mul(0x9e37_79b1) ^ (j as u32).wrapping_mul(0x85eb_ca77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^ (h >> 15)
+}
+
 fn fast_floor(x: f32) -> i32 {
     let truncated = x as i32;
     truncated - i32::from(x < truncated as f32)
@@ -277,6 +314,8 @@ fn bilinear<const N: usize>(texels: &[[f32; N]], size: usize, x: f32, y: f32) ->
 pub struct Clouds {
     textures: Vec<Texture>,
     warp: Vec<[f32; 2]>,
+    /// The virga's streaks, `STREAK_W` x `STREAK_H`, as one-channel texels.
+    streaks: Vec<[f32; 1]>,
     dark: Vec<[f32; 3]>,
     lit: Vec<[f32; 3]>,
 }
@@ -295,6 +334,10 @@ pub struct CloudFrame {
     pub rows: Rows,
     /// Which layers to draw, bit i for `LAYERS[i]`: all of them but when profiling one.
     pub layers: u8,
+    /// How strongly virga shows (the mood's strength, or 0 for none), and how far its streaks
+    /// have fallen, in streak texels, wrapped to the field.
+    pub virga: f32,
+    pub virga_fall: f32,
 }
 
 /// Quarter rows just above the horizon that every frame redraws, interlace or not: they read
@@ -398,6 +441,12 @@ impl Clouds {
                 [downsample(&spare[0], x, y), downsample(&spare[1], x, y)]
             })
             .collect();
+        // The virga's streaks, from their own generator so the clouds keep their fields.
+        let mut streak_rng = Rng::new(seed ^ 0x5649_5247);
+        let (streak, _) = stretched_pair(&mut fft, 1.6, STREAK_STRETCH, &mut streak_rng);
+        let streaks = (0..STREAK_W * STREAK_H)
+            .map(|i| [streak[(i / STREAK_W) * (FIELD / STREAK_H) * FIELD + i % STREAK_W]])
+            .collect();
         let ramp = |stops: &[(f32, u32)]| {
             (0..RAMP_LUT)
                 .map(|i| gradient(stops, i as f32 / (RAMP_LUT - 1) as f32))
@@ -406,6 +455,7 @@ impl Clouds {
         Self {
             textures,
             warp,
+            streaks,
             dark: ramp(mood.cloud_dark),
             lit: ramp(mood.cloud_lit),
         }
@@ -438,15 +488,32 @@ impl Clouds {
         height: usize,
         frame: &CloudFrame,
     ) {
+        // Virga's shafts, column by column, if this band reaches the rows they hang in.
+        let mut shafts = [Shaft::default(); VIRGA_COLUMNS];
+        let p = &frame.projector;
+        let rows = band.len() / width.max(1);
+        let virga_top = p.horizon - VIRGA_BASE * p.focal;
+        let reaches = (first_row as f32) < p.horizon && ((first_row + rows) as f32) > virga_top;
+        let table = if reaches {
+            self.virga_columns(frame, width, &mut shafts)
+        } else {
+            None
+        };
         for (offset, row) in band.chunks_exact_mut(width).enumerate() {
             let y = first_row + offset;
             if frame.redraws(y, height) {
-                self.render_row(row, y, frame);
+                self.render_row(row, y, frame, table.map(|t| (&shafts[..], t)));
             }
         }
     }
 
-    fn render_row(&self, row: &mut [[f32; 4]], y: usize, frame: &CloudFrame) {
+    fn render_row(
+        &self,
+        row: &mut [[f32; 4]],
+        y: usize,
+        frame: &CloudFrame,
+        virga: Option<(&[Shaft], (usize, f32))>,
+    ) {
         let p = &frame.projector;
         let yc = y as f32 + 0.5;
         let above = p.horizon - yc;
@@ -531,9 +598,141 @@ impl Clouds {
                     break;
                 }
             }
+            // Virga hangs nearer than the cloud seen through it, low over the horizon.
+            if let Some((shafts, (margin, trail))) = virga
+                && tan_el < VIRGA_BASE
+            {
+                // How far down the shaft, 0 at the base to 1 at the horizon; its top is back
+                // up and upwind, as the drops slow.
+                let depth = (1.0 - tan_el / VIRGA_BASE).clamp(0.0, 1.0);
+                let column = (xc + margin as f32 - trail * depth * depth) as usize;
+                let shaft = shafts[column.min(shafts.len() - 1)];
+                if shaft.alpha > 0.0 {
+                    // Each shaft evaporates over its own length (exp(-t), to a few percent).
+                    let t = depth / shaft.length;
+                    let fade = 1.0 / (1.0 + t * (1.0 + t * (0.5 + t * (1.0 / 6.0))));
+                    let [streak] = bilinear(
+                        &self.streaks,
+                        STREAK_W,
+                        shaft.azimuth,
+                        depth * VIRGA_DOWN - frame.virga_fall,
+                    );
+                    let streak = unit_smooth(0.5 + 0.4 * streak);
+                    let alpha = (shaft.alpha * streak * fade).min(VIRGA_MOST) * frame.virga;
+                    for (c, s) in colour.iter_mut().zip(shaft.colour) {
+                        *c = *c * (1.0 - alpha) + s * alpha;
+                    }
+                    transmit *= 1.0 - alpha;
+                }
+            }
             *out = [colour[0], colour[1], colour[2], transmit];
         }
     }
+
+    /// Works out virga's shafts for each quarter column of `width`, plus a margin either side
+    /// for the trail, into `out`: how much each covers before its fade and streaks, its length,
+    /// its streaks' column and its colour. Returns the margin and the trail at the horizon, in
+    /// quarter pixels, or none when virga is off or the frame is too wide for the table.
+    fn virga_columns(
+        &self,
+        frame: &CloudFrame,
+        width: usize,
+        out: &mut [Shaft],
+    ) -> Option<(usize, f32)> {
+        if frame.virga <= 0.0 || frame.layers & 1 == 0 {
+            return None;
+        }
+        let p = &frame.projector;
+        let margin = (VIRGA_SHEAR * p.focal) as usize + 2;
+        let columns = width + 2 * margin;
+        if columns > out.len() {
+            return None;
+        }
+        // The cloud base: where a ray at the base's elevation meets the low layer.
+        let low = &LAYERS[0];
+        let (up, forward) = p.row_ray(p.horizon - VIRGA_BASE * p.focal);
+        let up = up.max(1e-3);
+        let k = low.altitude / up;
+        let footprint = k * p.cos_pitch / p.focal / up * low.scale;
+        let mip = self.textures[low.field].mip(footprint.max(1.0).log2());
+        let (cover_low, cover_inv) = (low.threshold - low.softness, 0.5 / low.softness);
+        let (sin_yaw, cos_yaw) = p.yaw.sin_cos();
+        // Shafts trail downwind: the low layer's wind across the view.
+        let across = low.wind[0] * cos_yaw - low.wind[1] * sin_yaw;
+        let trail = -VIRGA_SHEAR * across.signum();
+        let ramp_max = (RAMP_LUT - 1) as f32;
+        let dark = self.dark[(VIRGA_SLATE * ramp_max) as usize];
+        let cells = (FIELD as f32 / VIRGA_CELL.0) as i32;
+        let g = VIRGA_FORWARD;
+        let peak = (1.0 - g) * (1.0 - g) * (1.0 - g);
+        for (i, shaft) in out.iter_mut().take(columns).enumerate() {
+            *shaft = Shaft::default();
+            let top = (i as f32 + 0.5 - margin as f32 - p.cx) / p.focal;
+            let (cx, cz) = (k * top, k * forward);
+            let wx = cx * cos_yaw + cz * sin_yaw;
+            let wz = cz * cos_yaw - cx * sin_yaw;
+            let [u, w] = field_point(&self.warp, low, &frame.drift[0], wx, wz);
+            let [value, _, _] = mip.sample(u, w);
+            // Only thick cloud rains,
+            let cover = unit_smooth((value - cover_low) * cover_inv);
+            let source = unit_smooth((cover - VIRGA_RAINS) * 2.5);
+            if source <= 0.0 {
+                continue;
+            }
+            // and only in some cells of the low layer's own field, drifting with it, soft at
+            // their sides.
+            let (cu, cw) = (u / VIRGA_CELL.0, w / VIRGA_CELL.1);
+            let (iu, iw) = (fast_floor(cu), fast_floor(cw));
+            let hash = cell_hash(iu.rem_euclid(cells), iw.rem_euclid(cells));
+            if hash & 0xffff >= (VIRGA_RAINING * 65536.0) as u32 {
+                continue;
+            }
+            let side = (cu - iu as f32).min(1.0 - (cu - iu as f32));
+            let gate = unit_smooth(side * 5.0);
+            // Forward scattering: rain glows towards the sun (Henyey-Greenstein, scaled to 1
+            // looking straight at it).
+            let norm = (top * top + forward * forward).sqrt().max(1e-3);
+            let (ex, ez) = (
+                (top * cos_yaw + forward * sin_yaw) / norm,
+                (forward * cos_yaw - top * sin_yaw) / norm,
+            );
+            let cos = ex * frame.sun_heading[0] + ez * frame.sun_heading[1];
+            let base = 1.0 + g * g - 2.0 * g * cos;
+            let toward = (peak / (base * base.sqrt()).max(1e-6)).min(1.0);
+            // Slate away from the sun, where the rain shows as shadow against the bright
+            // horizon; glowing in the mood's light towards it.
+            let lit = self.lit[((0.45 + 0.55 * toward) * ramp_max) as usize];
+            let shade = toward * toward.sqrt();
+            // World azimuth of the top, for streaks that stay put as the eye turns.
+            let azimuth = p.yaw + top / (1.0 + 0.28 * top * top);
+            *shaft = Shaft {
+                alpha: VIRGA_OPACITY * source * gate * (0.55 + 0.45 * toward),
+                length: 0.25 + 0.45 * ((hash >> 16) & 0xff) as f32 / 255.0,
+                azimuth: azimuth * VIRGA_ACROSS,
+                colour: std::array::from_fn(|c| dark[c] + (lit[c] - dark[c]) * shade),
+            };
+        }
+        Some((margin, trail * p.focal))
+    }
+}
+
+/// Quarter columns a band's virga table holds, margins included: a 5K frame's quarter width
+/// and more.
+const VIRGA_COLUMNS: usize = 1536;
+
+/// One column's virga shaft, before its fade and streaks.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shaft {
+    alpha: f32,
+    length: f32,
+    /// The streak field's column under the shaft's top.
+    azimuth: f32,
+    colour: [f32; 3],
+}
+
+/// How far virga streaks have fallen at `time`, in streak texels, wrapped to the field.
+pub fn virga_fall(time: f64) -> f32 {
+    (time * 6.0).rem_euclid(STREAK_H as f64) as f32
 }
 
 /// One layer's state for one row.
@@ -833,6 +1032,89 @@ mod tests {
 
     #[test]
     fn all_rows_draws_every_sky_row_and_alternate_rows_skip_half() {
+        all_rows_case();
+    }
+
+    /// Across a 1080p quarter-res view at several yaws: how much of the cloud base is thick
+    /// enough to rain, how much the gate lets through, and the virga's largest alpha.
+    #[test]
+    #[ignore]
+    fn virga_probe() {
+        let clouds = Clouds::new(1, &crate::skyfall::mood::GLOAMING);
+        for yaw in [-1.0f32, -0.3, 0.3, 1.0, 2.0, 3.0] {
+            let mut view = crate::skyfall::camera::View::provisional(0.0);
+            view.yaw = yaw;
+            view.pitch = 0.0;
+            let projector = Projector::new(&view, 480, 270);
+            let frame = CloudFrame {
+                projector,
+                drift: Clouds::drift(20.0),
+                sun: (0.0, 0.0),
+                sun_radius: 1.0,
+                sun_heading: [0.3f32.sin(), 0.3f32.cos()],
+                rows: Rows::All,
+                layers: 0b111,
+                virga: 1.0,
+                virga_fall: 0.0,
+            };
+            let mut out = vec![[0.0f32; 4]; 480 * 270];
+            clouds.render(&mut out, 480, 270, &frame, 1, &BandClock::new(false));
+            let mut off_frame = frame;
+            off_frame.virga = 0.0;
+            let mut off = vec![[0.0f32; 4]; 480 * 270];
+            clouds.render(&mut off, 480, 270, &off_frame, 1, &BandClock::new(false));
+            let (mut changed, mut most) = (0, 0.0f32);
+            for (a, b) in out.iter().zip(&off) {
+                let d = (a[3] - b[3]).abs();
+                most = most.max(d);
+                changed += usize::from(d > 0.01);
+            }
+            eprintln!("VIRGA yaw {yaw}: {changed} quarter px over 0.01 alpha, most {most:.3}");
+            // The pieces, per column at the cloud base.
+            let frame = off_frame;
+            let p = &frame.projector;
+            let (up, forward) = p.row_ray(p.horizon - VIRGA_BASE * p.focal);
+            let low = &LAYERS[0];
+            let k = low.altitude / up;
+            let (s, c) = p.yaw.sin_cos();
+            let (mut thick, mut gated, mut both) = (0, 0, 0);
+            let (mut vmin, mut vmax, mut gmin, mut gmax) = (9.0f32, -9.0f32, 9.0f32, -9.0f32);
+            for x in 0..480 {
+                let dx = (x as f32 + 0.5 - p.cx) / p.focal;
+                let (cx, cz) = (k * dx, k * forward);
+                let (wx, wz) = (cx * c + cz * s, cz * c - cx * s);
+                let [u, w] = field_point(&clouds.warp, low, &frame.drift[0], wx, wz);
+                let [value, _, _] = clouds.textures[low.field].mip(0.0).sample(u, w);
+                let cells = (FIELD as f32 / VIRGA_CELL.0) as i32;
+                let hash = cell_hash(
+                    fast_floor(u / VIRGA_CELL.0).rem_euclid(cells),
+                    fast_floor(w / VIRGA_CELL.1).rem_euclid(cells),
+                );
+                let gate = if hash & 0xffff < (VIRGA_RAINING * 65536.0) as u32 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                vmin = vmin.min(value);
+                vmax = vmax.max(value);
+                gmin = gmin.min(gate);
+                gmax = gmax.max(gate);
+                let cover =
+                    unit_smooth((value - (low.threshold - low.softness)) * 0.5 / low.softness);
+                let t = cover > VIRGA_RAINS + 0.1;
+                let g = gate > 0.0;
+                thick += usize::from(t);
+                gated += usize::from(g);
+                both += usize::from(t && g);
+            }
+            eprintln!(
+                "  up {up:.4} k {k:.1} horizon {:.1}: thick {thick} gated {gated} both {both}; value {vmin:.2}..{vmax:.2} gate {gmin:.2}..{gmax:.2}",
+                p.horizon
+            );
+        }
+    }
+
+    fn all_rows_case() {
         let clouds = Clouds::new(1, &crate::skyfall::mood::NIGHT);
         let view = crate::skyfall::camera::View::provisional(5.0);
         let (width, height) = (48, 27);
@@ -846,6 +1128,8 @@ mod tests {
             sun_heading: [0.2, 0.98],
             rows,
             layers: 0b111,
+            virga: 1.0,
+            virga_fall: 0.0,
         };
         let sentinel = [f32::NAN; 4];
         let quarter = Rows::Phase { phase: 1, of: 4 };

@@ -127,13 +127,24 @@ impl Fft2 {
 /// amplitude f^(-β/2), DC removed, inverse transformed; the real and imaginary parts are the
 /// two fields. Each is normalised to zero mean and unit standard deviation.
 pub fn spectral_pair(fft: &mut Fft2, beta: f32, rng: &mut Rng) -> (Vec<f32>, Vec<f32>) {
+    stretched_pair(fft, beta, 1.0, rng)
+}
+
+/// As [`spectral_pair`], with vertical frequencies counted `stretch` times over: power falls
+/// away fast along y, so the fields stay smooth down a column and fine across it, in streaks.
+pub fn stretched_pair(
+    fft: &mut Fft2,
+    beta: f32,
+    stretch: f32,
+    rng: &mut Rng,
+) -> (Vec<f32>, Vec<f32>) {
     let n = fft.fft.len();
     let mut re = vec![0.0f32; n * n];
     let mut im = vec![0.0f32; n * n];
     let wrapped = |k: usize| k.min(n - k) as f32;
     for ky in 0..n {
         for kx in 0..n {
-            let f = (wrapped(kx).powi(2) + wrapped(ky).powi(2)).sqrt();
+            let f = (wrapped(kx).powi(2) + (wrapped(ky) * stretch).powi(2)).sqrt();
             let phase = rng.unit() * std::f32::consts::TAU;
             if f == 0.0 {
                 continue;
