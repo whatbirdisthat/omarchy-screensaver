@@ -19,16 +19,16 @@ use crate::skyfall::{
 };
 
 /// Mountain ash are drawn out to here; beyond, their crowns are the ground's far canopy.
-pub const ASH_RANGE: f32 = 300.0;
+pub const ASH_RANGE: f32 = 260.0;
 /// Tree ferns out to here from the clearing's middle; drawn within FERN_DRAW of the eye.
 const FERN_RANGE: f32 = 70.0;
-const FERN_DRAW: f32 = 60.0;
+const FERN_DRAW: f32 = 48.0;
 /// Grass and low ferns are drawn within this of the eye.
 const TUFT_DRAW: f32 = 26.0;
 /// Limbs from an ash's trunk to its crown clusters are drawn within this.
-const LIMB_DRAW: f32 = 220.0;
+const LIMB_DRAW: f32 = 130.0;
 /// Pinnae on fronds within this.
-const PINNA_DRAW: f32 = 16.0;
+const PINNA_DRAW: f32 = 11.0;
 /// Most clusters in an ash crown, fronds on a tree fern, segments drawn per frond.
 const MAX_CLUSTERS: usize = 9;
 const MAX_FRONDS: usize = 13;
@@ -125,7 +125,7 @@ impl Flora {
 
         // Mountain ash: a jittered grid in the bush, thinner at the clearing's edge.
         let mut ash = Vec::new();
-        let cell = 13.0;
+        let cell = 15.5;
         let n = (ASH_RANGE / cell).ceil() as i32;
         for j in -n..=n {
             for i in -n..=n {
@@ -283,10 +283,11 @@ impl Flora {
     }
 
     /// Works out this frame's fronds and limbs into the segment buffer, within its capacity.
-    pub fn prepare(&mut self, view: &View, light: &Light, wind: &Wind) {
+    pub fn prepare(&mut self, view: &View, rows: usize, light: &Light, wind: &Wind) {
+        let rows = rows as f32;
         let capacity = self.segments.capacity();
         self.segments.clear();
-        let frond_colour = lit([0.6, 0.88, 0.4], light, 0.8);
+        let frond_colour = lit([0.72, 1.0, 0.46], light, 0.9);
         let limb_colour = lit([0.62, 0.6, 0.55], light, 0.5);
         for tree in &self.ash {
             let Some(distance) = in_view(
@@ -301,6 +302,9 @@ impl Flora {
             let base = trunk_top(tree, wind);
             for k in 0..tree.clusters as usize {
                 let centre = cluster(tree, k, wind);
+                if !on_screen(view, centre, 2.0, rows) && !on_screen(view, base, 2.0, rows) {
+                    continue;
+                }
                 self.segments.push(Segment {
                     a: base,
                     b: centre,
@@ -382,6 +386,17 @@ fn in_view(view: &View, p: [f32; 3], size: f32, range: f32) -> Option<f32> {
     (c[2] > -size && c[0].abs() < c[2].max(0.0) * half + size).then_some(c[2].max(NEAR))
 }
 
+/// Whether `p` is on a `rows`-high half-resolution screen, give or take `margin` metres.
+fn on_screen(view: &View, p: [f32; 3], margin: f32, rows: f32) -> bool {
+    let c = view.camera(p);
+    if c[2] < NEAR {
+        return false;
+    }
+    let (sx, sy) = view.screen(c);
+    let m = view.focal * margin / c[2];
+    sx > -m && sx < 2.0 * view.centre_x + m && sy > -m && sy < rows + m
+}
+
 /// Where an ash's trunk gives way to its crown, swaying a little in the wind.
 fn trunk_top(tree: &Ash, wind: &Wind) -> [f32; 3] {
     let h = tree.height * 0.72;
@@ -460,8 +475,20 @@ fn stroke(buffers: &mut Buffers, view: &View, a: [f32; 3], b: [f32; 3], colour: 
         .abs()
         .max((by - ay).abs())
         .ceil()
-        .clamp(1.0, 400.0) as i32;
-    for k in 0..=steps {
+        .clamp(1.0, 4000.0) as i32;
+    // Only the part between the top and bottom rows.
+    let rows = buffers.fb.height as f32;
+    let (mut from, mut to) = (0, steps);
+    if (by - ay).abs() > 0.5 {
+        let (t0, t1) = ((0.0 - ay) / (by - ay), (rows - ay) / (by - ay));
+        let (lo, hi) = (t0.min(t1).max(0.0), t0.max(t1).min(1.0));
+        if lo > hi {
+            return;
+        }
+        from = (lo * steps as f32).floor() as i32;
+        to = (hi * steps as f32).ceil() as i32;
+    }
+    for k in from..=to {
         let t = k as f32 / steps as f32;
         let depth = a[2] + (b[2] - a[2]) * t;
         plot(
@@ -523,6 +550,7 @@ fn trunk_piece(
 
 /// The plants' half-resolution fills: ash trunks and crowns, tree-fern trunks, tufts.
 pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flora: &Flora) {
+    let rows = buffers.fb.height as f32;
     let pale = [0.74f32, 0.72, 0.66];
     let stocking = [0.34f32, 0.29, 0.24];
     let leaves = [0.36f32, 0.44, 0.3];
@@ -550,11 +578,14 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
             shade(pale),
         );
         // The crown: clusters of small leaf chunks, fewer far off.
-        let chunks = if distance < 150.0 { 14 } else { 7 };
+        let chunks = if distance < 150.0 { 8 } else { 4 };
         let colour = shade(leaves);
         for k in 0..tree.clusters as usize {
             let centre = cluster(tree, k, wind);
             let size = tree.height * 0.06;
+            if !on_screen(view, centre, size * 1.5, rows) {
+                continue;
+            }
             for m in 0..chunks {
                 let h = hash(tree.seed ^ ((k * 31 + m) as u32).wrapping_mul(0xc2b2_ae35));
                 let p = [
@@ -567,7 +598,7 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
                     continue;
                 }
                 let (sx, sy) = view.screen(c);
-                let px = (view.focal * 1.5 / c[2]).clamp(1.0, 5.0) as i32;
+                let px = (view.focal * 2.2 / c[2]).clamp(1.0, 6.0) as i32;
                 for dy in 0..px {
                     for dx in 0..px {
                         plot(buffers, sx as i32 + dx, sy as i32 + dy, c[2], colour, 1.0);
@@ -576,7 +607,7 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
             }
         }
     }
-    let fibre = [0.24f32, 0.19, 0.15];
+    let fibre = [0.32f32, 0.25, 0.19];
     for fern in &flora.ferns {
         let Some(distance) = in_view(view, [fern.x, fern.y, fern.z], 3.0, FERN_DRAW) else {
             continue;
@@ -733,7 +764,7 @@ mod tests {
             let pose: Pose = drift.pose(f64::from(k) * 97.0, |x, z| ground.land(x, z));
             let view = View::new(&pose, 320, 180);
             let wind = Wind::new(&reading, f64::from(k) * 97.0);
-            flora.prepare(&view, &light, &wind);
+            flora.prepare(&view, 180, &light, &wind);
             assert!(flora.segments.len() <= capacity);
             assert_eq!(flora.segments.capacity(), capacity, "the buffer grew");
             let mut buffers = Buffers::new();
