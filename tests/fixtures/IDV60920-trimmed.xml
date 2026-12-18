@@ -1,0 +1,130 @@
+<?xml version="1.0"?>
+<product xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="v1.7.1" xsi:noNamespaceSchemaLocation="http://www.bom.gov.au/schema/v1.7/product.xsd">
+  <amoc>
+    <source>
+      <sender>Australian Government Bureau of Meteorology</sender>
+      <region>Victoria</region>
+      <office>VICRO</office>
+      <copyright>http://www.bom.gov.au/other/copyright.shtml</copyright>
+      <disclaimer>http://www.bom.gov.au/other/disclaimer.shtml</disclaimer>
+    </source>
+    <identifier>IDV60920</identifier>
+    <issue-time-utc>2026-12-18T03:31:04+00:00</issue-time-utc>
+    <issue-time-local tz="EDT">2026-12-18T14:31:04+11:00</issue-time-local>
+    <sent-time>2026-12-18T03:32:39+00:00</sent-time>
+    <status>O</status>
+    <service>WSP</service>
+    <product-type>O</product-type>
+    <phase>NEW</phase>
+  </amoc>
+  <observations>
+    <station wmo-id="94872" bom-id="086266" tz="Australia/Melbourne" stn-name="FERNY CREEK" stn-height="512.90" type="AWS" lat="-37.8748" lon="145.3497" forecast-district-id="VIC_PW007" description="Ferny Creek">
+      <period index="0" time-utc="2026-12-18T03:30:00+00:00" time-local="2026-12-18T14:30:00+11:00" wind-src="metar_10">
+        <level index="0" type="surface">
+          <element units="Celsius" type="apparent_temp">12.9</element>
+          <element units="Celsius" type="delta_t">3.6</element>
+          <element units="km/h" type="gust_kmh">32</element>
+          <element units="knots" type="wind_gust_spd">17</element>
+          <element units="Celsius" type="air_temperature">15.9</element>
+          <element units="Celsius" type="dew_point">9.1</element>
+          <element units="hPa" type="pres">1023.7</element>
+          <element units="hPa" type="msl_pres">1023.7</element>
+          <element units="hPa" type="qnh_pres">1024.6</element>
+          <element units="mm" type="rain_hour">0.0</element>
+          <element units="mm" type="rain_ten">0.0</element>
+          <element units="%" type="rel-humidity">64</element>
+          <element type="wind_dir">ESE</element>
+          <element units="deg" type="wind_dir_deg">116</element>
+          <element units="km/h" type="wind_spd_kmh">15</element>
+          <element units="knots" type="wind_spd">8</element>
+          <element start-time-local="2026-12-18T09:00:00+11:00" end-time-local="2026-12-18T14:32:00+11:00" duration="332" start-time-utc="2026-12-17T22:00:00+00:00" end-time-utc="2026-12-18T03:32:00+00:00" units="mm" type="rainfall">0.0</element>
+          <element start-time-local="2026-12-17T09:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" duration="1440" start-time-utc="2026-12-16T22:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="mm" type="rainfall_24hr">0.0</element>
+          <element start-time-local="2026-12-18T06:00:00+11:00" end-time-local="2026-12-18T21:00:00+11:00" start-time-utc="2026-12-17T19:00:00+00:00" end-time-utc="2026-12-18T10:00:00+00:00" units="Celsius" type="maximum_air_temperature" instance="running" time-utc="2026-12-18T03:20:00+00:00" time-local="2026-12-18T14:20:00+11:00">16.9</element>
+          <element start-time-local="2026-12-17T18:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" start-time-utc="2026-12-17T07:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="Celsius" type="minimum_air_temperature" instance="running" time-utc="2026-12-17T16:51:00+00:00" time-local="2026-12-18T03:51:00+11:00">9.2</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="knots" type="maximum_gust_spd" instance="running" time-utc="2026-12-18T01:28:00+00:00" time-local="2026-12-18T12:28:00+11:00">19</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="km/h" type="maximum_gust_kmh" instance="running" time-utc="2026-12-18T01:28:00+00:00" time-local="2026-12-18T12:28:00+11:00">35</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" type="maximum_gust_dir" instance="running" time-utc="2026-12-18T01:28:00+00:00" time-local="2026-12-18T12:28:00+11:00">ESE</element>
+        </level>
+      </period>
+    </station>
+    <station wmo-id="94870" bom-id="086077" tz="Australia/Melbourne" stn-name="MOORABBIN AIRPORT" stn-height="12.10" type="AWS" lat="-37.9800" lon="145.0962" forecast-district-id="VIC_PW007" description="Moorabbin Airport">
+      <period index="0" time-utc="2026-12-18T03:30:00+00:00" time-local="2026-12-18T14:30:00+11:00" wind-src="metar_10">
+        <level index="0" type="surface">
+          <element units="Celsius" type="apparent_temp">13.5</element>
+          <element type="cloud">Partly cloudy</element>
+          <element units="m" type="cloud_base_m">1230</element>
+          <element type="cloud_oktas">3</element>
+          <element units="Celsius" type="delta_t">5.5</element>
+          <element units="km/h" type="gust_kmh">39</element>
+          <element units="knots" type="wind_gust_spd">21</element>
+          <element units="Celsius" type="air_temperature">19.2</element>
+          <element units="Celsius" type="dew_point">8.5</element>
+          <element units="hPa" type="pres">1024.7</element>
+          <element units="hPa" type="msl_pres">1024.7</element>
+          <element units="hPa" type="qnh_pres">1024.7</element>
+          <element units="mm" type="rain_hour">0.0</element>
+          <element units="mm" type="rain_ten">0.0</element>
+          <element units="%" type="rel-humidity">50</element>
+          <element units="km" type="vis_km">10</element>
+          <element type="wind_dir">SSW</element>
+          <element units="deg" type="wind_dir_deg">195</element>
+          <element units="km/h" type="wind_spd_kmh">28</element>
+          <element units="knots" type="wind_spd">15</element>
+          <element start-time-local="2026-12-18T09:00:00+11:00" end-time-local="2026-12-18T14:32:00+11:00" duration="332" start-time-utc="2026-12-17T22:00:00+00:00" end-time-utc="2026-12-18T03:32:00+00:00" units="mm" type="rainfall">0.0</element>
+          <element start-time-local="2026-12-17T09:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" duration="1440" start-time-utc="2026-12-16T22:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="mm" type="rainfall_24hr">0.0</element>
+          <element start-time-local="2026-12-18T06:00:00+11:00" end-time-local="2026-12-18T21:00:00+11:00" start-time-utc="2026-12-17T19:00:00+00:00" end-time-utc="2026-12-18T10:00:00+00:00" units="Celsius" type="maximum_air_temperature" instance="running" time-utc="2026-12-18T03:23:00+00:00" time-local="2026-12-18T14:23:00+11:00">20.4</element>
+          <element start-time-local="2026-12-17T18:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" start-time-utc="2026-12-17T07:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="Celsius" type="minimum_air_temperature" instance="running" time-utc="2026-12-17T16:18:00+00:00" time-local="2026-12-18T03:18:00+11:00">12.7</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="knots" type="maximum_gust_spd" instance="running" time-utc="2026-12-18T03:08:00+00:00" time-local="2026-12-18T14:08:00+11:00">23</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="km/h" type="maximum_gust_kmh" instance="running" time-utc="2026-12-18T03:08:00+00:00" time-local="2026-12-18T14:08:00+11:00">43</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" type="maximum_gust_dir" instance="running" time-utc="2026-12-18T03:08:00+00:00" time-local="2026-12-18T14:08:00+11:00">SSW</element>
+        </level>
+      </period>
+    </station>
+    <station wmo-id="95874" bom-id="086068" tz="Australia/Melbourne" stn-name="VIEWBANK" stn-height="66.10" type="AWS" lat="-37.7408" lon="145.0972" forecast-district-id="VIC_PW007" description="Viewbank">
+      <period index="0" time-utc="2026-12-18T03:30:00+00:00" time-local="2026-12-18T14:30:00+11:00" wind-src="metar_10">
+        <level index="0" type="surface">
+          <element units="Celsius" type="apparent_temp">18.2</element>
+          <element units="Celsius" type="delta_t">6.2</element>
+          <element units="km/h" type="gust_kmh">30</element>
+          <element units="knots" type="wind_gust_spd">16</element>
+          <element units="Celsius" type="air_temperature">21.4</element>
+          <element units="Celsius" type="dew_point">9.9</element>
+          <element units="hPa" type="pres">1024.1</element>
+          <element units="hPa" type="msl_pres">1024.1</element>
+          <element units="hPa" type="qnh_pres">1024.2</element>
+          <element units="mm" type="rain_hour">0.0</element>
+          <element units="mm" type="rain_ten">0.0</element>
+          <element units="%" type="rel-humidity">48</element>
+          <element type="wind_dir">S</element>
+          <element units="deg" type="wind_dir_deg">185</element>
+          <element units="km/h" type="wind_spd_kmh">17</element>
+          <element units="knots" type="wind_spd">9</element>
+          <element start-time-local="2026-12-18T09:00:00+11:00" end-time-local="2026-12-18T14:32:00+11:00" duration="332" start-time-utc="2026-12-17T22:00:00+00:00" end-time-utc="2026-12-18T03:32:00+00:00" units="mm" type="rainfall">0.0</element>
+          <element start-time-local="2026-12-17T09:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" duration="1440" start-time-utc="2026-12-16T22:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="mm" type="rainfall_24hr">0.0</element>
+          <element start-time-local="2026-12-18T06:00:00+11:00" end-time-local="2026-12-18T21:00:00+11:00" start-time-utc="2026-12-17T19:00:00+00:00" end-time-utc="2026-12-18T10:00:00+00:00" units="Celsius" type="maximum_air_temperature" instance="running" time-utc="2026-12-18T03:25:00+00:00" time-local="2026-12-18T14:25:00+11:00">21.8</element>
+          <element start-time-local="2026-12-17T18:00:00+11:00" end-time-local="2026-12-18T09:00:00+11:00" start-time-utc="2026-12-17T07:00:00+00:00" end-time-utc="2026-12-17T22:00:00+00:00" units="Celsius" type="minimum_air_temperature" instance="running" time-utc="2026-12-17T19:22:00+00:00" time-local="2026-12-18T06:22:00+11:00">11.0</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="knots" type="maximum_gust_spd" instance="running" time-utc="2026-12-18T01:47:00+00:00" time-local="2026-12-18T12:47:00+11:00">21</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" units="km/h" type="maximum_gust_kmh" instance="running" time-utc="2026-12-18T01:47:00+00:00" time-local="2026-12-18T12:47:00+11:00">39</element>
+          <element start-time-local="2026-12-18T00:00:00+11:00" end-time-local="2026-12-19T00:00:00+11:00" start-time-utc="2026-12-17T13:00:00+00:00" end-time-utc="2026-12-18T13:00:00+00:00" type="maximum_gust_dir" instance="running" time-utc="2026-12-18T01:47:00+00:00" time-local="2026-12-18T12:47:00+11:00">SSW</element>
+        </level>
+      </period>
+    </station>
+    <station wmo-id="99828" bom-id="250168" tz="Australia/Melbourne" stn-name="O'SHANNASSY CATCHMENT (MELBOURNE WATER)" stn-height="1240.00" type="AWS" lat="-37.6182" lon="145.7717" forecast-district-id="VIC_FA001" description="O'Shannassy Catchment (Melbourne Water)">
+      <period index="0" time-utc="2026-12-18T03:00:00+00:00" time-local="2026-12-18T14:00:00+11:00" wind-src="metar_10">
+        <level index="0" type="surface">
+          <element units="Celsius" type="apparent_temp">6.2</element>
+          <element units="Celsius" type="delta_t">3.0</element>
+          <element units="km/h" type="gust_kmh">24</element>
+          <element units="knots" type="wind_gust_spd">13</element>
+          <element units="Celsius" type="air_temperature">11.1</element>
+          <element units="Celsius" type="dew_point">4.9</element>
+          <element units="%" type="rel-humidity">65</element>
+          <element type="wind_dir">SSE</element>
+          <element units="deg" type="wind_dir_deg">150</element>
+          <element units="km/h" type="wind_spd_kmh">20</element>
+          <element units="knots" type="wind_spd">11</element>
+        </level>
+      </period>
+    </station>
+  </observations>
+</product>

@@ -27,6 +27,12 @@ pub struct Options {
     pub mood: String,
     /// skyfall's sky over this place, rather than the time zone's.
     pub location: Option<crate::celestial::Observer>,
+    /// walled-garden's overrides of `screensaver.walled_garden` in shell.json.
+    pub station: Option<String>,
+    pub cloud_station: Option<String>,
+    pub clock: Option<String>,
+    /// Print walled-garden's settings and weather, then exit.
+    pub weather: bool,
 }
 
 impl Default for Options {
@@ -52,6 +58,10 @@ impl Default for Options {
             exclude_effects: Vec::new(),
             mood: "auto".into(),
             location: None,
+            station: None,
+            cloud_station: None,
+            clock: None,
+            weather: false,
         }
     }
 }
@@ -113,6 +123,10 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                 );
             }
             "--headless" => out.headless = true,
+            "--station" => out.station = Some(take("--station")?),
+            "--cloud-station" => out.cloud_station = Some(take("--cloud-station")?),
+            "--clock" => out.clock = Some(take("--clock")?),
+            "--weather" => out.weather = true,
             "--mood" => {
                 let mood = take("--mood")?;
                 if !["night", "dawn", "gloaming", "auto"].contains(&mood.as_str()) {
@@ -213,6 +227,13 @@ Frames are committed only after content invalidation and compositor readiness.
                           local hour (default auto)
   --location LAT,LON      skyfall: the sky over this place, degrees north
                           and east (default: the time zone's place)
+  --station NAME|ID       walled-garden: the BOM station (default Ferny Creek)
+  --cloud-station NAME|ID walled-garden: where cloud cover comes from
+                          (default Moorabbin Airport)
+  --clock SPEC            walled-garden: off, or style,corner,size in any
+                          order, e.g. analog,bottom-left,96
+  --weather               walled-garden: print the settings and the weather
+                          now, fetching it if the cache is stale, and exit
   --headless              no Wayland; for tests
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)
@@ -230,14 +251,38 @@ mod tests {
 
     #[test]
     fn parses_force_and_effect() {
-        let options = parse_from([
-            "force".into(),
-            "--effect=print".into(),
-        ])
-        .unwrap()
-        .expect("unexpected help");
+        let options = parse_from(["force".into(), "--effect=print".into()])
+            .unwrap()
+            .expect("unexpected help");
         assert!(options.force);
         assert_eq!(options.effect.as_deref(), Some("print"));
+    }
+
+    #[test]
+    fn parses_the_walled_garden_flags() {
+        let options = parse_from(
+            [
+                "--station",
+                "viewbank",
+                "--cloud-station=94866",
+                "--clock",
+                "analog,top-left",
+                "--weather",
+            ]
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(options.station.as_deref(), Some("viewbank"));
+        assert_eq!(options.cloud_station.as_deref(), Some("94866"));
+        assert_eq!(options.clock.as_deref(), Some("analog,top-left"));
+        assert!(options.weather);
+        let none = parse_from([]).unwrap().unwrap();
+        assert_eq!(
+            (none.station, none.clock, none.weather),
+            (None, None, false)
+        );
+        assert!(parse_from(["--station".into()]).is_err());
     }
 
     #[test]

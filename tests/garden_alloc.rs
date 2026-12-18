@@ -1,0 +1,66 @@
+//! Steady-state walled-garden frames allocate nothing. Its own test binary, so no other test's
+//! allocations land in the count.
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use omarchy_launch_screensaver::{garden::Garden, options::Options};
+
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(pointer, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn allocations(
+    garden: &mut Garden,
+    canvas: &mut [u8],
+    (width, height): (i32, i32),
+    frames: u32,
+) -> u64 {
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..frames {
+        garden.step(1.0 / 60.0);
+        garden.render(canvas, width, height, 1).unwrap();
+    }
+    ALLOCATIONS.load(Ordering::Relaxed) - before
+}
+
+#[test]
+fn steady_garden_frames_allocate_nothing() {
+    let options = Options {
+        headless: true,
+        seed: Some(1),
+        ..Options::default()
+    };
+    let mut garden = Garden::new(&options);
+    let size = (320, 180);
+    let mut canvas = vec![0u8; 320 * 180 * 4];
+    // The first frame at a size makes its rows.
+    let first = allocations(&mut garden, &mut canvas, size, 1);
+    // Positive control: that first frame did allocate, so the counter sees the garden's work.
+    assert!(
+        first > 0,
+        "the counter saw no allocation on the first frame"
+    );
+    assert_eq!(allocations(&mut garden, &mut canvas, size, 120), 0);
+}
