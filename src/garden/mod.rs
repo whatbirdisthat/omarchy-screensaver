@@ -57,6 +57,8 @@ pub struct Garden {
     skyline: Skyline,
     wall: Wall,
     flora: Flora,
+    /// Threads for the land march, 1..=4.
+    threads: usize,
     contours: Vec<[[f32; 3]; 2]>,
     buffers: Buffers,
     /// The instant the garden starts at, Unix seconds. Headless, or with `GARDEN_TIME`, the
@@ -186,6 +188,11 @@ impl Garden {
             skyline,
             wall,
             flora,
+            // Spawning the scoped threads allocates a bounded amount per frame; one thread
+            // allocates nothing.
+            threads: std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(render::MAX_THREADS),
             contours,
             buffers: Buffers::new(),
             start,
@@ -272,6 +279,11 @@ impl Garden {
     }
 
     /// Per-stage timings so far, when `SKYFALL_PROFILE` was set as the garden was made.
+    /// How many threads march the land; clamped to 1..=4.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, render::MAX_THREADS);
+    }
+
     pub fn profile(&self) -> Option<&Profile> {
         self.profile.as_ref()
     }
@@ -307,12 +319,13 @@ impl Garden {
         let pose = self.pose();
         let view = View::new(&pose, self.buffers.fb.width, self.buffers.fb.height);
         // The land first: the sky then fills only what it left open.
-        render::land(
+        render::land_threaded(
             &mut self.buffers,
             &view,
             &light,
             &self.ground,
             Some(&self.skyline),
+            self.threads,
         );
         mark(Stage::TerrainFills, &mut sample);
         render::sky(&mut self.buffers, &view, &light);
@@ -321,7 +334,8 @@ impl Garden {
         render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
-        self.flora.prepare(&view, &light, &wind);
+        self.flora
+            .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
         self.buffers.fb.upscale_into(canvas, width, height, 1);
         mark(Stage::Compose, &mut sample);
