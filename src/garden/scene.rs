@@ -292,26 +292,63 @@ impl Ground {
     }
 }
 
-/// One stone of the wall: a box, as its eight corners (bottom four, then top four, each
-/// anticlockwise seen from above), and its shade.
+/// One stone of the wall: a rounded fieldstone, as three rings of RING corners (its foot, its
+/// shoulder, and its narrower top, each anticlockwise seen from above), and its shade.
 #[derive(Clone, Copy, Debug)]
 pub struct Stone {
-    pub corners: [[f32; 3]; 8],
+    pub corners: [[f32; 3]; Stone::CORNERS],
     /// Moss and weathering: 0 bare grey stone, 1 green.
     pub moss: f32,
     /// A small per-stone lightness change.
     pub tone: f32,
 }
 
+/// The faces of a stone's three rings: the lower sides, the upper sides, and the top in three.
+const fn stone_faces() -> [[usize; 4]; Stone::FACE_COUNT] {
+    const R: usize = Stone::RING;
+    let mut faces = [[0; 4]; Stone::FACE_COUNT];
+    let mut k = 0;
+    while k < R {
+        let n = (k + 1) % R;
+        faces[k] = [k, n, R + n, R + k];
+        faces[R + k] = [R + k, R + n, 2 * R + n, 2 * R + k];
+        k += 1;
+    }
+    let t = 2 * R;
+    faces[2 * R] = [t, t + 1, t + 2, t + 3];
+    faces[2 * R + 1] = [t, t + 3, t + 4, t + 7];
+    faces[2 * R + 2] = [t + 4, t + 5, t + 6, t + 7];
+    faces
+}
+
 impl Stone {
-    /// The box faces, each four corner indices anticlockwise seen from outside.
-    pub const FACES: [[usize; 4]; 5] = [
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
-    ];
+    /// Corners in each ring, and in all.
+    pub const RING: usize = 8;
+    pub const CORNERS: usize = 3 * Self::RING;
+    const FACE_COUNT: usize = 2 * Self::RING + 3;
+    /// The faces, each four corner indices round its edge: face `k` and `RING + k` are the
+    /// lower and upper sides below the top's edge `k`; the last three are the top.
+    pub const FACES: [[usize; 4]; Self::FACE_COUNT] = stone_faces();
+
+    /// Which of the top's faces has the top's edge `k`.
+    pub const fn top_face_of_edge(k: usize) -> usize {
+        2 * Self::RING
+            + match k {
+                0..=2 => 0,
+                3 | 7 => 1,
+                _ => 2,
+            }
+    }
+
+    /// The ring of corners the stone stands on.
+    pub fn foot(&self) -> &[[f32; 3]] {
+        &self.corners[..Self::RING]
+    }
+
+    /// The ring of corners on its top.
+    pub fn top(&self) -> &[[f32; 3]] {
+        &self.corners[2 * Self::RING..]
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -330,31 +367,36 @@ impl Stone {
         let along_dir = [s, c];
         let across_dir = [c, -s];
         let (ts, tc) = tilt.sin_cos();
-        let mut corners = [[0.0; 3]; 8];
-        // Anticlockwise seen from above: along and across in the stone's own frame.
-        let base = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
-        for (k, (u, v)) in base.into_iter().enumerate() {
-            for (level, w) in [(0, 0.0), (4, height)] {
+        // Rounded, not boxed: the sides bulge out to a shoulder, then round in to a smaller top,
+        // so the stone reads as weathered fieldstone rather than a crate.
+        let shoulder = rng.range(0.4, 0.62);
+        let inset = rng.range(0.48, 0.7);
+        let mut corners = [[0.0; 3]; Self::CORNERS];
+        for k in 0..Self::RING {
+            let angle = (k as f32 + 0.5) * TAU / Self::RING as f32 + rng.range(-0.14, 0.14);
+            let (sin, cos) = angle.sin_cos();
+            // A ring of 0.56 of the box's half-sides holds about the box's area.
+            let bulge = 0.56 * rng.range(0.88, 1.08);
+            let levels = [
+                (0, rng.range(0.86, 0.96), 0.0),
+                (1, rng.range(0.97, 1.04), shoulder),
+                (
+                    2,
+                    inset * rng.range(0.82, 1.1),
+                    1.0 + rng.range(-0.16, 0.06),
+                ),
+            ];
+            for (level, scale, rise) in levels {
+                let u = cos * length * bulge * scale;
+                let v = sin * width * bulge * scale;
+                let w = height * rise;
                 // Tilt rolls the stone about its long axis, for fallen stones.
-                let v = v * width / 2.0;
                 let (across, up) = (v * tc - w * ts, v * ts + w * tc);
-                let u = u * length / 2.0;
-                corners[k + level] = [
+                corners[level * Self::RING + k] = [
                     centre[0] + u * along_dir[0] + across * across_dir[0],
                     centre[1] + up,
                     centre[2] + u * along_dir[1] + across * across_dir[1],
                 ];
-            }
-        }
-        // No stone is a box: every corner is nudged, the top ones most, so the wall reads as
-        // fieldstone rather than brick.
-        let (l, w, h) = (length * 0.12, width * 0.12, height * 0.18);
-        for (k, corner) in corners.iter_mut().enumerate() {
-            let top = if k >= 4 { 1.0 } else { 0.5 };
-            corner[0] += rng.range(-l, l) * top + rng.range(-w, w) * top * 0.5;
-            corner[2] += rng.range(-l, l) * top + rng.range(-w, w) * top * 0.5;
-            if k >= 4 {
-                corner[1] += rng.range(-h, h * 0.5);
             }
         }
         Self {
@@ -474,8 +516,15 @@ impl Wall {
                 let jitter = rng.range(-0.06, 0.06);
                 let (jx, jz) = (bearing.cos() * jitter, -bearing.sin() * jitter);
                 let width = rng.range(0.42, 0.6) - course as f32 * 0.06;
+                // Some foot stones have settled half into the ground; what is on them settles
+                // with them.
+                let sink = if course == 0 && rng.unit() < 0.4 {
+                    height * rng.range(0.2, 0.5)
+                } else {
+                    0.0
+                };
                 stones.push(Stone::new(
-                    [x + jx, y, z + jz],
+                    [x + jx, y - sink, z + jz],
                     bearing + rng.range(-0.12, 0.12),
                     length * rng.range(0.85, 1.0),
                     width,
@@ -485,19 +534,23 @@ impl Wall {
                     rng.range(-0.12, 0.12),
                     &mut rng,
                 ));
-                y += height * 0.96;
+                // Rounded stones nestle a little into the ones below.
+                y += height * 0.92 - sink;
             }
             // Where the wall is down, some of its stones lie fallen beside it.
             if courses < 2 && !near_passage && rng.unit() < 0.55 {
                 let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
                 let out = side * rng.range(0.5, 1.6);
                 let (fx, fz) = (x + bearing.cos() * out, z - bearing.sin() * out);
+                // Fallen stones have had time to sink, some by half.
+                let height = rng.range(0.16, 0.26);
+                let sink = height * rng.range(0.05, 0.5);
                 stones.push(Stone::new(
-                    [fx, ground.land(fx, fz) - 0.06, fz],
+                    [fx, ground.land(fx, fz) - 0.06 - sink, fz],
                     bearing + rng.range(-1.2, 1.2),
                     length * rng.range(0.7, 1.0),
                     rng.range(0.35, 0.5),
-                    rng.range(0.16, 0.26),
+                    height,
                     rng.range(-0.5, 0.5),
                     (0.5 + 0.5 * rng.unit()).min(1.0),
                     rng.range(-0.15, 0.1),
@@ -528,7 +581,7 @@ pub(super) fn path_points(drift: &Drift) -> Vec<[f32; 2]> {
 }
 
 pub(super) fn clear_of(path: &[[f32; 2]], stone: &Stone) -> bool {
-    let foot = &stone.corners[..4];
+    let foot = stone.foot();
     path.iter().all(|p| {
         foot.iter()
             .all(|c| (c[0] - p[0]).hypot(c[2] - p[1]) > CLEARANCE)
@@ -732,7 +785,7 @@ mod tests {
                 .iter()
                 .map(|s| {
                     let base = ground.land(s.corners[0][0], s.corners[0][2]);
-                    s.corners[4..].iter().map(|c| c[1]).fold(f32::MIN, f32::max) - base
+                    s.top().iter().map(|c| c[1]).fold(f32::MIN, f32::max) - base
                 })
                 .collect();
             // Low: nothing above about a metre.
@@ -743,7 +796,8 @@ mod tests {
             // Fallen stones lie off the wall's line.
             let off_line = wall.stones.iter().filter(|s| {
                 let c = s.corners;
-                let (x, z) = ((c[0][0] + c[2][0]) / 2.0, (c[0][2] + c[2][2]) / 2.0);
+                let half = Stone::RING / 2;
+                let (x, z) = ((c[0][0] + c[half][0]) / 2.0, (c[0][2] + c[half][2]) / 2.0);
                 wall.line
                     .iter()
                     .map(|p| (p[0] - x).hypot(p[1] - z))
@@ -752,6 +806,51 @@ mod tests {
             });
             assert!(off_line.count() >= 3, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn stones_are_rounded_and_some_are_half_sunk() {
+        let area = |ring: &[[f32; 3]]| {
+            let n = ring.len();
+            (0..n)
+                .map(|k| {
+                    let (a, b) = (ring[k], ring[(k + 1) % n]);
+                    a[0] * b[2] - b[0] * a[2]
+                })
+                .sum::<f32>()
+                .abs()
+                / 2.0
+        };
+        let (mut sunk, mut standing) = (0, 0);
+        for seed in 0..4 {
+            let (ground, _, wall) = scene(seed);
+            for s in &wall.stones {
+                let shoulder = &s.corners[Stone::RING..2 * Stone::RING];
+                // Rounded in to the top: no box.
+                assert!(
+                    area(s.top()) < 0.75 * area(shoulder),
+                    "seed {seed}: a boxy stone"
+                );
+                let foot = s.foot();
+                let n = foot.len() as f32;
+                let (x, y, z) = (
+                    foot.iter().map(|c| c[0]).sum::<f32>() / n,
+                    foot.iter().map(|c| c[1]).sum::<f32>() / n,
+                    foot.iter().map(|c| c[2]).sum::<f32>() / n,
+                );
+                let top = s.top().iter().map(|c| c[1]).fold(f32::MIN, f32::max);
+                if top - y > 0.5 || (y - ground.land(x, z)).abs() > 0.5 {
+                    // Up the wall, on another stone.
+                    continue;
+                }
+                standing += 1;
+                if y < ground.land(x, z) - 0.05 - 0.12 * (top - y) {
+                    sunk += 1;
+                }
+            }
+        }
+        let share = sunk as f32 / standing as f32;
+        assert!((0.1..0.7).contains(&share), "{sunk} of {standing} sunk");
     }
 
     #[test]
@@ -764,7 +863,7 @@ mod tests {
                 let p = drift.point_at(d);
                 let (px, pz) = (p[0] as f32, p[1] as f32);
                 for s in &wall.stones {
-                    for c in &s.corners[..4] {
+                    for c in s.foot() {
                         assert!(
                             (c[0] - px).hypot(c[2] - pz) > 0.45,
                             "seed {seed}: the eye walks into a stone at {d} m"
