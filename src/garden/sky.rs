@@ -73,6 +73,45 @@ pub struct Light {
     pub line: [f32; 3],
     /// The brightest a small, bright thing (the sun's disc, the clock) may be, as luma.
     pub peak: f32,
+    /// Fog, 0 (clear) to 1 (thick).
+    pub fog: f32,
+    /// What distant things fade into, how far off (metres) they are most of the way there, and
+    /// how much of the way the farthest go.
+    pub haze_colour: [f32; 3],
+    pub haze: f32,
+    pub haze_most: f32,
+}
+
+/// In clear air things fade toward the horizon's colour over this many metres.
+pub const CLEAR_HAZE: f32 = 420.0;
+/// In the thickest fog, over this many.
+const THICK_FOG: f32 = 22.0;
+
+impl Light {
+    /// This light in `fog` (0 to 1): the sky and the distance go to a grey lit by it, the near
+    /// things stay, and the sun's glow thins.
+    pub fn fogged(self, fog: f32) -> Self {
+        let fog = fog.clamp(0.0, 1.0);
+        if fog <= 0.0 {
+            return self;
+        }
+        // The fog's grey: the sky's own brightness, mostly without its colour.
+        let sky = mix(self.horizon, self.zenith, 0.35);
+        let y = 0.299 * sky[0] + 0.587 * sky[1] + 0.114 * sky[2];
+        let grey = mix(sky, [y * 0.97, y, y * 1.02], 0.75);
+        let veil = fog.powf(0.6);
+        Self {
+            zenith: mix(self.zenith, grey, veil),
+            horizon: mix(self.horizon, grey, veil),
+            glow: self.glow.map(|c| c * (1.0 - veil)),
+            line: self.line.map(|c| c * (1.0 - 0.5 * veil)),
+            fog,
+            haze_colour: mix(self.horizon, grey, veil),
+            haze: CLEAR_HAZE * (THICK_FOG / CLEAR_HAZE).powf(fog),
+            haze_most: 0.85 + 0.15 * fog,
+            ..self
+        }
+    }
 }
 
 /// One stop of the palette, at a sun altitude in degrees.
@@ -184,6 +223,10 @@ pub fn light(altitude: f32, azimuth: f32) -> Light {
         direct: mix(a.direct, b.direct, t),
         line: mix(a.line, b.line, t),
         peak: a.peak + (b.peak - a.peak) * t,
+        fog: 0.0,
+        haze_colour: mix(a.horizon, b.horizon, t),
+        haze: CLEAR_HAZE,
+        haze_most: 0.85,
     }
 }
 
