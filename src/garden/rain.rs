@@ -166,7 +166,10 @@ mod tests {
         let heavy = frame(10.0, 0.0, 5.0, false);
         let drawn = lit(&heavy).len();
         // Sparse even in heavy rain: about a tenth of the frame's pixels touched, at most 15 %.
-        assert!((2_000..640 * 360 * 15 / 100).contains(&drawn), "{drawn} pixels");
+        assert!(
+            (2_000..640 * 360 * 15 / 100).contains(&drawn),
+            "{drawn} pixels"
+        );
         assert!((luma_stats(&heavy).max as f32) <= CEILING + 0.01);
         // Behind a near wall, nothing.
         let walled = frame(10.0, 0.0, 5.0, true);

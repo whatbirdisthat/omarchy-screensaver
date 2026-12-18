@@ -400,9 +400,9 @@ pub fn sky(
         sky_cost[o.min(h)] += 1.0;
     }
     let mut closed = 0.0;
-    for y in 0..h {
-        closed += sky_cost[y];
-        sky_cost[y] = (w as f32 - closed) + 8.0;
+    for cost in &mut sky_cost[..h] {
+        closed += *cost;
+        *cost = (w as f32 - closed) + 8.0;
     }
     let sky_cost = &sky_cost[..h];
     let starts = costed_starts(h, threads, |y| sky_cost[y]);
