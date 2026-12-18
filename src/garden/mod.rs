@@ -142,7 +142,7 @@ impl Garden {
         };
         let weather = Weather::new(Reading::from_observation(&observation, Reading::default()));
         let ground = Ground::new(seed);
-        let drift = Drift::new(seed);
+        let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
         let skyline = Skyline::new(&ground, &drift);
         let wall = Wall::new(seed, &ground, &drift);
         let contours = scene::contours(&ground, CONTOUR_RADIUS);
