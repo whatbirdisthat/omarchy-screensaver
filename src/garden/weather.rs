@@ -457,6 +457,19 @@ impl Refresher {
         cloud: &'static Station,
         first: Duration,
     ) -> Self {
+        Self::spawn_with(
+            move || refresh(&cache, station, cloud),
+            first,
+            Duration::from_secs(REFRESH_SECONDS),
+        )
+    }
+
+    /// The same loop round any `fetch`, waiting `first` and then `every` between tries.
+    pub fn spawn_with(
+        fetch: impl Fn() -> Result<Observation, String> + Send + 'static,
+        first: Duration,
+        every: Duration,
+    ) -> Self {
         let (sender, observations) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
         let spawned = thread::Builder::new()
@@ -468,12 +481,12 @@ impl Refresher {
                         Err(RecvTimeoutError::Timeout) => {}
                         _ => return,
                     }
-                    if let Ok(observation) = refresh(&cache, station, cloud)
+                    if let Ok(observation) = fetch()
                         && sender.send(observation).is_err()
                     {
                         return;
                     }
-                    wait = Duration::from_secs(REFRESH_SECONDS);
+                    wait = every;
                 }
             });
         if let Err(error) = spawned {

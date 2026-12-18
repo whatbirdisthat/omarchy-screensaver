@@ -1,9 +1,15 @@
 //! walled-garden: a hillside clearing in the Dandenongs under the real sky, in the weather
-//! happening there now. W1 draws only a dark, dithered gradient; it reads the settings and the
-//! weather that later stages draw from.
+//! happening there now. W2 draws the place: the clearing's ground in the bush, a low, broken
+//! dry-stone wall across it, the sky lit by the real sun at the station, the camera drifting
+//! round at eye height, and the clock. Weather is read and smoothed, not yet drawn.
 
+pub mod camera;
+pub mod clock;
 pub mod config;
 pub mod json;
+pub mod render;
+pub mod scene;
+pub mod sky;
 pub mod weather;
 
 use std::{
@@ -16,14 +22,21 @@ use anyhow::{Result, bail};
 use crate::{
     options::Options,
     skyfall::{
-        palette::{bayer_threshold, dither_pixel},
+        palette::cap_luma,
         profile::{Profile, STAGES, Stage, ms},
+        vector::Band,
     },
 };
+use camera::Drift;
 use config::{Config, Flags, Station};
+use render::{Buffers, Skyline, View};
+use scene::{Ground, Wall};
 use weather::{Observation, Reading, Refresher, Source, Weather};
 
 pub const NAME: &str = "walled-garden";
+
+/// How far from the middle of the clearing its contours are made.
+const CONTOUR_RADIUS: f32 = 46.0;
 
 pub struct Garden {
     seed: u64,
@@ -35,8 +48,20 @@ pub struct Garden {
     refresher: Option<Refresher>,
     profile: Option<Profile>,
     precompute: Duration,
-    /// Each canvas row's eight dithered pixels, repeated across it; made at a new height.
-    rows: Vec<[u32; 8]>,
+    ground: Ground,
+    drift: Drift,
+    skyline: Skyline,
+    wall: Wall,
+    contours: Vec<[[f32; 3]; 2]>,
+    buffers: Buffers,
+    /// The instant the garden starts at, Unix seconds. Headless, or with `GARDEN_TIME`, the
+    /// garden's time runs on from it; live, it follows the system clock.
+    start: f64,
+    from_start: bool,
+    /// `GARDEN_AT=seconds`: how far round its loop the camera starts, for dumps.
+    camera_offset: f64,
+    /// The local time zone's offset from UTC at the start, seconds east.
+    utc_offset: i64,
 }
 
 /// The overrides `--station`, `--cloud-station` and `--clock` gave.
@@ -61,6 +86,28 @@ pub fn location_seed(lat: f64, lon: f64) -> u64 {
     let micro = |degrees: f64| (degrees * 10_000.0).round() as i64 as u64;
     let mut rng = crate::skyfall::noise::Rng::new(micro(lat).rotate_left(32) ^ micro(lon));
     rng.next_u64()
+}
+
+/// `GARDEN_AT=seconds`: a development hook starting the camera that many seconds round its
+/// loop, so a dump shows a chosen view. Unset or unreadable, it starts at the loop's start.
+fn camera_offset_from_env() -> f64 {
+    let Some(text) = std::env::var_os("GARDEN_AT") else {
+        return 0.0;
+    };
+    let text = text.to_string_lossy();
+    match text.trim().parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() => seconds,
+        _ => {
+            eprintln!("walled-garden: GARDEN_AT {text:?} is not a number of seconds; ignored");
+            0.0
+        }
+    }
+}
+
+fn system_time() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 impl Garden {
@@ -94,6 +141,14 @@ impl Garden {
             _ => None,
         };
         let weather = Weather::new(Reading::from_observation(&observation, Reading::default()));
+        let ground = Ground::new(seed);
+        let drift = Drift::new(seed);
+        let skyline = Skyline::new(&ground, &drift);
+        let wall = Wall::new(seed, &ground, &drift);
+        let contours = scene::contours(&ground, CONTOUR_RADIUS);
+        let real = system_time();
+        let forced = sky::forced_time_from_env();
+        let start = forced.map_or(real, |(h, m)| sky::today_at(real, h, m));
         Self {
             seed,
             time: 0.0,
@@ -104,7 +159,16 @@ impl Garden {
             refresher,
             profile: Profile::from_env(),
             precompute: started.elapsed(),
-            rows: Vec::new(),
+            ground,
+            drift,
+            skyline,
+            wall,
+            contours,
+            buffers: Buffers::new(),
+            start,
+            from_start: forced.is_some() || options.headless,
+            utc_offset: sky::utc_offset(start),
+            camera_offset: camera_offset_from_env(),
         }
     }
 
@@ -126,6 +190,40 @@ impl Garden {
 
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    pub fn wall(&self) -> &Wall {
+        &self.wall
+    }
+
+    /// Starts the garden's time at `unix` and runs it on from there, whatever the clock says:
+    /// for tests and dumps.
+    pub fn pin_time(&mut self, unix: f64) {
+        self.start = unix - self.time;
+        self.from_start = true;
+        self.utc_offset = sky::utc_offset(unix);
+    }
+
+    /// The instant shown now, Unix seconds UTC.
+    pub fn unix(&self) -> f64 {
+        if self.from_start {
+            self.start + self.time
+        } else {
+            system_time()
+        }
+    }
+
+    /// The light now: the real sun at the observation's station.
+    pub fn light(&self) -> sky::Light {
+        let sun = sky::sun_position(self.unix(), self.observation.lat, self.observation.lon);
+        sky::light(sun.altitude as f32, sun.azimuth as f32)
+    }
+
+    /// The camera's pose now.
+    pub fn pose(&self) -> camera::Pose {
+        self.drift.pose(self.time + self.camera_offset, |x, z| {
+            self.ground.land(x, z)
+        })
     }
 
     /// Advances by `dt` seconds, taking in any new observation. Allocates nothing.
@@ -171,57 +269,85 @@ impl Garden {
             );
         }
         let frame_started = Instant::now();
-        if self.rows.len() != height {
-            self.rows = gradient_rows(height);
+        let mut sample = [0.0f32; STAGES];
+        let mut lap = Instant::now();
+        let mut mark = |stage: Stage, sample: &mut [f32; STAGES]| {
+            sample[stage_index(stage)] += ms(lap);
+            lap = Instant::now();
+        };
+        self.buffers.fit(width, height);
+        let light = self.light();
+        let pose = self.pose();
+        let view = View::new(&pose, self.buffers.fb.width, self.buffers.fb.height);
+        // The land first: the sky then fills only what it left open.
+        render::land(
+            &mut self.buffers,
+            &view,
+            &light,
+            &self.ground,
+            Some(&self.skyline),
+        );
+        mark(Stage::TerrainFills, &mut sample);
+        render::sky(&mut self.buffers, &view, &light);
+        mark(Stage::Gradient, &mut sample);
+        render::stones(&mut self.buffers, &view, &light, &self.wall);
+        mark(Stage::Objects, &mut sample);
+        self.buffers.fb.upscale_into(canvas, width, height, 1);
+        mark(Stage::Compose, &mut sample);
+        render::lines(
+            canvas,
+            (width, height),
+            &self.buffers,
+            &view,
+            &light,
+            &self.contours,
+            &self.wall,
+        );
+        mark(Stage::TerrainLines, &mut sample);
+        if let Some(clock) = &self.config.clock {
+            let local = self.unix() + self.utc_offset as f64;
+            let seconds = local.rem_euclid(86_400.0);
+            let (hour, minute) = ((seconds / 3600.0) as u32 % 24, (seconds / 60.0) as u32 % 60);
+            let colour = cap_luma(light.line.map(|c| c * 1.3), light.peak * 0.75);
+            let mut band = Band {
+                pixels: canvas,
+                width,
+                first_row: 0,
+                rows: height,
+            };
+            clock::draw(
+                &mut band,
+                clock,
+                hour,
+                minute,
+                (seconds % 60.0) as f32,
+                colour,
+            );
         }
-        for (row, pattern) in canvas
-            .chunks_exact_mut(width * 4)
-            .take(height)
-            .zip(&self.rows)
-        {
-            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                pixel.copy_from_slice(&pattern[x & 7].to_le_bytes());
-            }
-        }
+        mark(Stage::ObjectsStep, &mut sample);
         if let Some(profile) = &mut self.profile {
-            let mut sample = [0.0f32; STAGES];
-            let elapsed = ms(frame_started);
-            sample[stage_index(Stage::Gradient)] = elapsed;
-            sample[stage_index(Stage::Frame)] = elapsed;
+            sample[stage_index(Stage::Frame)] = ms(frame_started);
             profile.record(sample);
         }
         Ok(())
     }
 }
 
-/// Where a stage's time goes in a profile sample: the order `profile::STAGES` lists them in.
+/// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
+/// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
+/// objects.draw the stones, compose+upscale the doubling into the canvas, terrain.lines the
+/// contours and outlines, and objects.list the clock.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
+        Stage::Compose => 4,
         Stage::Frame => 6,
-        _ => unreachable!("walled-garden records only the gradient and the frame"),
+        Stage::TerrainFills => 12,
+        Stage::TerrainLines => 13,
+        Stage::ObjectsStep => 14,
+        Stage::Objects => 15,
+        _ => unreachable!("walled-garden does not record {stage:?}"),
     }
-}
-
-/// The sky's top and the ground's foot, in sRGB: a night-dim blue going down to a dark green.
-const TOP: [f32; 3] = [7.0, 9.0, 17.0];
-const FOOT: [f32; 3] = [17.0, 22.0, 16.0];
-
-/// Every row's dithered pixels, eight to a row, for a canvas `height` rows tall.
-fn gradient_rows(height: usize) -> Vec<[u32; 8]> {
-    (0..height)
-        .map(|y| {
-            let t = if height > 1 {
-                y as f32 / (height - 1) as f32
-            } else {
-                0.0
-            };
-            // Eased, so the middle of the frame stays dark.
-            let t = t * t * (3.0 - 2.0 * t);
-            let rgb = [0, 1, 2].map(|c| TOP[c] + (FOOT[c] - TOP[c]) * t);
-            std::array::from_fn(|x| dither_pixel(rgb, bayer_threshold(x, y)))
-        })
-        .collect()
 }
 
 /// `--weather`: the resolved settings and the weather now, fetched first if the cache is
@@ -367,33 +493,74 @@ mod tests {
         assert_eq!(seed(&given, ferny), 5);
     }
 
-    #[test]
-    fn the_gradient_is_dark_and_dithered() {
+    fn headless_garden(seed: u64) -> Garden {
         let options = Options {
             headless: true,
-            seed: Some(1),
+            seed: Some(seed),
             ..Options::default()
         };
-        let mut garden = Garden::new(&options);
+        Garden::new(&options)
+    }
+
+    #[test]
+    fn a_bad_canvas_is_refused() {
+        let mut garden = headless_garden(1);
         let (width, height) = (64, 48);
         let mut canvas = vec![0u8; width * height * 4];
         garden
             .render(&mut canvas, width as i32, height as i32, 1)
             .unwrap();
-        let luma = crate::skyfall::palette::luma_stats(&canvas);
-        assert!(luma.mean > 0.02 && luma.mean < 0.08, "{}", luma.mean);
-        assert!(luma.max < 0.12, "{}", luma.max);
-        // Dithered: a row holds more than one colour somewhere.
-        let mixed = canvas.chunks_exact(width * 4).any(|row| {
-            let first = &row[..4];
-            row.chunks_exact(4).any(|pixel| pixel != first)
-        });
-        assert!(mixed);
         assert!(
             garden
                 .render(&mut canvas, width as i32, height as i32 + 1, 1)
                 .is_err()
         );
         assert!(garden.render(&mut canvas, 0, height as i32, 1).is_err());
+    }
+
+    #[test]
+    fn a_refreshed_observation_reaches_the_frame_loop() {
+        let mut garden = headless_garden(2);
+        let fresh = Observation {
+            station: garden.config.station.wmo,
+            cloud_station: garden.config.cloud_station.wmo,
+            air_temperature: Some(31.5),
+            ..Observation::default()
+        };
+        let sent = fresh.clone();
+        garden.refresher = Some(Refresher::spawn_with(
+            move || Ok(sent.clone()),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while garden.source != Source::Feed && Instant::now() < deadline {
+            garden.step(1.0 / 120.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(garden.source, Source::Feed);
+        assert_eq!(garden.observation, fresh);
+        // The weather eases towards it rather than jumping.
+        assert!((garden.weather.target.temperature - 31.5).abs() < 1e-4);
+        assert!(garden.weather.current.temperature < 31.0);
+    }
+
+    #[test]
+    fn stage_times_land_where_the_profile_reads_them() {
+        for stage in [
+            Stage::Gradient,
+            Stage::Compose,
+            Stage::Frame,
+            Stage::TerrainFills,
+            Stage::TerrainLines,
+            Stage::ObjectsStep,
+            Stage::Objects,
+        ] {
+            let mut profile = Profile::new();
+            let mut sample = [0.0f32; STAGES];
+            sample[stage_index(stage)] = 7.0;
+            profile.record(sample);
+            assert_eq!(profile.stage(stage).0, 7.0, "{stage:?}");
+        }
     }
 }
