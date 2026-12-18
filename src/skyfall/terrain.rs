@@ -393,8 +393,9 @@ pub struct LevelData {
     /// The finer level's square in this level's world grid indices, inclusive, as
     /// `[i_lo, i_hi, k_lo, k_hi]`; that level draws it.
     hole: Option<[i64; 4]>,
-    /// Ground height, land share, metres inland and a noise term, toroidally by world index.
-    store: Vec<[f32; 4]>,
+    /// Ground height, land share and the land's cover tint ([`biome_tint`]), toroidally by
+    /// world index.
+    store: Vec<[f32; 6]>,
     /// The world index of the store window's first vertex, once it holds one.
     stored: Option<(i64, i64)>,
     /// Per local row, the local columns worked out this frame, `lo..hi`.
@@ -429,7 +430,7 @@ impl LevelData {
             store_size: side + 2,
             origin: (0, 0),
             hole: None,
-            store: vec![[0.0; 4]; STORE * STORE],
+            store: vec![[0.0; 6]; STORE * STORE],
             stored: None,
             spans: vec![(0, 0); SIDE],
             height_spans: vec![(0, 0); STORE],
@@ -667,7 +668,7 @@ impl Terrain {
             };
             for i in left.chain(right) {
                 let (x, z) = (scale * (i + k) as f64, scale * (k - i) as f64);
-                data.store[slot_k + i.rem_euclid(size) as usize] = self.ground_full(x, z);
+                data.store[slot_k + i.rem_euclid(size) as usize] = self.stored(x, z, scale);
             }
         }
         data.stored = Some(lo);
@@ -683,6 +684,36 @@ impl Terrain {
     fn ground(&self, x: f64, z: f64) -> [f32; 2] {
         let [height, land, _, _] = self.ground_full(x, z);
         [height, land]
+    }
+
+    /// What the store keeps for world point (x, z) on a level with grid steps of `step`
+    /// metres: the ground, and its cover's tint, from its height, its slope and the way it
+    /// faces (from the ground a step either way), the shore and a little noise. Worked out
+    /// once as the point comes into range, not every frame.
+    fn stored(&self, x: f64, z: f64, step: f64) -> [f32; 6] {
+        let [height, land, inland, noise] = self.ground_full(x, z);
+        let tint = if land > 0.0 {
+            let at = |dx: f64, dz: f64| self.ground_full(x + dx, z + dz)[0];
+            let inv = (0.5 / step) as f32;
+            let (gx, gz) = (
+                (at(step, 0.0) - at(-step, 0.0)) * inv,
+                (at(0.0, step) - at(0.0, -step)) * inv,
+            );
+            let slope = gx.hypot(gz);
+            // Facing south: the ground rises to the north.
+            let south = gz / slope.max(1e-6) * smoothstep(0.05, 0.3, slope);
+            biome_tint(&biome_weights(
+                height,
+                slope,
+                south,
+                inland,
+                noise,
+                &self.relief.biomes,
+            ))
+        } else {
+            NO_TINT
+        };
+        [height, land, tint[0], tint[1], tint[2], tint[3]]
     }
 
     /// As [`Terrain::ground`], with the metres inland and a noise term for the land's cover.
@@ -820,7 +851,7 @@ impl Terrain {
             let slot_k = k.rem_euclid(size) as usize * STORE;
             for hc in lo as usize..hi as usize {
                 let i = oi - 1 + hc as i64;
-                let [ground, land, _, _] = data.store[slot_k + i.rem_euclid(size) as usize];
+                let [ground, land, ..] = data.store[slot_k + i.rem_euclid(size) as usize];
                 let wave = if wave_amp > 0.0 && land < 1.0 {
                     let (x, z) = offset(i, k);
                     wave_amp
@@ -917,25 +948,8 @@ impl Terrain {
                 let facing = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / len;
                 let lit = ((facing + WRAP) / (1.0 + WRAP)).max(0.0);
                 let shade = smoothstep(0.2, 0.65, lit);
-                let [ground, land, inland, noise] =
-                    data.store[slot_k + i.rem_euclid(size) as usize];
-                // The land's cover, from its height, slope, which way it faces, the shore and
-                // a little noise.
-                let tint = if land > 0.0 {
-                    let slope = gi.hypot(gk);
-                    let across = n[0].hypot(n[2]).max(1e-6);
-                    let south = -n[2] / across * smoothstep(0.05, 0.3, slope);
-                    biome_tint(&biome_weights(
-                        ground,
-                        slope,
-                        south,
-                        inland,
-                        noise,
-                        &self.relief.biomes,
-                    ))
-                } else {
-                    NO_TINT
-                };
+                let [_, land, t0, t1, t2, t3] = data.store[slot_k + i.rem_euclid(size) as usize];
+                let tint = [t0, t1, t2, t3];
                 let (x, z) = offset(i, k);
                 let xc = x * frame.cos_yaw - z * frame.sin_yaw;
                 let zc = x * frame.sin_yaw + z * frame.cos_yaw;

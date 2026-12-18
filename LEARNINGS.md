@@ -219,8 +219,15 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
 - A new cloud layer kept the old ones' look by synthesising its fields from its own generator
   after theirs; with it off, every frame was byte-identical to before (`identical.sh`).
 - A point light in the cloud lighting falling as the square of reach^2/(reach^2 + d^2) lit 38%
-  of a view; the cube kept it local. A light needs every cloud row drawn while it is on: the
-  interlace combs anything that fast.
+  of a view; a Gaussian cut where it adds under a level keeps it local. Drawing every cloud
+  row while a light was on cost 1.2 ms a frame (development box) through an ocean meteor's
+  approach, and a band of rows round the light did not help: a light near enough to matter
+  covers the whole sky. Lights draw with the interlace, a soft glow a frame behind on
+  alternate rows.
+- Per-vertex work every frame adds up: classifying the land's cover per visible vertex
+  doubled the vertex stage (+0.4 ms). The ship moves slowly, so the cover is worked out once
+  as ground enters the store (startup 37 to 107 ms), and the vertex stage is as before.
+- The deck costs about 0.3 ms a frame (development box) in the runs that have it.
 - Faces pack into the terrain buffer at a scale chosen from the mood's brightest colour, so
   any tint that lightens land (snow) needs headroom in `face_scale`, or it clips flat.
 - Ridged mountains on a 64 m grid are steeper than real snow-holding slopes; the snow's slope

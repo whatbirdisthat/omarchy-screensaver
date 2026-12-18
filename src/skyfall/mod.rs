@@ -437,8 +437,7 @@ impl Scene {
             });
         target.last_view = Some((view.yaw, view.pitch));
         let turning = dx.abs().max(dy.abs()) > CLOUD_TURNING;
-        // Meteors in the clouds light them; a light moves too fast for interlaced rows, so
-        // while one is lit every row is drawn.
+        // Meteors in the clouds light them.
         let cloud_lights = self.shower.cloud_lights(
             time,
             meteors::Point {
@@ -448,7 +447,6 @@ impl Scene {
             },
             palette::hex(mood.meteor_head),
         );
-        let lit = cloud_lights.iter().any(Option::is_some);
         let (sun_sin, sun_cos) = mood.sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
@@ -457,11 +455,7 @@ impl Scene {
             sun: (sun.x / 2.0, sun.y / 2.0),
             sun_radius: sun.radius / 2.0,
             sun_heading: [sun_sin, sun_cos],
-            rows: if lit {
-                Rows::All
-            } else {
-                cloud_rows(target.frames, turning)
-            },
+            rows: cloud_rows(target.frames, turning),
             layers: clouds.layers(),
             virga: if self.virga_on { mood.virga } else { 0.0 },
             virga_fall: clouds::virga_fall(time),

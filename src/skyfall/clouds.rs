@@ -371,11 +371,14 @@ pub struct CloudLight {
 
 /// Lights a frame's clouds can carry.
 pub const MAX_LIGHTS: usize = 4;
-/// A light reaches a layer this far (km) above or below it, and falls off over `LIGHT_REACH`
-/// (km) along it: as the cube of `reach^2 / (reach^2 + d^2)` (the square's tail lit 38% of
-/// a view).
+/// A light reaches a layer this far (km) above or below it, and falls off along it as
+/// exp(-d^2 / reach^2), `LIGHT_REACH` km (a power law's long tail lit 38% of a view), and not
+/// at all past `LIGHT_SPAN` km, where it adds under a level. Lights draw with the interlace:
+/// drawing every row while one was lit cost 1.2 ms a frame on the development box through an
+/// ocean meteor's approach, against a soft glow a frame behind on alternate rows.
 const LIGHT_BAND: f32 = 1.5;
-const LIGHT_REACH: f32 = 1.2;
+const LIGHT_REACH: f32 = 1.3;
+const LIGHT_SPAN: f32 = 3.5;
 
 /// What a frame's cloud pass needs besides the clouds: the view on the quarter buffer, the
 /// time, the sun's position there and its radius in quarter pixels, and the direction toward
@@ -647,7 +650,7 @@ impl Clouds {
         });
         // The lights near each layer's height: where over the plane, the height between
         // squared, and their colour times power.
-        let reach2 = LIGHT_REACH * LIGHT_REACH;
+        let (reach2, span2) = (LIGHT_REACH * LIGHT_REACH, LIGHT_SPAN * LIGHT_SPAN);
         let mut near = [[(0.0f32, 0.0f32, 0.0f32, [0.0f32; 3]); MAX_LIGHTS]; 4];
         let mut nearby = [0usize; 4];
         for (i, layer) in LAYERS.iter().enumerate() {
@@ -714,8 +717,10 @@ impl Clouds {
                 // cores take less, so the light flickers through the cells as it goes.
                 for &(lx, lz, dy2, shine) in &near[index][..nearby[index]] {
                     let d2 = (wx - lx) * (wx - lx) + (wz - lz) * (wz - lz) + dy2;
-                    let g = reach2 / (reach2 + d2);
-                    let g = g * g * g * (1.2 - cover);
+                    if d2 >= span2 {
+                        continue;
+                    }
+                    let g = (-d2 / reach2).exp() * (1.2 - cover);
                     for (c, s) in colour.iter_mut().zip(shine) {
                         *c += weight * g * s;
                     }
