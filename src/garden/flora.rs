@@ -35,7 +35,7 @@ const MAX_CLUSTERS: usize = 5;
 /// Branchlets hanging from each crown cluster, drawn within LIMB_DRAW, and soft leaf masses
 /// (puffs) in each cluster near and far.
 const DROOPS: usize = 3;
-const PUFFS_NEAR: usize = 4;
+const PUFFS_NEAR: usize = 3;
 const PUFFS_FAR: usize = 2;
 const MAX_FRONDS: usize = 13;
 const FROND_SEGMENTS: usize = 4;
