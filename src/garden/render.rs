@@ -155,6 +155,8 @@ pub const FIELD: f32 = 1.31; // 75 degrees
 pub(super) const NEAR: f32 = 0.15;
 /// How far the land is marched, metres.
 const FAR: f32 = 1200.0;
+/// Sky pixels whose clouds are sampled at a time.
+const CLOUD_CHUNK: usize = 128;
 /// The most threads the land march uses.
 pub const MAX_THREADS: usize = 4;
 /// Contours further than this are not drawn.
@@ -460,6 +462,9 @@ impl SkyPass<'_> {
             let cloud_row = self
                 .clouds
                 .map(|c| QuarterRow::new(|q| c.row(q), c.size().1, y));
+            // The clouds along the row, sampled a chunk at a time as the open pixels reach it.
+            let mut cloud = [[0.0f32, 0.0, 0.0, 1.0]; CLOUD_CHUNK];
+            let (mut chunk_start, mut chunk_end) = (0, 0);
             for x in 0..w {
                 if y >= self.open[x] {
                     continue;
@@ -479,7 +484,12 @@ impl SkyPass<'_> {
                 let mut through = 1.0;
                 if let Some(row) = &cloud_row {
                     // Fog veils the clouds as it does the sky behind them.
-                    let [cr, cg, cb, t] = row.at(x);
+                    if x >= chunk_end {
+                        chunk_start = x / CLOUD_CHUNK * CLOUD_CHUNK;
+                        chunk_end = (chunk_start + CLOUD_CHUNK).min(w);
+                        row.fill(chunk_start, &mut cloud[..chunk_end - chunk_start]);
+                    }
+                    let [cr, cg, cb, t] = cloud[x - chunk_start];
                     let t = 1.0 - (1.0 - t) * clear;
                     rgb = [
                         rgb[0] * t + cr * clear,
@@ -1061,6 +1071,15 @@ mod tests {
         assert!(gone(&thick, 120.0) > 0.95, "{}", gone(&thick, 120.0));
         assert!(gone(&mist, 120.0) < gone(&thick, 120.0));
         assert!(gone(&mist, 120.0) > gone(&clear, 120.0) + 0.1);
+        // Thick fog at golden hour fills the frame, so it is dim however bright the sky.
+        let golden = light(4.0, 290.0).fogged(0.95);
+        for c in [golden.haze_colour, golden.horizon, golden.zenith] {
+            assert!(
+                luma(c) <= 0.245,
+                "fog at golden hour {c:?}: luma {}",
+                luma(c)
+            );
+        }
         // Mist and fog veil the sky's glow too.
         assert!(thick.glow.iter().sum::<f32>() < clear.glow.iter().sum::<f32>() * 0.2);
     }

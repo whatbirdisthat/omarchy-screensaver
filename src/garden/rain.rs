@@ -20,7 +20,7 @@ const HEAVY: f32 = 12.0;
 const FALL: f32 = 7.0;
 const EXPOSURE: f32 = 0.035;
 /// Drops are this near and far, metres.
-const NEAREST: f32 = 1.5;
+const NEAREST: f32 = 3.0;
 const FARTHEST: f32 = 24.0;
 /// Rain's streaks are never brighter than this, as luma.
 const CEILING: f32 = 0.22;
@@ -78,6 +78,7 @@ pub fn draw(
     // Canvas pixels per metre at a metre off.
     let focal = view.focal * 2.0;
     let (w, h) = (width as f32, height as f32);
+    let longest = h / 20.0;
     // Dim streaks a little lighter than the air they fall through.
     let base = light.haze_colour.map(|c| c * 1.35 + 10.0);
     for i in 0..count as u32 {
@@ -92,7 +93,9 @@ pub fn draw(
         let t = time as f32;
         let y = (unit(hash(seed ^ 2)) * span + vy * t).rem_euclid(span) - vy * EXPOSURE;
         let x = (unit(hash(seed ^ 3)) * w + vx * t).rem_euclid(w);
-        let (dx, dy) = (vx * EXPOSURE, vy * EXPOSURE);
+        // Fine streaks: the nearest are cut to a twentieth of the frame's height.
+        let cut = (longest / (vy * EXPOSURE)).min(1.0);
+        let (dx, dy) = (vx * EXPOSURE * cut, vy * EXPOSURE * cut);
         let shade = 1.0 - 0.55 * near;
         let colour = cap_luma(
             std::array::from_fn(|c| {
