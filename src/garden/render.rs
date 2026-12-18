@@ -1,0 +1,788 @@
+//! Drawing the garden, the skyfall way: the sky and the land in chunky 2x2 pixels at half the
+//! output's resolution with a depth per pixel, doubled into the canvas, then full-resolution
+//! anti-aliased (Wu) lines for the clearing's contours and the stones' outlines, depth-tested
+//! against the land, and the clock on top. Buffers are made at a new size; a frame allocates
+//! nothing.
+
+use std::f32::consts::TAU;
+
+use super::{
+    camera::{Drift, Pose},
+    scene::{Ground, Stone, Wall},
+    sky::Light,
+};
+use crate::skyfall::{
+    fb::Fb,
+    palette::{bayer_threshold, cap_luma, dither_pixel},
+    vector::{Band, End, line},
+};
+
+/// Bearings and distance bands of each skyline table.
+const SECTORS: usize = 360;
+const RING: f32 = 10.0;
+const RINGS: usize = 130;
+/// Skyline anchors along the camera's loop, about this far apart, metres.
+const ANCHOR_SPACING: f64 = 4.0;
+/// Within this of the middle only fine-grid cells are used; beyond, far ones may be.
+const FINE_RADIUS: f32 = Ground::FINE_REACH;
+
+/// For anchors along the camera's loop, and from each one for every bearing and distance band,
+/// the highest the surface gets from that distance outwards, widened over the bearings an eye
+/// near the anchor could be looking along. Lets a column stop marching once nothing further on
+/// could rise above what it has already drawn, without changing a pixel. Built once.
+pub struct Skyline {
+    anchors: Vec<[f32; 2]>,
+    /// The eye is within this of its nearest anchor wherever it is on the loop.
+    radius: f32,
+    /// SECTORS * RINGS per anchor.
+    ceiling: Vec<f32>,
+}
+
+fn sector(bearing: f32) -> usize {
+    let s = (bearing.rem_euclid(TAU) / TAU * SECTORS as f32) as usize;
+    s.min(SECTORS - 1)
+}
+
+impl Skyline {
+    pub fn new(ground: &Ground, drift: &Drift) -> Self {
+        // The march goes FAR from an eye within the loop's reach; the far grid must cover that,
+        // or its clamped edge would stand for points beyond it.
+        debug_assert!(FAR + drift.reach() as f32 + 12.0 < 1240.0);
+        let length = drift.length();
+        let n = ((length / ANCHOR_SPACING).ceil() as usize).max(1);
+        let spacing = length / n as f64;
+        let anchors: Vec<[f32; 2]> = (0..n)
+            .map(|k| {
+                let p = drift.point_at(k as f64 * spacing);
+                [p[0] as f32, p[1] as f32]
+            })
+            .collect();
+        // Half the spacing along the loop is at most that far in a straight line.
+        let radius = (spacing / 2.0) as f32 + 0.05;
+        let fine_slack = 2.0 * std::f32::consts::SQRT_2 + 0.01;
+        let far_slack = 8.2 * std::f32::consts::SQRT_2 + 0.01;
+        let width = TAU / SECTORS as f32;
+        let vertices: Vec<(f32, f32, f32, f32)> = ground.vertices().collect();
+        let mut ceiling = vec![f32::INFINITY; n * SECTORS * RINGS];
+        let mut raw = vec![f32::NEG_INFINITY; SECTORS * RINGS];
+        for (a, anchor) in anchors.iter().enumerate() {
+            raw.fill(f32::NEG_INFINITY);
+            for &(x, z, h, slack) in &vertices {
+                let (dx, dz) = (x - anchor[0], z - anchor[1]);
+                // Filed at the farthest a point of a cell it corners could be: a query at any
+                // nearer distance then reaches it in the outward maxima.
+                let r = dx.hypot(dz) + slack;
+                let ring = ((r / RING) as usize).min(RINGS - 1);
+                let at = sector(dz.atan2(dx)) * RINGS + ring;
+                raw[at] = raw[at].max(h);
+            }
+            for s in 0..SECTORS {
+                for k in (0..RINGS - 1).rev() {
+                    raw[s * RINGS + k] = raw[s * RINGS + k].max(raw[s * RINGS + k + 1]);
+                }
+            }
+            let table = &mut ceiling[a * SECTORS * RINGS..(a + 1) * SECTORS * RINGS];
+            for k in 0..RINGS {
+                let r = k as f32 * RING;
+                // A point r or more from the anchor, seen from an eye within `radius` of it, and
+                // its cell's corners within the cell's slack, lie within these angles of the
+                // eye's bearing: fine cells nearer than FINE_RADIUS from the middle, far beyond.
+                let near = radius + fine_slack;
+                let far_r = r.max(FINE_RADIUS - radius - 30.0);
+                let far = radius + far_slack;
+                if near >= r || far >= far_r {
+                    continue;
+                }
+                let angle = (near / r).asin().max((far / far_r).asin());
+                let span = (angle / width).ceil() as isize + 1;
+                for s in 0..SECTORS {
+                    let mut highest = f32::NEG_INFINITY;
+                    for d in -span..=span {
+                        let t = (s as isize + d).rem_euclid(SECTORS as isize) as usize;
+                        highest = highest.max(raw[t * RINGS + k]);
+                    }
+                    table[s * RINGS + k] = highest;
+                }
+            }
+        }
+        Self {
+            anchors,
+            radius,
+            ceiling,
+        }
+    }
+
+    /// The table for an eye at (x, z): its nearest anchor's, if the eye is near enough to it.
+    fn table(&self, x: f32, z: f32) -> Option<(&[f32], [f32; 2])> {
+        let (a, anchor) = self.anchors.iter().enumerate().min_by(|p, q| {
+            let d = |c: &[f32; 2]| (c[0] - x).hypot(c[1] - z);
+            d(p.1).total_cmp(&d(q.1))
+        })?;
+        ((anchor[0] - x).hypot(anchor[1] - z) <= self.radius).then(|| {
+            (
+                &self.ceiling[a * SECTORS * RINGS..(a + 1) * SECTORS * RINGS],
+                *anchor,
+            )
+        })
+    }
+
+    /// From `table`, the highest the surface gets anywhere `distance` or more from the eye
+    /// along `bearing` (radians from east, anticlockwise); infinite when too near to say.
+    fn above(&self, table: &[f32], bearing: f32, distance: f32) -> f32 {
+        let r = distance - self.radius;
+        if r <= 0.0 {
+            return f32::INFINITY;
+        }
+        let ring = ((r / RING) as usize).min(RINGS - 1);
+        table[sector(bearing) * RINGS + ring]
+    }
+}
+
+/// How far round the eye the ground is checked for where the land's march can begin, metres.
+const NEAR_GROUND: f32 = 8.0;
+
+/// The land's next sample along a column: steps grow with distance, as a pixel's footprint.
+fn next_sample(z: f32) -> f32 {
+    0.04 + z * 1.03
+}
+
+/// The view's horizontal field, radians.
+pub const FIELD: f32 = 1.31; // 75 degrees
+/// Nothing nearer the eye than this is drawn, metres.
+const NEAR: f32 = 0.15;
+/// How far the land is marched, metres.
+const FAR: f32 = 1200.0;
+/// Haze: the fraction of the way to the horizon's colour a thing this far off has gone.
+const HAZE: f32 = 420.0;
+/// Contours further than this are not drawn.
+const CONTOUR_RANGE: f32 = 75.0;
+
+/// The frame's buffers, sized to the canvas.
+pub struct Buffers {
+    pub fb: Fb,
+    /// Each half-resolution pixel's distance along the view; the sky is infinitely far.
+    pub depth: Vec<f32>,
+    /// The sky's colour on each half-resolution row, and its glow's strength on each column.
+    sky_rows: Vec<[f32; 3]>,
+    glow_rows: Vec<f32>,
+    glow_columns: Vec<f32>,
+    /// Per half-resolution column, the rows above this one are left to the sky by the land.
+    open: Vec<usize>,
+    size: (usize, usize),
+}
+
+impl Buffers {
+    pub fn new() -> Self {
+        Self {
+            fb: Fb::for_canvas(1, 1),
+            depth: Vec::new(),
+            sky_rows: Vec::new(),
+            glow_rows: Vec::new(),
+            glow_columns: Vec::new(),
+            open: Vec::new(),
+            size: (0, 0),
+        }
+    }
+
+    /// Makes the buffers for a `width` x `height` canvas, if they are not that size already.
+    pub fn fit(&mut self, width: usize, height: usize) {
+        if self.size == (width, height) {
+            return;
+        }
+        self.fb = Fb::for_canvas(width, height);
+        let (w, h) = (self.fb.width, self.fb.height);
+        self.depth = vec![f32::INFINITY; w * h];
+        self.sky_rows = vec![[0.0; 3]; h];
+        self.glow_rows = vec![0.0; h];
+        self.glow_columns = vec![0.0; w];
+        self.open = vec![h; w];
+        self.size = (width, height);
+    }
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The camera, set up for one frame at half resolution.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    /// Focal length in half-resolution pixels.
+    pub focal: f32,
+    pub centre_x: f32,
+    /// The horizon's row, moved by the pitch.
+    pub horizon: f32,
+    pub yaw: f32,
+}
+
+impl View {
+    pub fn new(pose: &Pose, half_width: usize, half_height: usize) -> Self {
+        let focal = half_width as f32 / (2.0 * (FIELD / 2.0).tan());
+        let (s, c) = pose.yaw.sin_cos();
+        Self {
+            eye: [pose.x, pose.y, pose.z],
+            forward: [s, 0.0, c],
+            right: [c, 0.0, -s],
+            focal,
+            centre_x: half_width as f32 / 2.0,
+            horizon: half_height as f32 / 2.0 + focal * pose.pitch.tan(),
+            yaw: pose.yaw,
+        }
+    }
+
+    /// A world point in the camera's frame: across (right), up, and along the view.
+    pub fn camera(&self, p: [f32; 3]) -> [f32; 3] {
+        let d = [p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2]];
+        [
+            d[0] * self.right[0] + d[2] * self.right[2],
+            d[1],
+            d[0] * self.forward[0] + d[2] * self.forward[2],
+        ]
+    }
+
+    /// A camera-frame point on the half-resolution buffer: column, row. `c[2]` must be > 0.
+    pub fn screen(&self, c: [f32; 3]) -> (f32, f32) {
+        (
+            self.centre_x + self.focal * c[0] / c[2],
+            self.horizon - self.focal * c[1] / c[2],
+        )
+    }
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
+    let t = 1.0 - (-distance / HAZE).exp();
+    mix(colour, light.horizon, t * 0.85)
+}
+
+/// The sky over the whole half-resolution buffer: a dithered gradient from the horizon's colour
+/// to the zenith's, the sun's glow on its side, and its disc when it is up.
+pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    let sun_elevation = light.altitude.to_radians();
+    for y in 0..h {
+        let elevation = ((view.horizon - (y as f32 + 0.5)) / view.focal).atan();
+        let t = (elevation / 0.9).clamp(0.0, 1.0);
+        let t = t.sqrt();
+        buffers.sky_rows[y] = mix(light.horizon, light.zenith, t);
+        // The glow hugs the horizon and the sun's height.
+        let off = elevation - sun_elevation.max(0.0) * 0.6;
+        buffers.glow_rows[y] =
+            (-(off * off) / 0.05).exp() * if elevation < -0.05 { 0.0 } else { 1.0 };
+    }
+    let sun_azimuth = light.azimuth.to_radians();
+    for x in 0..w {
+        let azimuth = view.yaw + ((x as f32 + 0.5 - view.centre_x) / view.focal).atan();
+        let mut d = (azimuth - sun_azimuth).rem_euclid(std::f32::consts::TAU);
+        if d > std::f32::consts::PI {
+            d = std::f32::consts::TAU - d;
+        }
+        buffers.glow_columns[x] = (-(d * d) / 0.6).exp();
+    }
+    // The sun's disc and halo, where it is.
+    let towards = light.towards_sun;
+    let c = [
+        dot(towards, view.right),
+        towards[1],
+        dot(towards, view.forward),
+    ];
+    let disc = (c[2] > 0.05 && light.altitude > -1.5).then(|| {
+        let (sx, sy) = (
+            view.centre_x + view.focal * c[0] / c[2],
+            view.horizon - view.focal * c[1] / c[2],
+        );
+        // The disc is half a degree across; its halo several.
+        (sx, sy, (view.focal * 0.0046).max(1.2))
+    });
+    let disc_colour = cap_luma(mix(light.horizon, [255.0, 236.0, 200.0], 0.8), light.peak);
+    for y in 0..h {
+        let row = buffers.sky_rows[y];
+        let glow_row = buffers.glow_rows[y];
+        let base = y * w;
+        for x in 0..w {
+            if y >= buffers.open[x] {
+                continue;
+            }
+            let g = glow_row * buffers.glow_columns[x];
+            let mut rgb = [
+                row[0] + light.glow[0] * g,
+                row[1] + light.glow[1] * g,
+                row[2] + light.glow[2] * g,
+            ];
+            if let Some((sx, sy, r)) = disc {
+                let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
+                let d2 = (dx * dx + dy * dy) / (r * r);
+                if d2 < 64.0 {
+                    let halo = 0.35 * (-d2 / 10.0).exp();
+                    let core = (1.5 - d2.sqrt()).clamp(0.0, 1.0);
+                    rgb = mix(rgb, disc_colour, (core + halo).min(1.0));
+                }
+            }
+            buffers.fb.pixels[base + x] = dither_pixel(rgb, bayer_threshold(x, y));
+            buffers.depth[base + x] = f32::INFINITY;
+        }
+    }
+}
+
+/// The land, marched out from the eye along each half-resolution column, nearest first: each
+/// sample fills the rows it rises above everything nearer, so nothing is drawn twice.
+pub fn land(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    ground: &Ground,
+    skyline: Option<&Skyline>,
+) -> u32 {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    let clearing = [70.0f32, 80.0, 52.0].map(|c| c / 128.0);
+    let bush = [40.0f32, 58.0, 48.0].map(|c| c / 128.0);
+    let mut samples = 0u32;
+    let table = skyline.and_then(|s| Some((s, s.table(view.eye[0], view.eye[2])?.0)));
+    // Nearer than `start` nothing within NEAR_GROUND of the eye can rise above the bottom row:
+    // the march begins there rather than at the eye's feet.
+    let below = view.eye[1] - ground.highest_within(view.eye[0], view.eye[2], NEAR_GROUND);
+    let start = if below > 0.0 && h as f32 > view.horizon {
+        view.focal * below / (h as f32 - view.horizon)
+    } else {
+        0.0
+    };
+    for x in 0..w {
+        let u = (x as f32 + 0.5 - view.centre_x) / view.focal;
+        let dir = [
+            view.forward[0] + view.right[0] * u,
+            view.forward[2] + view.right[2] * u,
+        ];
+        let (bearing, stretch) = (dir[1].atan2(dir[0]), dir[0].hypot(dir[1]));
+        // The lowest row still open: everything below it is drawn.
+        let mut open = h as f32;
+        // Kept within NEAR_GROUND of the eye across the ground, where `below` holds.
+        let mut z = start.min(NEAR_GROUND / stretch).max(0.4);
+        let mut step = 0u32;
+        while z < FAR && open > 0.0 {
+            step += 1;
+            if let Some((skyline, table)) = table.filter(|_| step.is_multiple_of(8)) {
+                // Further samples are further off, so the highest surface beyond here
+                // shows no higher than it would here.
+                let rise = (skyline.above(table, bearing, z * stretch) - view.eye[1]).max(0.0);
+                if view.horizon - view.focal * rise / z >= open {
+                    break;
+                }
+            }
+            let (wx, wz) = (view.eye[0] + dir[0] * z, view.eye[2] + dir[1] * z);
+            let height = ground.surface(wx, wz);
+            let row = view.horizon - view.focal * (height - view.eye[1]) / z;
+            if row < open {
+                let (normal, b, tone) = ground.texel(wx, wz);
+                let albedo = mix(clearing, bush, b).map(|c| c * (1.0 + 0.2 * tone));
+                let lit = dot(normal, light.towards_sun).max(0.0);
+                let shade = std::array::from_fn(|i| {
+                    albedo[i]
+                        * (light.ambient[i] * (0.75 + 0.25 * normal[1]) + light.direct[i] * lit)
+                });
+                let colour = haze(shade, light, z);
+                let top = row.max(0.0).ceil() as usize;
+                let bottom = (open as usize).min(h);
+                if bottom >= top + 8 {
+                    // The colour is the same all down the run and the dither repeats every 8
+                    // rows: pack the 8 pixels once.
+                    let packed: [u32; 8] =
+                        std::array::from_fn(|k| dither_pixel(colour, bayer_threshold(x, k)));
+                    for y in top..bottom {
+                        let i = y * w + x;
+                        buffers.fb.pixels[i] = packed[y & 7];
+                        buffers.depth[i] = z;
+                    }
+                } else {
+                    for y in top..bottom {
+                        let i = y * w + x;
+                        buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x, y));
+                        buffers.depth[i] = z;
+                    }
+                }
+                open = row.max(0.0).ceil();
+            }
+            z = next_sample(z);
+        }
+        buffers.open[x] = (open as usize).min(h);
+        samples += step;
+    }
+    samples
+}
+
+/// Up to this many corners after clipping a face at the near plane.
+const MAX_CORNERS: usize = 8;
+
+/// A face's corners in the camera's frame, clipped to in front of the near plane.
+fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], usize) {
+    let mut out = [[0.0; 3]; MAX_CORNERS];
+    let mut n = 0;
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let (ina, inb) = (a[2] >= NEAR, b[2] >= NEAR);
+        if ina {
+            out[n] = a;
+            n += 1;
+        }
+        if ina != inb {
+            let t = (NEAR - a[2]) / (b[2] - a[2]);
+            out[n] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// The colour of a stone's face square on to `normal`.
+fn stone_colour(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
+    let grey = [1.05f32, 1.02, 0.96];
+    let moss = [0.62f32, 0.8, 0.46];
+    let albedo = mix(grey, moss, stone.moss).map(|c| c * (1.0 + stone.tone));
+    let lit = dot(normal, light.towards_sun).max(0.0);
+    let shade = std::array::from_fn(|i| {
+        albedo[i] * (light.ambient[i] * (0.8 + 0.2 * normal[1].max(0.0)) + light.direct[i] * lit)
+    });
+    haze(shade, light, distance)
+}
+
+/// A stone face's outward normal, and whether the eye sees its front.
+fn face_normal(stone: &Stone, face: &[usize; 4], eye: [f32; 3]) -> ([f32; 3], bool) {
+    let c = stone.corners;
+    let [a, b, d] = [c[face[0]], c[face[1]], c[face[3]]];
+    let (u, v) = (
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+        [d[0] - a[0], d[1] - a[1], d[2] - a[2]],
+    );
+    let mut n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let len = dot(n, n).sqrt().max(1e-9);
+    n = n.map(|x| x / len);
+    // Outward: away from the stone's middle.
+    let centre: [f32; 3] = std::array::from_fn(|i| c.iter().map(|p| p[i]).sum::<f32>() / 8.0);
+    let face_mid: [f32; 3] =
+        std::array::from_fn(|i| face.iter().map(|&k| c[k][i]).sum::<f32>() / 4.0);
+    let out = [
+        face_mid[0] - centre[0],
+        face_mid[1] - centre[1],
+        face_mid[2] - centre[2],
+    ];
+    if dot(n, out) < 0.0 {
+        n = n.map(|x| -x);
+    }
+    let to_eye = [
+        eye[0] - face_mid[0],
+        eye[1] - face_mid[1],
+        eye[2] - face_mid[2],
+    ];
+    (n, dot(n, to_eye) > 0.0)
+}
+
+/// The wall's stones: each face the eye sees, filled at half resolution with its depth tested
+/// against the land and the other stones.
+pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, wall: &Wall) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    for stone in &wall.stones {
+        for face in &Stone::FACES {
+            let (normal, front) = face_normal(stone, face, view.eye);
+            if !front {
+                continue;
+            }
+            let corners = face.map(|k| view.camera(stone.corners[k]));
+            if corners.iter().all(|c| c[2] < NEAR) {
+                continue;
+            }
+            let (clipped, n) = clip_near(&corners);
+            if n < 3 {
+                continue;
+            }
+            let mut screen = [(0.0f32, 0.0f32, 0.0f32); MAX_CORNERS];
+            for k in 0..n {
+                let (sx, sy) = view.screen(clipped[k]);
+                screen[k] = (sx, sy, 1.0 / clipped[k][2]);
+            }
+            let distance = clipped[..n].iter().map(|c| c[2]).fold(f32::MAX, f32::min);
+            let colour = stone_colour(stone, normal, light, distance);
+            fill(buffers, w, h, &screen[..n], colour);
+        }
+    }
+}
+
+/// Fills a convex polygon given by its half-resolution corners (column, row, 1/depth), testing
+/// and writing depth. 1/depth is affine across the screen for a flat face.
+fn fill(buffers: &mut Buffers, w: usize, h: usize, poly: &[(f32, f32, f32)], colour: [f32; 3]) {
+    let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+    let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+    let (y0, y1) = (
+        (top - 0.5).ceil().max(0.0) as usize,
+        ((bottom - 0.5).floor() + 1.0).clamp(0.0, h as f32) as usize,
+    );
+    for y in y0..y1 {
+        let cy = y as f32 + 0.5;
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
+        let (mut inv_left, mut inv_right) = (0.0, 0.0);
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            if (a.1 <= cy) == (b.1 <= cy) {
+                continue;
+            }
+            let t = (cy - a.1) / (b.1 - a.1);
+            let x = a.0 + (b.0 - a.0) * t;
+            let inv = a.2 + (b.2 - a.2) * t;
+            if x < left {
+                left = x;
+                inv_left = inv;
+            }
+            if x > right {
+                right = x;
+                inv_right = inv;
+            }
+        }
+        if left > right {
+            continue;
+        }
+        let (x0, x1) = (
+            (left - 0.5).ceil().max(0.0) as usize,
+            ((right - 0.5).floor() + 1.0).clamp(0.0, w as f32) as usize,
+        );
+        let span = (right - left).max(1e-6);
+        for x in x0..x1 {
+            let t = (x as f32 + 0.5 - left) / span;
+            let depth = 1.0 / (inv_left + (inv_right - inv_left) * t).max(1e-6);
+            let i = y * w + x;
+            if depth < buffers.depth[i] {
+                buffers.depth[i] = depth;
+                buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x, y));
+            }
+        }
+    }
+}
+
+/// Lines on the full-resolution canvas: the clearing's contours and the stones' outlines,
+/// hidden where the land or a stone stands nearer.
+pub fn lines(
+    canvas: &mut [u8],
+    (width, height): (usize, usize),
+    buffers: &Buffers,
+    view: &View,
+    light: &Light,
+    contours: &[[[f32; 3]; 2]],
+    wall: &Wall,
+) {
+    let (hw, depth) = (buffers.fb.width, &buffers.depth);
+    let visible = |x: usize, y: usize, d: f32| {
+        let i = (y / 2) * hw + x / 2;
+        d <= depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
+    };
+    let mut band = Band {
+        pixels: canvas,
+        width,
+        first_row: 0,
+        rows: height,
+    };
+    let end = |c: [f32; 3], colour: [f32; 3]| {
+        let (x, y) = view.screen(c);
+        End {
+            x: x * 2.0,
+            y: y * 2.0,
+            depth: c[2],
+            colour,
+        }
+    };
+    let draw = |band: &mut Band, a: [f32; 3], b: [f32; 3], colour_at: &dyn Fn(f32) -> [f32; 3]| {
+        let (mut a, mut b) = (a, b);
+        if a[2] < NEAR && b[2] < NEAR {
+            return;
+        }
+        // Clip at the near plane.
+        if a[2] < NEAR || b[2] < NEAR {
+            let t = (NEAR - a[2]) / (b[2] - a[2]);
+            let cut: [f32; 3] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+            if a[2] < NEAR {
+                a = cut;
+            } else {
+                b = cut;
+            }
+        }
+        line(
+            band,
+            end(a, colour_at(a[2])),
+            end(b, colour_at(b[2])),
+            &visible,
+        );
+    };
+    let contour_colour = mix(light.line, light.ambient, 0.55);
+    let fade = |colour: [f32; 3], range: f32| {
+        move |z: f32| {
+            let near = (1.0 - z / range).clamp(0.0, 1.0);
+            mix(
+                haze(colour, light, z),
+                light.horizon,
+                1.0 - near * near.sqrt(),
+            )
+        }
+    };
+    let contour_at = fade(contour_colour, CONTOUR_RANGE);
+    let range2 = CONTOUR_RANGE * CONTOUR_RANGE;
+    for [a, b] in contours {
+        let (dx, dz) = (a[0] - view.eye[0], a[2] - view.eye[2]);
+        if dx * dx + dz * dz > range2 {
+            continue;
+        }
+        let (ca, cb) = (view.camera(*a), view.camera(*b));
+        // Behind the eye, or outside the field: skip early.
+        if ca[2] < NEAR && cb[2] < NEAR {
+            continue;
+        }
+        draw(&mut band, ca, cb, &contour_at);
+    }
+    let outline = mix(light.line, light.ambient, 0.25);
+    let stone_at = fade(outline, 140.0);
+    for stone in &wall.stones {
+        for face in &Stone::FACES {
+            let (_, front) = face_normal(stone, face, view.eye);
+            if !front {
+                continue;
+            }
+            for k in 0..4 {
+                let (a, b) = (stone.corners[face[k]], stone.corners[face[(k + 1) % 4]]);
+                draw(&mut band, view.camera(a), view.camera(b), &stone_at);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_skyline_saves_samples_and_changes_no_pixel() {
+        use super::super::{camera::Drift, sky::light};
+        for seed in [1u64, 4, 9] {
+            let ground = Ground::new(seed);
+            let drift = Drift::new(seed);
+            let skyline = Skyline::new(&ground, &drift);
+            let light = light(40.0, 30.0);
+            let (mut marched, mut cut) = (0u64, 0u64);
+            for k in 0..8 {
+                let pose = drift.pose(k as f64 * 151.0, |x, z| ground.land(x, z));
+                let view = View::new(&pose, 320, 180);
+                let mut full = Buffers::new();
+                full.fit(640, 360);
+                let mut fast = Buffers::new();
+                fast.fit(640, 360);
+                marched += u64::from(land(&mut full, &view, &light, &ground, None));
+                cut += u64::from(land(&mut fast, &view, &light, &ground, Some(&skyline)));
+                assert!(
+                    full.fb.pixels == fast.fb.pixels,
+                    "seed {seed} pose {k}: pixels"
+                );
+                assert!(full.depth == fast.depth, "seed {seed} pose {k}: depth");
+                assert_eq!(full.open, fast.open, "seed {seed} pose {k}: open rows");
+                // Starting the march off the eye's feet skips only samples below the screen:
+                // one step nearer than the bottom row's sample, the ground was still off it.
+                for x in 0..320 {
+                    let d = fast.depth[179 * 320 + x];
+                    assert!(d.is_finite(), "seed {seed} pose {k}: no land at the bottom");
+                    let before = (d - 0.04) / 1.03;
+                    assert!((next_sample(before) - d).abs() < 1e-3 * d.max(1.0));
+                    if before < 0.4 {
+                        continue;
+                    }
+                    let u = (x as f32 + 0.5 - view.centre_x) / view.focal;
+                    let (dx, dz) = (
+                        view.forward[0] + view.right[0] * u,
+                        view.forward[2] + view.right[2] * u,
+                    );
+                    let height =
+                        ground.surface(view.eye[0] + dx * before, view.eye[2] + dz * before);
+                    let row = view.horizon - view.focal * (height - view.eye[1]) / before;
+                    assert!(
+                        row >= 179.0,
+                        "seed {seed} pose {k} column {x}: ground {before} m off on row {row}"
+                    );
+                }
+            }
+            // Positive control: it does stop columns early. Measured: about a fifth of the
+            // samples saved (seed 1: 428592 of 533328); most are in front of the canopy, where
+            // nothing can be cut. A tenth is the floor.
+            assert!(
+                cut * 10 < marched * 9,
+                "seed {seed}: {cut} of {marched} samples"
+            );
+        }
+    }
+
+    #[test]
+    fn projects_ahead_to_the_middle_and_right_to_the_right() {
+        let pose = Pose {
+            x: 0.0,
+            y: 1.6,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let view = View::new(&pose, 960, 540);
+        let ahead = view.screen(view.camera([0.0, 1.6, 10.0]));
+        assert!((ahead.0 - 480.0).abs() < 1e-3 && (ahead.1 - 270.0).abs() < 1e-3);
+        // East is to the right facing north; up is up the screen.
+        let east = view.screen(view.camera([2.0, 1.6, 10.0]));
+        assert!(east.0 > 480.0);
+        let up = view.screen(view.camera([0.0, 3.0, 10.0]));
+        assert!(up.1 < 270.0);
+        // Half the field to the side lands on the edge.
+        let edge = view.screen(view.camera([10.0 * (FIELD / 2.0).tan(), 1.6, 10.0]));
+        assert!((edge.0 - 960.0).abs() < 0.01, "{edge:?}");
+    }
+
+    #[test]
+    fn clipping_at_the_near_plane_keeps_what_is_in_front() {
+        let face = [
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let (out, n) = clip_near(&face);
+        assert_eq!(n, 4);
+        assert!(out[..n].iter().all(|c| c[2] >= NEAR - 1e-6));
+        let (_, n) = clip_near(&[[0.0, 0.0, 1.0]; 4]);
+        assert_eq!(n, 4);
+        let (_, n) = clip_near(&[[0.0, 0.0, -1.0]; 4]);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_nearer_face_hides_a_farther_one() {
+        let mut buffers = Buffers::new();
+        buffers.fit(40, 40);
+        let square = |z: f32| {
+            [
+                (2.0, 2.0, 1.0 / z),
+                (18.0, 2.0, 1.0 / z),
+                (18.0, 18.0, 1.0 / z),
+                (2.0, 18.0, 1.0 / z),
+            ]
+        };
+        fill(&mut buffers, 20, 20, &square(5.0), [200.0, 0.0, 0.0]);
+        fill(&mut buffers, 20, 20, &square(9.0), [0.0, 200.0, 0.0]);
+        let p = buffers.fb.pixels[10 * 20 + 10];
+        assert!((p >> 16) & 0xff > 150 && (p >> 8) & 0xff < 10, "{p:08x}");
+        assert!((buffers.depth[10 * 20 + 10] - 5.0).abs() < 1e-3);
+        assert_eq!(buffers.depth[0], f32::INFINITY);
+    }
+}

@@ -1,5 +1,5 @@
-//! Steady-state walled-garden frames allocate nothing. Its own test binary, so no other test's
-//! allocations land in the count.
+//! Steady-state walled-garden frames allocate nothing: sky, land, stones, lines and the clock,
+//! by day and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -39,7 +39,8 @@ fn allocations(
 ) -> u64 {
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for _ in 0..frames {
-        garden.step(1.0 / 60.0);
+        // A tenth of a second a frame, so the camera moves through the clearing.
+        garden.step(0.1);
         garden.render(canvas, width, height, 1).unwrap();
     }
     ALLOCATIONS.load(Ordering::Relaxed) - before
@@ -55,12 +56,20 @@ fn steady_garden_frames_allocate_nothing() {
     let mut garden = Garden::new(&options);
     let size = (320, 180);
     let mut canvas = vec![0u8; 320 * 180 * 4];
-    // The first frame at a size makes its rows.
+    // 2026-12-18 13:00 and 03:00 AEDT.
+    garden.pin_time(1_797_559_200.0);
+    // The first frame at a size makes its buffers.
     let first = allocations(&mut garden, &mut canvas, size, 1);
     // Positive control: that first frame did allocate, so the counter sees the garden's work.
     assert!(
         first > 0,
         "the counter saw no allocation on the first frame"
     );
-    assert_eq!(allocations(&mut garden, &mut canvas, size, 120), 0);
+    assert_eq!(allocations(&mut garden, &mut canvas, size, 60), 0, "by day");
+    garden.pin_time(1_797_523_200.0);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "by night"
+    );
 }
