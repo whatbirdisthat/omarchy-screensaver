@@ -28,6 +28,53 @@ pub fn forced_time_from_env() -> Option<(u32, u32)> {
     parsed
 }
 
+/// `GARDEN_DATE=YYYY-MM-DD`: a local date to start on, for dumps (the moon's phase, the
+/// planets). `None` when unset; a value that does not parse warns once and is ignored.
+pub fn forced_date_from_env() -> Option<(i64, u32, u32)> {
+    let text = std::env::var("GARDEN_DATE").ok()?;
+    let parsed = parse_date(&text);
+    if parsed.is_none() {
+        eprintln!("walled-garden: GARDEN_DATE {text:?} is not YYYY-MM-DD; using today");
+    }
+    parsed
+}
+
+pub fn parse_date(text: &str) -> Option<(i64, u32, u32)> {
+    let mut parts = text.trim().splitn(3, '-');
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let month = parts.next()?.parse::<u32>().ok()?;
+    let day = parts.next()?.parse::<u32>().ok()?;
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    ((1..=9999).contains(&year) && (1..=days).contains(&day)).then_some((year, month, day))
+}
+
+/// Unix seconds of local `hour`:`minute` on the local `date`.
+pub fn local_at((year, month, day): (i64, u32, u32), hour: u32, minute: u32) -> f64 {
+    let naive = crate::celestial::time::unix_from_civil(
+        year,
+        i64::from(month),
+        i64::from(day),
+        i64::from(hour),
+        i64::from(minute),
+        0.0,
+    );
+    let guess = naive - utc_offset(naive) as f64;
+    // Across a daylight-saving change the offset differs at the target; correct once.
+    naive - utc_offset(guess) as f64
+}
+
+/// The local time of day at `unix`, hours and minutes.
+pub fn local_hh_mm(unix: f64) -> (u32, u32) {
+    let local = (unix + utc_offset(unix) as f64).rem_euclid(86_400.0);
+    ((local / 3600.0) as u32, (local / 60.0) as u32 % 60)
+}
+
 pub fn parse_hh_mm(text: &str) -> Option<(u32, u32)> {
     let (h, m) = text.trim().split_once(':')?;
     let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
@@ -90,7 +137,38 @@ const THICK_FOG: f32 = 22.0;
 /// Fog fills the frame, so it is no brighter than this, as luma, however bright the sky.
 const FOG_CEILING: f32 = 0.24;
 
+/// Moonlight at its strongest (a full moon high on a dark night): the cool light it adds to
+/// the land from the moon's side and from the sky it lifts, and to the sky and the lines.
+const MOON_DIRECT: [f32; 3] = [24.0, 28.0, 36.0];
+const MOON_AMBIENT: [f32; 3] = [6.0, 7.0, 9.0];
+const MOON_ZENITH: [f32; 3] = [2.0, 3.0, 6.0];
+const MOON_HORIZON: [f32; 3] = [4.0, 5.0, 8.0];
+const MOON_LINE: [f32; 3] = [6.0, 7.0, 9.0];
+
 impl Light {
+    /// This light with the moon at `towards` (world axes) giving `strength` (0 to 1) of its
+    /// light: a cool tint on the land and the tops, a little more sky. Moonlight comes in only
+    /// once the sun's own direct light is gone (8 degrees down), so the land's light turns to
+    /// the moon's side without a jump.
+    pub fn moonlit(self, towards: [f32; 3], strength: f32) -> Self {
+        let m = strength.clamp(0.0, 1.0);
+        if m <= 0.0 || self.altitude > -8.0 {
+            return self;
+        }
+        let add = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| a[i] + b[i] * m);
+        let horizon = add(self.horizon, MOON_HORIZON);
+        Self {
+            towards_sun: towards,
+            zenith: add(self.zenith, MOON_ZENITH),
+            horizon,
+            haze_colour: add(self.haze_colour, MOON_HORIZON),
+            ambient: add(self.ambient, MOON_AMBIENT),
+            direct: add(self.direct, MOON_DIRECT),
+            line: add(self.line, MOON_LINE),
+            ..self
+        }
+    }
+
     /// This light in `fog` (0 to 1): the sky and the distance go to a grey lit by it, the near
     /// things stay, and the sun's glow thins.
     pub fn fogged(self, fog: f32) -> Self {
@@ -141,9 +219,9 @@ const STOPS: [Stop; 6] = [
         zenith: [5.0, 7.0, 15.0],
         horizon: [14.0, 17.0, 30.0],
         glow: [0.0, 0.0, 0.0],
-        ambient: [22.0, 26.0, 28.0],
+        ambient: [10.0, 12.0, 15.0],
         direct: [0.0, 0.0, 0.0],
-        line: [30.0, 36.0, 44.0],
+        line: [24.0, 29.0, 37.0],
         peak: 0.30,
     },
     Stop {
@@ -151,7 +229,7 @@ const STOPS: [Stop; 6] = [
         zenith: [8.0, 11.0, 26.0],
         horizon: [26.0, 28.0, 46.0],
         glow: [10.0, 6.0, 8.0],
-        ambient: [24.0, 28.0, 32.0],
+        ambient: [17.0, 20.0, 24.0],
         direct: [0.0, 0.0, 0.0],
         line: [36.0, 42.0, 56.0],
         peak: 0.32,
@@ -263,6 +341,31 @@ mod tests {
         assert_eq!(parse_hh_mm("6:5"), Some((6, 5)));
         for bad in ["24:00", "12:60", "1200", "", "a:b", "-1:00"] {
             assert_eq!(parse_hh_mm(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_garden_date_and_starts_at_that_local_time_on_it() {
+        assert_eq!(parse_date("2027-07-12"), Some((2027, 7, 12)));
+        assert_eq!(parse_date(" 2028-02-29 "), Some((2028, 2, 29)));
+        for bad in [
+            "2027-02-29",
+            "2027-13-01",
+            "2027-00-10",
+            "2027-07",
+            "",
+            "x-1-1",
+        ] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
+        // Either side of a daylight-saving change, in whatever zone the tests run in.
+        for (date, h, m) in [((2027, 7, 12), 0, 30), ((2027, 1, 3), 21, 5)] {
+            let at = local_at(date, h, m);
+            assert_eq!(local_hh_mm(at), (h, m), "{date:?}");
+            let local = at + utc_offset(at) as f64;
+            let days = (local / 86_400.0).floor() as i64;
+            let midnight = unix_from_civil(date.0, i64::from(date.1), i64::from(date.2), 0, 0, 0.0);
+            assert_eq!(days, (midnight / 86_400.0) as i64, "{date:?}");
         }
     }
 

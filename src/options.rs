@@ -31,6 +31,7 @@ pub struct Options {
     pub station: Option<String>,
     pub cloud_station: Option<String>,
     pub clock: Option<String>,
+    pub constellations: Option<String>,
     /// Print walled-garden's settings and weather, then exit.
     pub weather: bool,
 }
@@ -61,6 +62,7 @@ impl Default for Options {
             station: None,
             cloud_station: None,
             clock: None,
+            constellations: None,
             weather: false,
         }
     }
@@ -126,6 +128,7 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             "--station" => out.station = Some(take("--station")?),
             "--cloud-station" => out.cloud_station = Some(take("--cloud-station")?),
             "--clock" => out.clock = Some(take("--clock")?),
+            "--constellations" => out.constellations = Some(take("--constellations")?),
             "--weather" => out.weather = true,
             "--mood" => {
                 let mood = take("--mood")?;
@@ -232,6 +235,8 @@ Frames are committed only after content invalidation and compositor readiness.
                           (default Moorabbin Airport)
   --clock SPEC            walled-garden: off, or style,corner,size in any
                           order, e.g. analog,bottom-left,96
+  --constellations on|off walled-garden: the faint constellation figures
+                          (default on)
   --weather               walled-garden: print the settings and the weather
                           now, fetching it if the cache is stale, and exit
   --headless              no Wayland; for tests
@@ -267,6 +272,8 @@ mod tests {
                 "--cloud-station=94866",
                 "--clock",
                 "analog,top-left",
+                "--constellations",
+                "off",
                 "--weather",
             ]
             .map(String::from),
@@ -276,6 +283,7 @@ mod tests {
         assert_eq!(options.station.as_deref(), Some("viewbank"));
         assert_eq!(options.cloud_station.as_deref(), Some("94866"));
         assert_eq!(options.clock.as_deref(), Some("analog,top-left"));
+        assert_eq!(options.constellations.as_deref(), Some("off"));
         assert!(options.weather);
         let none = parse_from([]).unwrap().unwrap();
         assert_eq!(
