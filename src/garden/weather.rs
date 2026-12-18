@@ -640,6 +640,105 @@ pub struct Reading {
     pub rain_mm_h: f32,
     pub pressure: f32,
     pub oktas: f32,
+    /// Fog: 0 (clear) to 1 (thick), from how near the air is to its dew point.
+    pub fog: f32,
+}
+
+/// Fog from the dew-point spread (degrees) and the humidity (percent): none at a 2 degree
+/// spread or below 92 %, thick when saturated.
+fn fog_from(spread: f32, humidity: f32) -> f32 {
+    let near = ((2.0 - spread) / 2.0).clamp(0.0, 1.0);
+    let damp = ((humidity - 92.0) / 7.0).clamp(0.0, 1.0);
+    near * damp
+}
+
+/// `GARDEN_WEATHER=oktas,fog,rain,wind_kmh,gust_kmh,dir_deg`: weather forced for dumps. An
+/// empty or missing field leaves that value to the live or cached reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Forced {
+    pub oktas: Option<f32>,
+    /// 0 (clear) to 1 (thick).
+    pub fog: Option<f32>,
+    pub rain_mm_h: Option<f32>,
+    pub wind_kmh: Option<f32>,
+    pub gust_kmh: Option<f32>,
+    /// Where the wind blows from, degrees clockwise from north.
+    pub wind_dir_deg: Option<f32>,
+}
+
+impl Forced {
+    /// Reads the six comma-separated fields; fewer is fine, more or a bad value is not.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let fields: Vec<&str> = text.split(',').map(str::trim).collect();
+        if fields.len() > 6 {
+            return Err(format!("{} fields, at most 6", fields.len()));
+        }
+        let names = ["oktas", "fog", "rain", "wind_kmh", "gust_kmh", "dir_deg"];
+        let limits = [
+            (0.0, 8.0),
+            (0.0, 1.0),
+            (0.0, 500.0),
+            (0.0, 300.0),
+            (0.0, 400.0),
+            (f32::MIN, f32::MAX),
+        ];
+        let mut values = [None; 6];
+        for (k, field) in fields.iter().enumerate() {
+            if field.is_empty() {
+                continue;
+            }
+            let value: f32 = field
+                .parse()
+                .ok()
+                .filter(|v: &f32| v.is_finite())
+                .ok_or_else(|| format!("{} {field:?} is not a number", names[k]))?;
+            let (lo, hi) = limits[k];
+            if !(lo..=hi).contains(&value) {
+                return Err(format!("{} {value} is outside {lo}..={hi}", names[k]));
+            }
+            values[k] = Some(value);
+        }
+        let [oktas, fog, rain_mm_h, wind_kmh, gust_kmh, wind_dir_deg] = values;
+        Ok(Self {
+            oktas,
+            fog,
+            rain_mm_h,
+            wind_kmh,
+            gust_kmh,
+            wind_dir_deg: wind_dir_deg.map(|d| d.rem_euclid(360.0)),
+        })
+    }
+
+    /// From the environment, if set; a value that does not parse warns once and is ignored.
+    pub fn from_env() -> Option<Self> {
+        let text = std::env::var("GARDEN_WEATHER").ok()?;
+        match Self::parse(&text) {
+            Ok(forced) => Some(forced),
+            Err(why) => {
+                eprintln!("walled-garden: GARDEN_WEATHER {text:?}: {why}; using the real weather");
+                None
+            }
+        }
+    }
+
+    /// Puts the forced values into `reading`. Gusts are never below the wind.
+    pub fn apply(&self, reading: &mut Reading) {
+        let set = |slot: &mut f32, value: Option<f32>| {
+            if let Some(v) = value {
+                *slot = v;
+            }
+        };
+        set(&mut reading.oktas, self.oktas);
+        set(&mut reading.fog, self.fog);
+        set(&mut reading.rain_mm_h, self.rain_mm_h);
+        set(&mut reading.wind_kmh, self.wind_kmh);
+        set(&mut reading.gust_kmh, self.gust_kmh);
+        reading.gust_kmh = reading.gust_kmh.max(reading.wind_kmh);
+        if let Some(deg) = self.wind_dir_deg {
+            let (east, north) = deg.to_radians().sin_cos();
+            reading.wind_from = [east, north];
+        }
+    }
 }
 
 impl Default for Reading {
@@ -655,6 +754,7 @@ impl Default for Reading {
             rain_mm_h: 0.0,
             pressure: 1015.0,
             oktas: 4.0,
+            fog: 0.0,
         }
     }
 }
@@ -677,6 +777,13 @@ impl Reading {
             rain_mm_h: pick(observation.rain_mm_h, 0.0),
             pressure: pick(observation.pres, held.pressure),
             oktas: pick(observation.cloud_oktas, held.oktas),
+            fog: match (observation.air_temperature, observation.dew_point) {
+                (Some(t), Some(d)) => fog_from(
+                    (t - d) as f32,
+                    pick(observation.rel_humidity, held.humidity),
+                ),
+                _ => held.fog,
+            },
         }
     }
 
@@ -698,6 +805,7 @@ impl Reading {
         ease(&mut self.rain_mm_h, target.rain_mm_h);
         ease(&mut self.pressure, target.pressure);
         ease(&mut self.oktas, target.oktas);
+        ease(&mut self.fog, target.fog);
         // The direction turns the short way round: ease the vector and renormalise it.
         let [mut east, mut north] = self.wind_from;
         let [to_east, to_north] = target.wind_from;
@@ -759,7 +867,8 @@ impl fmt::Display for Reading {
         )?;
         writeln!(f, "  rain             {:.1} mm/h", self.rain_mm_h)?;
         writeln!(f, "  pres             {:.1} hPa", self.pressure)?;
-        writeln!(f, "  cloud_oktas      {:.1}", self.oktas)
+        writeln!(f, "  cloud_oktas      {:.1}", self.oktas)?;
+        writeln!(f, "  fog              {:.2}", self.fog)
     }
 }
 
@@ -1052,6 +1161,66 @@ mod tests {
                 / 100.0
         };
         assert!(mean(15, 15) > mean(196, 4) + 8.0);
+    }
+
+    #[test]
+    fn garden_weather_forces_some_fields_and_leaves_the_rest() {
+        let forced = Forced::parse("2,,,45,70,270").unwrap();
+        assert_eq!(forced.oktas, Some(2.0));
+        assert_eq!(forced.fog, None);
+        assert_eq!(forced.rain_mm_h, None);
+        assert_eq!(forced.wind_kmh, Some(45.0));
+        assert_eq!(forced.gust_kmh, Some(70.0));
+        assert_eq!(forced.wind_dir_deg, Some(270.0));
+        let held = Reading {
+            rain_mm_h: 1.5,
+            fog: 0.25,
+            ..Reading::default()
+        };
+        let mut reading = held;
+        forced.apply(&mut reading);
+        assert_eq!(reading.oktas, 2.0);
+        assert_eq!((reading.rain_mm_h, reading.fog), (1.5, 0.25));
+        assert_eq!((reading.wind_kmh, reading.gust_kmh), (45.0, 70.0));
+        assert!((reading.wind_direction() - 270.0).abs() < 1e-3);
+        // Fewer fields are fine; a calm forced wind keeps gusts no lower than it.
+        let calm = Forced::parse("8,0.5,0,0").unwrap();
+        let mut reading = Reading {
+            gust_kmh: 30.0,
+            ..Reading::default()
+        };
+        calm.apply(&mut reading);
+        assert_eq!(
+            (reading.oktas, reading.fog, reading.wind_kmh),
+            (8.0, 0.5, 0.0)
+        );
+        assert_eq!(reading.gust_kmh, 30.0);
+        let mut reading = Reading::default();
+        Forced::parse(",,,40,10").unwrap().apply(&mut reading);
+        assert_eq!(reading.gust_kmh, 40.0);
+        // Directions wrap.
+        assert_eq!(Forced::parse(",,,,,-90").unwrap().wind_dir_deg, Some(270.0));
+        for bad in [
+            "9",
+            ",2",
+            "a",
+            ",,-1",
+            "1,2,3,4,5,6,7",
+            ",,,nan",
+            ",,,,,inf",
+        ] {
+            assert!(Forced::parse(bad).is_err(), "{bad:?}");
+        }
+        // Empty forces nothing.
+        assert_eq!(Forced::parse("").unwrap(), Forced::default());
+    }
+
+    #[test]
+    fn fog_comes_with_air_at_its_dew_point() {
+        assert_eq!(fog_from(5.0, 99.0), 0.0);
+        assert_eq!(fog_from(0.0, 85.0), 0.0);
+        assert_eq!(fog_from(0.0, 100.0), 1.0);
+        assert!((0.0..1.0).contains(&fog_from(1.0, 97.0)));
     }
 
     #[test]
