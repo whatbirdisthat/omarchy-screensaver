@@ -2253,6 +2253,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_walk_stopped_at_the_last_reaching_line_misses_no_cell_that_reaches() {
+        let terrain = Terrain::new(6);
+        let f = frame(222.2);
+        terrain.warm(f.time);
+        let (mut stopped_short, mut checked) = (0, 0);
+        for l in 0..terrain.levels.len() {
+            terrain.prepare(l, &f);
+            let data = terrain.levels[l].read().unwrap();
+            let reaches = |rows: (f32, f32), r: usize, c: usize| {
+                let ys = [(r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c)]
+                    .map(|(r, c)| data.vertex(r, c).sy);
+                let (lo, hi) = ys
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+                hi >= rows.0 && lo < rows.1
+            };
+            for rows in [
+                (0.0, 400.0),
+                (300.0, 500.0),
+                (560.0, 760.0),
+                (800.0, 1080.0),
+            ] {
+                let (mut all, mut all_reaching) = (0usize, Vec::new());
+                data.front_to_back((0.0, 1080.0), None, |r, c| {
+                    all += 1;
+                    if reaches(rows, r, c) {
+                        all_reaching.push((r, c));
+                    }
+                });
+                let until = data.last_reaching(rows);
+                let (mut some, mut some_reaching) = (0usize, Vec::new());
+                if until.is_some() {
+                    data.front_to_back((0.0, 1080.0), until, |r, c| {
+                        some += 1;
+                        if reaches(rows, r, c) {
+                            some_reaching.push((r, c));
+                        }
+                    });
+                }
+                assert_eq!(all_reaching, some_reaching, "level {l} rows {rows:?}");
+                checked += all_reaching.len();
+                if some < all {
+                    stopped_short += 1;
+                }
+            }
+        }
+        // Positive controls: cells were compared, and some walks did stop early.
+        assert!(checked > 1000, "{checked}");
+        assert!(stopped_short > 0);
+    }
+
     /// Fills the faces far to near, each overwriting the pixel centres it covers: the painter's
     /// reference for the front-to-back fill.
     fn painted(levels: &[&LevelData], width: usize, height: usize) -> Vec<u16> {
