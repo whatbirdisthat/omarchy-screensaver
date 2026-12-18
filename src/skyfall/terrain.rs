@@ -1332,7 +1332,8 @@ fn cell(
     if xmax < 0.0 || xmin >= band.width as f32 {
         return;
     }
-    if occlusion.hides(xmin, xmax, ymin) {
+    // Covered above the band is covered: see `face`.
+    if occlusion.hides(xmin, xmax, ymin.max(band.first_row as f32 - 1.0)) {
         return;
     }
     let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
@@ -1585,6 +1586,36 @@ fn face(
     // them: below that, every column meets the triangle above the row.
     let side_y = |x: f32| p.iter().find(|v| v.0 == x).map_or(ymax, |v| v.1);
     let partial_until = side_y(xmin).max(side_y(xmax));
+    // Rows above the band only occlude, and a column covered anywhere above the band hides the
+    // same band pixels however high: they all record the row just above the band, and a face's
+    // spans there merge into runs of columns, written once.
+    let mut first = first;
+    if (first as usize) < band.first_row {
+        let above = (band.first_row - 1) as u16;
+        let mut run = (0usize, 0usize);
+        let mark = |occlusion: &mut Occlusion, (lo, hi): (usize, usize)| {
+            let hi = hi.min(tracked);
+            for x in lo..hi {
+                occlusion.next[x] = occlusion.next[x].min(above);
+            }
+            occlusion.touch(lo, hi);
+        };
+        for y in first..(band.first_row as i64).min(last + 1) {
+            let (s0, s1) = crossings.span(y as f32, width);
+            if s1 <= s0 {
+                continue;
+            }
+            let (s0, s1) = (s0 as usize, s1 as usize);
+            if run.1 > run.0 && s0 <= run.1 && s1 >= run.0 {
+                run = (run.0.min(s0), run.1.max(s1));
+            } else {
+                mark(occlusion, run);
+                run = (s0, s1);
+            }
+        }
+        mark(occlusion, run);
+        first = band.first_row as i64;
+    }
     for y in first..=last {
         let yu = y as u16;
         // Nearer faces cover everything from here down: the rest of the triangle is hidden.
@@ -1593,19 +1624,6 @@ fn face(
         }
         let top = y as f32;
         let (s0, s1) = crossings.span(top, width);
-        // Above the band, in its strip: occluding only.
-        if (y as usize) < band.first_row {
-            if s1 > s0 {
-                let (lo, hi) = (s0 as usize, (s1 as usize).min(tracked));
-                for x in lo..hi {
-                    if yu < occlusion.covered[x] {
-                        occlusion.next[x] = occlusion.next[x].min(yu);
-                    }
-                }
-                occlusion.touch(s0 as usize, s1 as usize);
-            }
-            continue;
-        }
         let row = (y as usize - band.first_row) * band.width;
         if s1 > s0 {
             for x in s0 as usize..s1 as usize {
