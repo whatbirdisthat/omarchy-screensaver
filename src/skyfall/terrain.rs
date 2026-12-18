@@ -47,6 +47,18 @@ const EMPTY_Y: (f32, f32) = (f32::MAX, f32::MIN);
 const WEDGE_MARGIN: f64 = 0.05;
 const INDEX_MARGIN: i64 = 2;
 
+/// Cliff noise runs along the coast at this many noise units per radian of bearing (about
+/// 250 m of shore a unit).
+const CLIFF_ALONG: f64 = 6.0;
+
+/// How the cliffs run at a place: see [`Terrain::cliff_shape`].
+struct CliffShape {
+    height: f32,
+    width: f32,
+    terrace: f32,
+    gully: f32,
+}
+
 /// The shore wanders this far (m) either way of the cove's outline, by noise.
 const SHORE_WANDER: f32 = 100.0;
 /// A beach climbs this steeply from the water (m per m), to at most this high (m).
@@ -542,7 +554,9 @@ impl Terrain {
         let shore = self.shore.fbm2(cx, cz, 3, 2.0, 0.5);
         let (inland, coast) = world::inland(x, z);
         let inland = inland as f32 + SHORE_WANDER * shore;
-        let cliff = coast.cliff;
+        let shape = self.cliff_shape(x, z);
+        // A gully cuts the cliff down to where a stream reaches the sea.
+        let cliff = coast.cliff * (1.0 - 0.8 * shape.gully);
         // A cliff meets the water sharply; a beach shades into it.
         let land = smoothstep(-40.0 + 30.0 * cliff, 60.0 - 45.0 * cliff, inland);
         if land <= 0.0 {
@@ -551,8 +565,15 @@ impl Terrain {
         // Sand eases up from the water's edge; a cliff stands straight out of it.
         let beach = (0.5 + BEACH_SLOPE * inland.max(0.0)).min(BEACH_TOP);
         // The cliff top is the edge of a headland plateau, which falls away into the foothills.
+        // Tall bluffs and lower stretches, sheer or sloped, some in two steps.
+        let w = shape.width;
+        let sheer = smoothstep(-8.0, w, inland);
+        let stepped =
+            0.55 * smoothstep(-8.0, 0.4 * w, inland) + 0.45 * smoothstep(0.7 * w, 1.8 * w, inland);
         let face = coast.cliff_height
-            * smoothstep(-8.0, 30.0, inland)
+            * shape.height
+            * (1.0 - shape.gully)
+            * (sheer + (stepped - sheer) * shape.terrace)
             * (1.0 - smoothstep(800.0, 2200.0, inland))
             * (0.85 + 0.3 * shore);
         let mut height = (beach * (1.0 - cliff) + face).max(0.5);
@@ -579,6 +600,25 @@ impl Terrain {
             height += mountains * PEAK * relief * ridge.powf(1.3) * ranges;
         }
         [height, land]
+    }
+
+    /// How the cliffs run at (x, z), by noise along the coast (the bearing from the cove's
+    /// centre): their height as a share of the sector's, how far in (m) the face climbs, how
+    /// much it climbs in two steps, and how far a gully cuts it (0 to 1).
+    fn cliff_shape(&self, x: f64, z: f64) -> CliffShape {
+        let along = (world::azimuth(x, z) * CLIFF_ALONG).rem_euclid(256.0) as f32;
+        let n = |dy: f32, octaves: u32| self.shore.fbm2(along, dy, octaves, 2.0, 0.5);
+        let height = (0.8 + 0.75 * n(17.3, 2)).clamp(0.2, 1.3);
+        let width = 22.0 + 75.0 * smoothstep(0.05, 0.55, n(43.9, 2));
+        let terrace = smoothstep(0.15, 0.5, n(71.1, 1));
+        let ridge = self.ridges.ridged2(along * 2.3, 91.7, 2, 2.0, 0.5);
+        let gully = smoothstep(0.82, 0.95, ridge);
+        CliffShape {
+            height,
+            width,
+            terrace,
+            gully,
+        }
     }
 
     /// sin from the table. Truncation stands in for floor: no libm call on CPUs without SSE4.1.
@@ -1376,6 +1416,18 @@ pub fn coverage(packed: u32) -> f32 {
     (packed >> 24) as f32 * (1.0 / 255.0)
 }
 
+/// How much a wireframe line shows for being up a cliff face: a land line near vertical on
+/// screen and long is mostly dimmed, a few kept, by a hash of its place (`key`); any other
+/// line shows whole.
+fn face_line_fade(land: f32, dx: f32, dy: f32, key: u32) -> f32 {
+    if land > 0.5 && dy.abs() > 2.5 * dx.abs() && dy.abs() > 24.0 {
+        let h = (key.wrapping_mul(0x9e37_79b1) >> 24) as f32 / 255.0;
+        0.18 + 0.82 * h * h * h
+    } else {
+        1.0
+    }
+}
+
 /// Draws every level's wireframe into a band of canvas rows, faded in by `gain`. A line point
 /// shows where no nearer face covers it: `depth` is the band's half-resolution depth codes,
 /// `half_width` wide from half-resolution row `half_first`. `frame_rows` holds every unturned
@@ -1394,7 +1446,7 @@ pub fn draw_lines(
     let bottom = (band.first_row + band.rows) as f32 + 2.0;
     let width = band.width as f32;
     let mood = levels.first().map_or(&NIGHT, |data| data.mood);
-    let segment = |band: &mut Band, a: &Vertex, b: &Vertex, fade: f32| {
+    let segment = |band: &mut Band, a: &Vertex, b: &Vertex, fade: f32, key: u32| {
         if !a.visible || !b.visible || fade <= 0.0 {
             return;
         }
@@ -1414,6 +1466,11 @@ pub fn draw_lines(
         if ba.max(bb) < 0.02 {
             return;
         }
+        // Up a cliff face, long lines near vertical on screen read as a fence: most are dimmed,
+        // a few kept, by a hash of the line's place, so the face reads as broken rock.
+        let (dx, dy) = (b.sx - a.sx, b.sy - a.sy);
+        let rock = face_line_fade(a.land.min(b.land), dx, dy, key);
+        let (ba, bb) = (ba * rock, bb * rock);
         // No skipping a segment hidden at its ends and middle: which band judged it decided
         // whether its pixels in between were drawn, so frames changed with the band cuts.
         let end = |v: &Vertex, bright: f32| End {
@@ -1443,7 +1500,9 @@ pub fn draw_lines(
                 if c + 1 < hi as usize && !(a_hole && data.in_hole(r, c + 1)) {
                     let b = data.vertex(r, c + 1);
                     let fade = if odd_row { between(a, b) } else { 1.0 };
-                    segment(band, a, b, fade * a.thin_row.min(b.thin_row));
+                    let key = (data.origin.0 + c as i64) as u32
+                        ^ ((data.origin.1 + r as i64) as u32).rotate_left(16);
+                    segment(band, a, b, fade * a.thin_row.min(b.thin_row), key);
                 }
                 if r + 1 < data.side && data.has(r + 1, c) && !(a_hole && data.in_hole(r + 1, c)) {
                     let b = data.vertex(r + 1, c);
@@ -1452,7 +1511,10 @@ pub fn draw_lines(
                     } else {
                         1.0
                     };
-                    segment(band, a, b, fade * a.thin_col.min(b.thin_col));
+                    let key = (data.origin.0 + c as i64) as u32
+                        ^ ((data.origin.1 + r as i64) as u32).rotate_left(16)
+                        ^ 0x5bd1_e995;
+                    segment(band, a, b, fade * a.thin_col.min(b.thin_col), key);
                 }
             }
         }
@@ -1593,7 +1655,7 @@ mod tests {
         };
         let mut nearest = f64::MAX;
         let (mut peak, mut prairie_max): (f32, f32) = (0.0, 0.0);
-        let (mut cliff_low, mut beach_high): (f32, f32) = (f32::MAX, 0.0);
+        let (mut tops, mut beach_high): (Vec<f32>, f32) = (Vec::new(), 0.0);
         for step in 0..40 {
             let time = step as f64 * 97.0;
             // Out to sea, south and west, nothing for 15 km.
@@ -1611,7 +1673,13 @@ mod tests {
             }
             // North: a sea cliff, then mountains; east: a beach.
             let north = shore_along(time, 0.0).unwrap();
-            cliff_low = cliff_low.min(at(time, 0.0, north + 50.0)[0]);
+            // Cliff tops 50 m in, across the north.
+            for d in 0..=16 {
+                let degrees = 340.0 + 2.5 * d as f64;
+                if let Some(shore) = shore_along(time, degrees) {
+                    tops.push(at(time, degrees, shore + 50.0)[0]);
+                }
+            }
             let east = shore_along(time, 95.0).unwrap();
             beach_high = beach_high.max(at(time, 95.0, east + 50.0)[0]);
             for n in 0..80 {
@@ -1628,13 +1696,35 @@ mod tests {
             }
         }
         assert!(nearest >= 600.0, "the shore came within {nearest} m");
-        assert!(cliff_low > 90.0, "north cliff top only {cliff_low} m");
+        // Tall bluffs, lower stretches and gaps: varied, but cliffs for the most part.
+        tops.sort_by(f32::total_cmp);
+        let (low, median, tall) = (tops[0], tops[tops.len() / 2], tops[tops.len() - 1]);
+        eprintln!("CLIFFS north tops {low:.0}..{tall:.0} m, median {median:.0}");
+        assert!(tall > 120.0, "tallest north cliff {tall} m");
+        assert!(median > 50.0, "median north cliff {median} m");
+        assert!(tall - low > 60.0, "north cliffs all alike: {low}..{tall} m");
         assert!(beach_high < 8.0, "east beach {beach_high} m high 50 m in");
         assert!((600.0..=1200.0).contains(&peak), "tallest peak {peak} m");
         assert!(
             prairie_max > 10.0 && prairie_max < 120.0,
             "prairie {prairie_max} m"
         );
+    }
+
+    #[test]
+    fn lines_up_cliff_faces_are_broken_up_and_others_kept() {
+        let fades: Vec<f32> = (0..2000u32)
+            .map(|k| face_line_fade(1.0, 3.0, 60.0, k.wrapping_mul(7919)))
+            .collect();
+        let mean = fades.iter().sum::<f32>() / fades.len() as f32;
+        let kept = fades.iter().filter(|&&f| f > 0.8).count();
+        eprintln!("ROCK face lines mean {mean:.2}, {kept} of 2000 kept bright");
+        assert!(mean < 0.45, "{mean}");
+        assert!((20..400).contains(&kept), "{kept}");
+        // Sea lines, flat lines and short ones show whole.
+        assert_eq!(face_line_fade(0.0, 3.0, 60.0, 5), 1.0);
+        assert_eq!(face_line_fade(1.0, 60.0, 30.0, 5), 1.0);
+        assert_eq!(face_line_fade(1.0, 2.0, 10.0, 5), 1.0);
     }
 
     #[test]

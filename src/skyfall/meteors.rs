@@ -1545,6 +1545,11 @@ impl Shower {
             &splash::Palette {
                 water,
                 foam: water.map(|c| (c * 1.25).min(255.0)),
+                block: {
+                    // Most of the way to the water's own grey, and darker.
+                    let y = 0.2126 * water[0] + 0.7152 * water[1] + 0.0722 * water[2];
+                    water.map(|c| (c * 0.4 + y * 0.6) * 0.62)
+                },
                 steam_warm: ember.map(|c| c * 0.8),
                 steam_cool: std::array::from_fn(|i| (water[i] + hex(mood.haze)[i]) * 0.5),
             },

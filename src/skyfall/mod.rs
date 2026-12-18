@@ -2229,6 +2229,67 @@ mod tests {
         );
     }
 
+    /// The luma (Y') of the pixels an ocean strike's drops and splats change, 1 s and 3 s after
+    /// it, from frames with them drawn and not: a dim grey, still seen. They were 53-55% (at
+    /// the gloaming cap), as near-white blue blocks; now about 31-34%. `DROP_CROP=dir` writes
+    /// crops round the splash.
+    #[test]
+    fn spray_blocks_are_a_dim_grey_and_still_seen() {
+        let (width, height) = (1920usize, 1080usize);
+        for (label, after) in [("1 s", 1.0), ("3 s", 3.0)] {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(4);
+            scene.inject(Kind::Ocean, Some((0.0, 450.0)), 12.0);
+            for _ in 0..((12.0 + after) * 120.0) as usize {
+                scene.step(1.0 / 120.0);
+            }
+            let mut on = vec![0u8; width * height * 4];
+            scene
+                .render(&mut on, width as i32, height as i32, 1)
+                .unwrap();
+            scene.shower.splash.blocks_drawn = false;
+            let mut off = vec![0u8; width * height * 4];
+            scene
+                .render(&mut off, width as i32, height as i32, 1)
+                .unwrap();
+            let luma = |p: &[u8]| {
+                (0.2126 * f32::from(p[2]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[0]))
+                    / 255.0
+            };
+            let (mut n, mut sum, mut most) = (0usize, 0.0f32, 0.0f32);
+            let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+            for (i, (a, b)) in on.chunks(4).zip(off.chunks(4)).enumerate() {
+                if (0..3).any(|c| a[c].abs_diff(b[c]) > 2) {
+                    let y = luma(a);
+                    n += 1;
+                    sum += y;
+                    most = most.max(y);
+                    let (x, row) = (i % width, i / width);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(row), x1.max(x), y1.max(row));
+                }
+            }
+            eprintln!(
+                "DROPS {label}: {n} pixels, luma mean {:.1}% max {:.1}%, box {x0},{y0}..{x1},{y1}",
+                100.0 * sum / n.max(1) as f32,
+                100.0 * most
+            );
+            let mean = sum / n.max(1) as f32;
+            assert!(n > 2000, "{label}: only {n} drop pixels");
+            assert!((0.2..0.4).contains(&mean), "{label}: drop luma {mean}");
+            if let Ok(dir) = std::env::var("DROP_CROP") {
+                let (w, h) = ((x1 + 1).saturating_sub(x0), (y1 + 1).saturating_sub(y0));
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for y in y0..y0 + h {
+                    for x in x0..x0 + w {
+                        let p = &on[(y * width + x) * 4..(y * width + x) * 4 + 4];
+                        ppm.extend_from_slice(&[p[2], p[1], p[0]]);
+                    }
+                }
+                std::fs::write(format!("{dir}/drops-{}.ppm", after as u32), ppm).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn render_rejects_a_short_canvas() {
         let mut scene = Scene::new(1);

@@ -65,6 +65,11 @@ const FOCAL_1080: f32 = 1371.0;
 const SHEET_LIFE: f32 = 24.0;
 /// Drops a slam of strength 1 throws from the bow.
 const BOW_SPRAY: f32 = 160.0;
+/// Drop squares by size class (small to big), foam flecks and glass splats are this
+/// opaque: the big blocks the least, so spray reads as grey water, not white blobs.
+const BLOCK_ALPHA: [f32; 3] = [0.55, 0.42, 0.32];
+const FOAM_ALPHA: f32 = 0.45;
+const SPLAT_ALPHA: f32 = 0.2;
 /// A breaker on the shore: spray up a cliff this many times the wave's height (m), drops per
 /// metre of wave and at most, spread this far along the shore either side (m). Seen from the
 /// cove, a kilometre or more off, a cliff's splash-up must stand tens of metres, and mist
@@ -173,12 +178,16 @@ pub struct Splashes {
     eye: Point,
     /// Drops that have reached the ship's volume, ever.
     pub reached: u32,
+    /// Whether drop squares and glass splats are drawn: off, to measure what they show.
+    pub blocks_drawn: bool,
 }
 
 /// The colours a splash draws in, as sRGB values.
 pub struct Palette {
     pub water: [f32; 3],
     pub foam: [f32; 3],
+    /// Drop squares and glass splats: a grey tinted by the mood, darker than the water's lines.
+    pub block: [f32; 3],
     pub steam_warm: [f32; 3],
     pub steam_cool: [f32; 3],
 }
@@ -221,6 +230,7 @@ impl Splashes {
             splats: [Splat::default(); MAX_SPLATS],
             eye: Point::default(),
             reached: 0,
+            blocks_drawn: true,
         }
     }
 
@@ -814,7 +824,11 @@ impl Splashes {
             );
         }
         // Drops: chunky squares by size class, streaks where they move fast on screen.
-        for drop in self.drops.iter().filter(|d| d.bit != Bit::Dead) {
+        for drop in self
+            .drops
+            .iter()
+            .filter(|d| d.bit != Bit::Dead && self.blocks_drawn)
+        {
             let Some(p) = place(drop.pos) else {
                 continue;
             };
@@ -826,8 +840,8 @@ impl Splashes {
                             x: p.0,
                             y: p.1,
                             size: 1.5 * scale.max(1.0),
-                            colour: colours.foam,
-                            alpha: 0.8 * (1.0 - drop.age / FOAM_LIFE),
+                            colour: colours.block,
+                            alpha: FOAM_ALPHA * (1.0 - drop.age / FOAM_LIFE),
                             depth: p.2,
                         },
                     );
@@ -894,8 +908,8 @@ impl Splashes {
                             x: p.0,
                             y: p.1,
                             size,
-                            colour: colours.water,
-                            alpha: 0.75,
+                            colour: colours.block,
+                            alpha: BLOCK_ALPHA[class as usize - 1],
                             depth: p.2,
                         },
                     );
@@ -904,7 +918,7 @@ impl Splashes {
             }
         }
         // Drops on the eye's glass: a soft blob that comes and fades, never a strobe.
-        for s in self.splats.iter().filter(|s| s.alive) {
+        for s in self.splats.iter().filter(|s| s.alive && self.blocks_drawn) {
             let at = self.eye.offset(s.dir.map(|d| d * 8.0));
             let Some(p) = place(at) else {
                 continue;
@@ -917,8 +931,13 @@ impl Splashes {
                     x: p.0,
                     y: p.1,
                     radius: 46.0 * scale * s.size,
-                    colour: colours.foam,
-                    alpha: 0.3 * rise * rise * (3.0 - 2.0 * rise) * (1.0 - fall) * (1.0 - fall),
+                    colour: colours.block,
+                    alpha: SPLAT_ALPHA
+                        * rise
+                        * rise
+                        * (3.0 - 2.0 * rise)
+                        * (1.0 - fall)
+                        * (1.0 - fall),
                     depth: 1.0,
                 },
             );
