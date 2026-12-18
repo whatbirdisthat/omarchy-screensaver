@@ -446,7 +446,8 @@ impl SkyPass<'_> {
         let (glow, disc, disc_colour) = (self.glow, self.disc, self.disc_colour);
         // Luma is linear in the glow: the row's own, and the glow's at full strength.
         let glow_luma = luma(glow);
-        let clear = 1.0 - self.fog.powf(0.6);
+        // Fog veils the clouds, and a nearly clear sky shows only some of them.
+        let clear = (1.0 - self.fog.powf(0.6)) * self.clouds.map_or(1.0, |c| c.showing);
         for offset in 0..rows {
             let y = first_row + offset;
             let row = self.sky_rows[y];
