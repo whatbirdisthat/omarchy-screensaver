@@ -31,7 +31,7 @@ use camera::Drift;
 use config::{Config, Flags, Station};
 use render::{Buffers, Skyline, View};
 use scene::{Ground, Wall};
-use weather::{Observation, Reading, Refresher, Source, Weather};
+use weather::{Forced, Observation, Reading, Refresher, Source, Weather};
 
 pub const NAME: &str = "walled-garden";
 
@@ -60,6 +60,8 @@ pub struct Garden {
     from_start: bool,
     /// `GARDEN_AT=seconds`: how far round its loop the camera starts, for dumps.
     camera_offset: f64,
+    /// `GARDEN_WEATHER`: weather forced for dumps.
+    forced_weather: Option<Forced>,
     /// The local time zone's offset from UTC at the start, seconds east.
     utc_offset: i64,
 }
@@ -104,6 +106,15 @@ fn camera_offset_from_env() -> f64 {
     }
 }
 
+/// An observation as a reading, with anything GARDEN_WEATHER forces put in.
+fn reading_of(observation: &Observation, held: Reading, forced: Option<&Forced>) -> Reading {
+    let mut reading = Reading::from_observation(observation, held);
+    if let Some(forced) = forced {
+        forced.apply(&mut reading);
+    }
+    reading
+}
+
 fn system_time() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -140,7 +151,12 @@ impl Garden {
             }
             _ => None,
         };
-        let weather = Weather::new(Reading::from_observation(&observation, Reading::default()));
+        let forced_weather = Forced::from_env();
+        let weather = Weather::new(reading_of(
+            &observation,
+            Reading::default(),
+            forced_weather.as_ref(),
+        ));
         let ground = Ground::new(seed);
         let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
         let skyline = Skyline::new(&ground, &drift);
@@ -169,6 +185,7 @@ impl Garden {
             from_start: forced.is_some() || options.headless,
             utc_offset: sky::utc_offset(start),
             camera_offset: camera_offset_from_env(),
+            forced_weather,
         }
     }
 
@@ -231,8 +248,11 @@ impl Garden {
         let dt = dt.max(0.0);
         self.time += dt;
         if let Some(observation) = self.refresher.as_ref().and_then(Refresher::poll) {
-            self.weather
-                .set_target(Reading::from_observation(&observation, self.weather.target));
+            self.weather.set_target(reading_of(
+                &observation,
+                self.weather.target,
+                self.forced_weather.as_ref(),
+            ));
             self.observation = observation;
             self.source = Source::Feed;
         }
