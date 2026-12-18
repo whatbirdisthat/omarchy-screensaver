@@ -5,9 +5,11 @@
 
 pub mod camera;
 pub mod clock;
+pub mod clouds;
 pub mod config;
 pub mod flora;
 pub mod json;
+pub mod rain;
 pub mod render;
 pub mod scene;
 pub mod sky;
@@ -57,6 +59,7 @@ pub struct Garden {
     skyline: Skyline,
     wall: Wall,
     flora: Flora,
+    clouds: clouds::Sky,
     /// Threads for the land march, 1..=4.
     threads: usize,
     contours: Vec<[[f32; 3]; 2]>,
@@ -188,6 +191,7 @@ impl Garden {
             skyline,
             wall,
             flora,
+            clouds: clouds::Sky::new(seed),
             // Spawning the scoped threads allocates a bounded amount per frame; one thread
             // allocates nothing.
             threads: std::thread::available_parallelism()
@@ -247,7 +251,7 @@ impl Garden {
     /// The light now: the real sun at the observation's station.
     pub fn light(&self) -> sky::Light {
         let sun = sky::sun_position(self.unix(), self.observation.lat, self.observation.lon);
-        sky::light(sun.altitude as f32, sun.azimuth as f32)
+        sky::light(sun.altitude as f32, sun.azimuth as f32).fogged(self.weather.current.fog)
     }
 
     /// The camera's pose now.
@@ -328,7 +332,20 @@ impl Garden {
             self.threads,
         );
         mark(Stage::TerrainFills, &mut sample);
-        render::sky(&mut self.buffers, &view, &light);
+        if self.clouds.on {
+            let half = (self.buffers.fb.width, self.buffers.fb.height);
+            self.clouds.draw(
+                &view,
+                &light,
+                self.time,
+                half,
+                self.buffers.sky_extent(),
+                self.threads,
+            );
+        }
+        mark(Stage::Clouds, &mut sample);
+        let clouds = self.clouds.on.then_some(&self.clouds);
+        render::sky(&mut self.buffers, &view, &light, clouds, self.threads);
         mark(Stage::Gradient, &mut sample);
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
         render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
@@ -357,6 +374,16 @@ impl Garden {
             (&self.wall, &self.flora.rocks, self.flora.segments()),
         );
         mark(Stage::TerrainLines, &mut sample);
+        rain::draw(
+            canvas,
+            (width, height),
+            &self.buffers,
+            &view,
+            &light,
+            &self.weather.current,
+            self.time,
+        );
+        mark(Stage::Stars, &mut sample);
         if let Some(clock) = &self.config.clock {
             let local = self.unix() + self.utc_offset as f64;
             let seconds = local.rem_euclid(86_400.0);
@@ -389,10 +416,12 @@ impl Garden {
 /// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
 /// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
 /// objects.draw the stones, compose+upscale the doubling into the canvas, terrain.lines the
-/// contours and outlines, and objects.list the clock.
+/// contours and outlines, objects.list the clock, clouds the clouds and stars.project the rain.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
+        Stage::Stars => 1,
+        Stage::Clouds => 2,
         Stage::Compose => 4,
         Stage::Frame => 6,
         Stage::TerrainFills => 12,
