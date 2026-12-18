@@ -269,7 +269,9 @@ impl Mood {
         .map(top)
         .into_iter()
         .fold(0.0f32, f32::max);
-        let brightest = lit * (1.0 - self.haze_strength) + top(self.haze) * self.haze_strength;
+        // The land cover tints (terrain.rs) lift faces up to half again: snow.
+        let brightest =
+            lit * 1.5 * (1.0 - self.haze_strength) + top(self.haze) * self.haze_strength;
         let mut scale = 8.0;
         while scale > 1.0 && brightest * scale > 255.0 {
             scale /= 2.0;

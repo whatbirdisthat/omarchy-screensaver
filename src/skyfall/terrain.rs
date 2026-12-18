@@ -21,7 +21,7 @@ pub use super::world::{ship_heading, ship_position};
 use super::{
     meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height, ring_slope},
     mood::{Mood, NIGHT},
-    noise::Perlin,
+    noise::{Perlin, Rng},
     palette::hex,
     sky::{gradient, smoothstep},
     vector::{Band, End, ceil, floor, line},
@@ -59,6 +59,139 @@ struct CliffShape {
     gully: f32,
 }
 
+/// Each run's land: its tallest peaks (m), how sharp its ridges (the power on the ridged
+/// noise), how rough (the ridged noise's gain), how much its high ground is stepped into
+/// plateaus and escarpments, and its tree and snow lines (m). Drawn from the seed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Relief {
+    pub peak: f32,
+    pub sharp: f32,
+    pub rough: f32,
+    pub plateau: f32,
+    pub biomes: Biomes,
+}
+
+/// The heights the land's cover changes at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Biomes {
+    pub treeline: f32,
+    pub snowline: f32,
+}
+
+const PEAK: (f32, f32) = (500.0, 1500.0);
+const SHARP: (f32, f32) = (1.0, 1.8);
+const ROUGH: (f32, f32) = (0.4, 0.6);
+const PLATEAU_CHANCE: f32 = 0.35;
+const PLATEAU_STEP: f32 = 140.0;
+const TREELINE: (f32, f32) = (260.0, 480.0);
+/// The snow line, as a share of the peaks' height, and never under this far above the trees.
+const SNOWLINE: (f32, f32) = (0.55, 0.8);
+const SNOW_OVER_TREES: f32 = 220.0;
+
+impl Relief {
+    /// The land for the run with `seed`.
+    pub fn new(seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x5245_4c46);
+        let peak = rng.range(PEAK.0, PEAK.1);
+        let sharp = rng.range(SHARP.0, SHARP.1);
+        let rough = rng.range(ROUGH.0, ROUGH.1);
+        let plateau = if rng.unit() < PLATEAU_CHANCE {
+            rng.range(0.5, 1.0)
+        } else {
+            0.0
+        };
+        let treeline = rng.range(TREELINE.0, TREELINE.1);
+        let snowline = (peak * rng.range(SNOWLINE.0, SNOWLINE.1)).max(treeline + SNOW_OVER_TREES);
+        Self {
+            peak,
+            sharp,
+            rough,
+            plateau,
+            biomes: Biomes { treeline, snowline },
+        }
+    }
+}
+
+/// The land's covers, in [`biome_weights`]'s order.
+pub const SAND: usize = 0;
+pub const FOREST: usize = 1;
+pub const GRASS: usize = 2;
+pub const CLIFF_ROCK: usize = 3;
+pub const SCREE: usize = 4;
+pub const SNOW: usize = 5;
+/// Each cover's tint on the mood's land colour: a multiplier per channel (red, green, blue)
+/// and how much of the colour's own saturation it keeps. Subtle: under the mood's light.
+const COVER_TINTS: [[f32; 4]; 6] = [
+    // Sand: warm, a little lighter.
+    [1.28, 1.12, 0.82, 0.6],
+    // Forest: deep green, darker.
+    [0.62, 0.84, 0.64, 0.7],
+    // Alpine grass: muted olive and tan.
+    [1.02, 0.98, 0.68, 0.6],
+    // Cliff rock: grey-brown.
+    [1.02, 0.92, 0.84, 0.5],
+    // Scree and bare rock: grey.
+    [0.98, 0.98, 1.0, 0.3],
+    // Snow: pale, lighter, little colour of its own.
+    [1.38, 1.42, 1.5, 0.25],
+];
+/// A line's tint is this share of its cover's.
+const LINE_TINT: f32 = 0.3;
+
+/// How much of each cover the land carries at `height` (m), with this `slope` (rise per
+/// metre), facing south by `south` (-1 north-facing, towards the sun at this latitude, to 1
+/// south-facing), `inland` metres from the shore, and a `noise` term (-1 to 1).
+pub fn biome_weights(
+    height: f32,
+    slope: f32,
+    south: f32,
+    inland: f32,
+    noise: f32,
+    biomes: &Biomes,
+) -> [f32; 6] {
+    let steep = smoothstep(0.75, 1.3, slope);
+    let sand = (1.0 - smoothstep(4.0, 9.0, height))
+        * (1.0 - smoothstep(0.12, 0.3, slope))
+        * (1.0 - smoothstep(120.0, 260.0, inland));
+    let snowline = biomes.snowline - 140.0 * south + 60.0 * noise;
+    let snow =
+        smoothstep(snowline - 40.0, snowline + 40.0, height) * (1.0 - smoothstep(0.8, 1.4, slope));
+    let treeline = biomes.treeline + 70.0 * noise;
+    let above = smoothstep(treeline - 35.0, treeline + 35.0, height);
+    let rest = 1.0 - sand.max(snow);
+    let weights = [
+        sand * (1.0 - snow),
+        rest * (1.0 - above) * (1.0 - steep),
+        rest * above * (1.0 - steep),
+        rest * (1.0 - above) * steep,
+        rest * above * steep,
+        snow,
+    ];
+    let total: f32 = weights.iter().sum();
+    weights.map(|w| w / total.max(1e-6))
+}
+
+/// The tint of a mix of covers: see [`COVER_TINTS`].
+pub fn biome_tint(weights: &[f32; 6]) -> [f32; 4] {
+    std::array::from_fn(|i| {
+        weights
+            .iter()
+            .zip(&COVER_TINTS)
+            .map(|(w, t)| w * t[i])
+            .sum()
+    })
+}
+
+/// No tint: the sea, and anything uncovered.
+pub const NO_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// `colour` under a cover's `tint`: towards its own grey by the tint's saturation, then
+/// multiplied.
+fn tinted(colour: [f32; 3], tint: [f32; 4]) -> [f32; 3] {
+    let y = 0.2126 * colour[0] + 0.7152 * colour[1] + 0.0722 * colour[2];
+    std::array::from_fn(|i| (y + (colour[i] - y) * tint[3]) * tint[i])
+}
+
 /// The shore wanders this far (m) either way of the cove's outline, by noise.
 const SHORE_WANDER: f32 = 100.0;
 /// A beach climbs this steeply from the water (m per m), to at most this high (m).
@@ -73,7 +206,6 @@ const MOUNTAINS_IN: (f32, f32) = (700.0, 1600.0);
 const MOUNTAINS_OUT: (f32, f32) = (4300.0, 5400.0);
 const PRAIRIE: (f32, f32) = (3800.0, 5000.0);
 const FOOTHILL: f32 = 180.0;
-const PEAK: f32 = 950.0;
 
 /// How far light wraps past a slope's edge-on angle to the sun, as a share of a right angle's
 /// cosine: flanks turned towards a low sun catch it even when they face away a little.
@@ -177,6 +309,8 @@ pub struct Vertex {
     /// A ring wave moves the sea here: its faces are filled, shaded by the ring, rather than
     /// left to compose's flat paint.
     pub ringed: bool,
+    /// The land's cover here, as a tint: see [`biome_tint`].
+    pub tint: [f32; 4],
 }
 
 /// What a frame's terrain needs from the scene.
@@ -259,8 +393,8 @@ pub struct LevelData {
     /// The finer level's square in this level's world grid indices, inclusive, as
     /// `[i_lo, i_hi, k_lo, k_hi]`; that level draws it.
     hole: Option<[i64; 4]>,
-    /// Ground height and land share, toroidally by world index.
-    store: Vec<[f32; 2]>,
+    /// Ground height, land share, metres inland and a noise term, toroidally by world index.
+    store: Vec<[f32; 4]>,
     /// The world index of the store window's first vertex, once it holds one.
     stored: Option<(i64, i64)>,
     /// Per local row, the local columns worked out this frame, `lo..hi`.
@@ -295,7 +429,7 @@ impl LevelData {
             store_size: side + 2,
             origin: (0, 0),
             hole: None,
-            store: vec![[0.0; 2]; STORE * STORE],
+            store: vec![[0.0; 4]; STORE * STORE],
             stored: None,
             spans: vec![(0, 0); SIDE],
             height_spans: vec![(0, 0); STORE],
@@ -424,6 +558,8 @@ pub struct Terrain {
     ridges: Perlin,
     rolling: Perlin,
     shore: Perlin,
+    /// This run's land.
+    pub relief: Relief,
     sine: Vec<f32>,
     /// `SKYFALL_CREST_ONLY=1`: sub-pixel top edges only on cells touching a crest.
     crest_only: bool,
@@ -452,6 +588,7 @@ impl Terrain {
             ridges: Perlin::new(seed ^ 0x5249_4447),
             rolling: Perlin::new(seed ^ 0x524f_4c4c),
             shore: Perlin::new(seed ^ 0x5348_4f52),
+            relief: Relief::new(seed),
             crest_only: std::env::var_os("SKYFALL_CREST_ONLY").is_some_and(|v| v == "1"),
             sine: (0..=SINE)
                 .map(|i| (i as f32 / SINE as f32 * std::f32::consts::TAU).sin())
@@ -530,7 +667,7 @@ impl Terrain {
             };
             for i in left.chain(right) {
                 let (x, z) = (scale * (i + k) as f64, scale * (k - i) as f64);
-                data.store[slot_k + i.rem_euclid(size) as usize] = self.ground(x, z);
+                data.store[slot_k + i.rem_euclid(size) as usize] = self.ground_full(x, z);
             }
         }
         data.stored = Some(lo);
@@ -544,6 +681,12 @@ impl Terrain {
     }
 
     fn ground(&self, x: f64, z: f64) -> [f32; 2] {
+        let [height, land, _, _] = self.ground_full(x, z);
+        [height, land]
+    }
+
+    /// As [`Terrain::ground`], with the metres inland and a noise term for the land's cover.
+    fn ground_full(&self, x: f64, z: f64) -> [f32; 4] {
         let at = |scale: f64| {
             (
                 (x / scale).rem_euclid(256.0) as f32,
@@ -560,7 +703,7 @@ impl Terrain {
         // A cliff meets the water sharply; a beach shades into it.
         let land = smoothstep(-40.0 + 30.0 * cliff, 60.0 - 45.0 * cliff, inland);
         if land <= 0.0 {
-            return [0.0, 0.0];
+            return [0.0, 0.0, inland, shore];
         }
         // Sand eases up from the water's edge; a cliff stands straight out of it.
         let beach = (0.5 + BEACH_SLOPE * inland.max(0.0)).min(BEACH_TOP);
@@ -594,12 +737,20 @@ impl Terrain {
         if mountains > 0.0 {
             let (rx, rz) = at(700.0);
             let (mx, mz) = at(2500.0);
-            let ridge = self.ridges.ridged2(rx, rz, 5, 2.0, 0.5);
+            let ridge = self.ridges.ridged2(rx, rz, 5, 2.0, self.relief.rough);
             // Massifs with passes between, so the prairie shows through the gaps.
             let ranges = smoothstep(-0.15, 0.3, self.rolling.fbm2(mx, mz, 2, 2.0, 0.5));
-            height += mountains * PEAK * relief * ridge.powf(1.3) * ranges;
+            let rise =
+                mountains * self.relief.peak * relief * ridge.powf(self.relief.sharp) * ranges;
+            // Some runs step their high ground into plateaus and escarpments.
+            let stepped = {
+                let steps = rise / PLATEAU_STEP;
+                let whole = steps.floor();
+                (whole + smoothstep(0.65, 1.0, steps - whole)) * PLATEAU_STEP
+            };
+            height += rise + (stepped - rise) * self.relief.plateau;
         }
-        [height, land]
+        [height, land, inland, shore]
     }
 
     /// How the cliffs run at (x, z), by noise along the coast (the bearing from the cove's
@@ -669,7 +820,7 @@ impl Terrain {
             let slot_k = k.rem_euclid(size) as usize * STORE;
             for hc in lo as usize..hi as usize {
                 let i = oi - 1 + hc as i64;
-                let [ground, land] = data.store[slot_k + i.rem_euclid(size) as usize];
+                let [ground, land, _, _] = data.store[slot_k + i.rem_euclid(size) as usize];
                 let wave = if wave_amp > 0.0 && land < 1.0 {
                     let (x, z) = offset(i, k);
                     wave_amp
@@ -766,7 +917,25 @@ impl Terrain {
                 let facing = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / len;
                 let lit = ((facing + WRAP) / (1.0 + WRAP)).max(0.0);
                 let shade = smoothstep(0.2, 0.65, lit);
-                let land = data.store[slot_k + i.rem_euclid(size) as usize][1];
+                let [ground, land, inland, noise] =
+                    data.store[slot_k + i.rem_euclid(size) as usize];
+                // The land's cover, from its height, slope, which way it faces, the shore and
+                // a little noise.
+                let tint = if land > 0.0 {
+                    let slope = gi.hypot(gk);
+                    let across = n[0].hypot(n[2]).max(1e-6);
+                    let south = -n[2] / across * smoothstep(0.05, 0.3, slope);
+                    biome_tint(&biome_weights(
+                        ground,
+                        slope,
+                        south,
+                        inland,
+                        noise,
+                        &self.relief.biomes,
+                    ))
+                } else {
+                    NO_TINT
+                };
                 let (x, z) = offset(i, k);
                 let xc = x * frame.cos_yaw - z * frame.sin_yaw;
                 let zc = x * frame.sin_yaw + z * frame.cos_yaw;
@@ -851,6 +1020,7 @@ impl Terrain {
                     visible,
                     crest: true,
                     ringed,
+                    tint,
                 };
             }
         }
@@ -979,7 +1149,7 @@ pub fn sea_colour(y: f32, horizon: f32, focal: f32, canvas_scale: f32, mood: &Mo
 /// Open sea's colour `distance` metres out, as [`sea_colour`] paints it, for a canvas with
 /// focal length `focal`, lit in `relief`: a ring wave's faces are filled with it.
 pub fn sea_face(distance: f32, focal: f32, relief: f32, mood: &Mood) -> [f32; 3] {
-    let base = face_colour(relief, 0.0, haze(distance, mood), mood);
+    let base = face_colour(relief, 0.0, haze(distance, mood), NO_TINT, mood);
     // The level whose square reaches this far along the view's diagonal, and its spacing.
     let reach = f64::from(distance) * FRAC_1_SQRT_2;
     let spacing = (0..LEVELS)
@@ -992,13 +1162,13 @@ pub fn sea_face(distance: f32, focal: f32, relief: f32, mood: &Mood) -> [f32; 3]
     let removed = 1.0 - smoothstep(THIN_GAP.0, THIN_GAP.1, gap);
     let ink = (2.0 / gap.max(1e-3)).min(mood.sheen) * removed;
     let flat_shade = (mood.sun.light()[1].max(0.0) * 6.0).min(1.0);
-    let line = line_colour(line_bright(distance, flat_shade), 0.0, 0.0, mood);
+    let line = line_colour(line_bright(distance, flat_shade), 0.0, 0.0, NO_TINT, mood);
     std::array::from_fn(|i| base[i] + (line[i] - base[i]) * ink)
 }
 
 /// A filled face's colour as sRGB values: dark, lit in relief by the sun, hazed with distance.
 /// `relief` is the shade curved by [`Vertex::relief`], `haze` from [`haze`].
-pub fn face_colour(relief: f32, land: f32, haze: f32, mood: &Mood) -> [f32; 3] {
+pub fn face_colour(relief: f32, land: f32, haze: f32, tint: [f32; 4], mood: &Mood) -> [f32; 3] {
     let lift = relief;
     let mix = |dark: u32, lit: u32| -> [f32; 3] {
         let (a, b) = (hex(dark), hex(lit));
@@ -1006,7 +1176,7 @@ pub fn face_colour(relief: f32, land: f32, haze: f32, mood: &Mood) -> [f32; 3] {
     };
     let (sea, ground) = (
         mix(mood.ocean_dark, mood.ocean_lit),
-        mix(mood.land_dark, mood.land_lit),
+        tinted(mix(mood.land_dark, mood.land_lit), tint),
     );
     let haze_colour = hex(mood.haze);
     std::array::from_fn(|i| {
@@ -1016,10 +1186,14 @@ pub fn face_colour(relief: f32, land: f32, haze: f32, mood: &Mood) -> [f32; 3] {
 }
 
 /// A wireframe line's colour as sRGB values at brightness `bright`.
-pub fn line_colour(bright: f32, land: f32, lift: f32, mood: &Mood) -> [f32; 3] {
+pub fn line_colour(bright: f32, land: f32, lift: f32, tint: [f32; 4], mood: &Mood) -> [f32; 3] {
+    let faint: [f32; 3] = std::array::from_fn(|i| 1.0 + (tint[i] - 1.0) * LINE_TINT);
     let (sea, ground) = (
         gradient(mood.ocean_lines, bright),
-        gradient(mood.land_lines, bright),
+        tinted(
+            gradient(mood.land_lines, bright),
+            [faint[0], faint[1], faint[2], 1.0],
+        ),
     );
     let pulse = hex(mood.pulse);
     let k = (lift * PULSE_STRENGTH).clamp(0.0, PULSE_STRENGTH);
@@ -1132,6 +1306,7 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
                 avg(|v| v.relief),
                 avg(|v| v.land),
                 haze(avg(|v| v.depth), mood),
+                std::array::from_fn(|i| q.iter().map(|v| v.tint[i]).sum::<f32>() / 4.0),
                 mood,
             )
         },
@@ -1477,7 +1652,7 @@ pub fn draw_lines(
             x: v.sx,
             y: v.sy,
             depth: v.depth,
-            colour: line_colour(bright, v.land, v.lift, mood).map(|c| c * gain),
+            colour: line_colour(bright, v.land, v.lift, v.tint, mood).map(|c| c * gain),
         };
         line(band, end(a, ba), end(b, bb), visible);
     };
@@ -1725,6 +1900,110 @@ mod tests {
         assert_eq!(face_line_fade(0.0, 3.0, 60.0, 5), 1.0);
         assert_eq!(face_line_fade(1.0, 60.0, 30.0, 5), 1.0);
         assert_eq!(face_line_fade(1.0, 2.0, 10.0, 5), 1.0);
+    }
+
+    #[test]
+    fn each_cover_shows_where_it_belongs() {
+        let biomes = Biomes {
+            treeline: 400.0,
+            snowline: 900.0,
+        };
+        let top = |w: [f32; 6]| (0..6).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap();
+        let cases = [
+            ("beach", 2.0, 0.05, 0.0, 30.0, SAND),
+            ("low wood", 150.0, 0.4, 0.0, 1000.0, FOREST),
+            ("alpine meadow", 650.0, 0.3, 0.0, 3000.0, GRASS),
+            ("sea cliff", 60.0, 2.0, 0.0, 20.0, CLIFF_ROCK),
+            ("high crag", 700.0, 1.6, 0.0, 3000.0, SCREE),
+            ("summit", 1100.0, 0.2, 0.0, 4000.0, SNOW),
+        ];
+        for (name, height, slope, south, inland, cover) in cases {
+            let w = biome_weights(height, slope, south, inland, 0.0, &biomes);
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{name}: {w:?}");
+            assert_eq!(top(w), cover, "{name}: {w:?}");
+        }
+        // Snow lies lower on faces turned from the sun (south, at this latitude).
+        let snow = |south: f32| biome_weights(800.0, 0.3, south, 3000.0, 0.0, &biomes)[SNOW];
+        assert!(
+            snow(1.0) > 0.5 && snow(-1.0) < 0.1,
+            "{} {}",
+            snow(1.0),
+            snow(-1.0)
+        );
+    }
+
+    #[test]
+    fn each_run_has_its_own_mountains_snow_and_trees() {
+        let runs: Vec<Relief> = (0..300u64).map(Relief::new).collect();
+        let peaks: Vec<f32> = runs.iter().map(|r| r.peak).collect();
+        let (low, high) = peaks
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+        let plateaus = runs.iter().filter(|r| r.plateau > 0.0).count();
+        eprintln!("RELIEF peaks {low:.0}..{high:.0} m, {plateaus} of 300 with plateaus");
+        assert!(low >= 500.0 && high <= 1500.0 && low < 650.0 && high > 1350.0);
+        assert!((60..150).contains(&plateaus), "{plateaus}");
+        for r in &runs {
+            assert!(r.biomes.snowline >= r.biomes.treeline + 200.0, "{r:?}");
+            assert!((1.0..=1.8).contains(&r.sharp) && (0.4..=0.6).contains(&r.rough));
+        }
+        assert_eq!(Relief::new(7), Relief::new(7));
+        // A taller run's mountains stand taller.
+        let terrain = |seed: u64| Terrain::new(seed);
+        let (tall, short) = {
+            let mut by_peak: Vec<u64> = (0..300u64).collect();
+            by_peak.sort_by(|&a, &b| peaks[a as usize].total_cmp(&peaks[b as usize]));
+            (by_peak[299], by_peak[0])
+        };
+        let highest = |t: &Terrain| {
+            (0..400)
+                .flat_map(|i| (0..20).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let (s, c) = (f64::from(i) * 0.0045 - 0.9).sin_cos();
+                    let d = 2500.0 + f64::from(j) * 150.0;
+                    t.ground(s * d, c * d)[0]
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let (h_tall, h_short) = (highest(&terrain(tall)), highest(&terrain(short)));
+        eprintln!("RELIEF highest ground: tall run {h_tall:.0} m, short run {h_short:.0} m");
+        assert!(h_tall > h_short * 1.5, "{h_tall} {h_short}");
+    }
+
+    /// `cargo test --release --lib relief_probe -- --ignored --nocapture`: each seed s land.
+    #[test]
+    #[ignore]
+    fn relief_probe() {
+        for seed in 1..=40u64 {
+            let r = Relief::new(seed);
+            eprintln!(
+                "RELIEF seed {seed}: peak {:.0} snow {:.0} trees {:.0} plateau {:.2}",
+                r.peak, r.biomes.snowline, r.biomes.treeline, r.plateau
+            );
+        }
+    }
+
+    #[test]
+    fn snow_stays_under_each_moods_cap_and_fits_the_face_buffer() {
+        let snow = biome_tint(&std::array::from_fn(|i| if i == SNOW { 1.0 } else { 0.0 }));
+        for mood in [
+            &NIGHT,
+            &crate::skyfall::mood::DAWN,
+            &crate::skyfall::mood::GLOAMING,
+        ] {
+            let lit = face_colour(1.0, 1.0, 0.0, snow, mood);
+            let y = crate::skyfall::palette::luma(lit);
+            let fits = lit.iter().all(|&c| c * mood.face_scale() <= 255.0);
+            eprintln!(
+                "SNOW {}: luma {:.3} (cap {}), fits {fits}",
+                mood.name, y, mood.luma_cap
+            );
+            assert!(y < mood.luma_cap, "{}: {y}", mood.name);
+            assert!(fits, "{}: {lit:?}", mood.name);
+            // And it does lighten the land it lies on.
+            let plain = crate::skyfall::palette::luma(face_colour(1.0, 1.0, 0.0, NO_TINT, mood));
+            assert!(y > plain * 1.2, "{}: snow {y} on land {plain}", mood.name);
+        }
     }
 
     #[test]
@@ -2168,7 +2447,7 @@ mod tests {
             for shade in [0.0, 0.5, 1.0] {
                 for land in [0.0, 1.0] {
                     for haze in [0.0, mood.haze_strength] {
-                        let face = face_colour(shade, land, haze, mood);
+                        let face = face_colour(shade, land, haze, NO_TINT, mood);
                         assert!(luma(face) < face_limit, "{} face {face:?}", mood.name);
                         assert!(face.iter().all(|&c| c * scale <= 255.5), "{}", mood.name);
                     }
@@ -2177,7 +2456,7 @@ mod tests {
             // Lines are drawn over the capped scene, so they hold to the cap themselves.
             for land in [0.0, 1.0] {
                 for lift in [0.0, 1.0] {
-                    let line = luma(line_colour(1.0, land, lift, mood));
+                    let line = luma(line_colour(1.0, land, lift, NO_TINT, mood));
                     assert!(
                         line <= mood.luma_cap,
                         "{} line {line} on land {land}",

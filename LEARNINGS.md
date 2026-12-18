@@ -214,6 +214,20 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
   they try up to 8 bearings or paths. The south's one-in-ten is drawn once per strike, not
   per try, or the open sea (which always succeeds) takes more than its share.
 
+## skyfall: sky, spray and land (M5.6, later stages)
+
+- A new cloud layer kept the old ones' look by synthesising its fields from its own generator
+  after theirs; with it off, every frame was byte-identical to before (`identical.sh`).
+- A point light in the cloud lighting falling as the square of reach^2/(reach^2 + d^2) lit 38%
+  of a view; the cube kept it local. A light needs every cloud row drawn while it is on: the
+  interlace combs anything that fast.
+- Faces pack into the terrain buffer at a scale chosen from the mood's brightest colour, so
+  any tint that lightens land (snow) needs headroom in `face_scale`, or it clips flat.
+- Ridged mountains on a 64 m grid are steeper than real snow-holding slopes; the snow's slope
+  limit was set by the rendered peaks (up to about 1.4 rise per metre), not by the textbook.
+- Spray blocks were held at the object cap as near-white blue; measuring the luma of only the
+  pixels they change (drawn against not drawn, the same frame) gave a number to aim at.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;
