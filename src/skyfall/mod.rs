@@ -509,6 +509,7 @@ impl Scene {
         let (sun_sin, sun_cos) = real_sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
+            cover: [0.0; 4],
             projector: quarter_projector,
             drift: Clouds::drift(time),
             sun: (sun.x / 2.0, sun.y / 2.0),
@@ -886,6 +887,7 @@ impl Scene {
                 .enumerate()
             {
                 let alone = CloudFrame {
+                    cover: [0.0; 4],
                     layers: 1 << bit,
                     ..cloud_frame
                 };

@@ -416,7 +416,14 @@ pub struct CloudFrame {
     pub virga_fall: f32,
     /// Meteors lighting the clouds.
     pub lights: [Option<CloudLight>; MAX_LIGHTS],
+    /// Each layer's cover threshold lowered by this much (more cloud), or raised for a
+    /// negative value, clamped to `MAX_COVER_SHIFT` either way: for a sky with more or
+    /// less cloud than skyfall's. Skyfall passes zeros.
+    pub cover: [f32; 4],
 }
+
+/// The most a layer's cover threshold moves either way.
+pub const MAX_COVER_SHIFT: f32 = 0.5;
 
 /// Quarter rows just above the horizon that every frame redraws, interlace or not: they read
 /// the same float horizon as the sky, sun and terrain drawn with them, so the pitch can't leave
@@ -568,6 +575,22 @@ impl Clouds {
         }
     }
 
+    /// The cloud colour ramps between two moods' (`a` at `t` = 0, `b` at 1), for a sky between
+    /// them. Skyfall's moods keep the ramps they were made with. Allocates nothing.
+    pub fn blend_ramps(&mut self, a: &Mood, b: &Mood, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        let fill = |lut: &mut [[f32; 3]], from: &[(f32, u32)], to: &[(f32, u32)]| {
+            let last = (lut.len() - 1) as f32;
+            for (i, c) in lut.iter_mut().enumerate() {
+                let at = i as f32 / last;
+                let (p, q) = (gradient(from, at), gradient(to, at));
+                *c = std::array::from_fn(|k| p[k] + (q[k] - p[k]) * t);
+            }
+        };
+        fill(&mut self.dark, a.cloud_dark, b.cloud_dark);
+        fill(&mut self.lit, a.cloud_lit, b.cloud_lit);
+    }
+
     /// Whether the run with `seed` has the cirrocumulus deck: two in five do.
     pub fn has_deck(seed: u64) -> bool {
         Rng::new(seed ^ DECK_SEED).unit() < DECK_CHANCE
@@ -668,7 +691,9 @@ impl Clouds {
                 mip: self.textures[layer.field].mip(footprint.max(1.0).log2()),
                 lod: footprint.max(1.0).log2(),
                 drift,
-                cover_low: layer.threshold - layer.softness,
+                cover_low: layer.threshold
+                    - layer.softness
+                    - frame.cover[i].clamp(-MAX_COVER_SHIFT, MAX_COVER_SHIFT),
                 cover_inv: 0.5 / layer.softness,
                 fade_inv: 1.0 / (layer.fade.1 - layer.fade.0),
                 top_inv: 1.0 / (layer.top.1 - layer.top.0),
@@ -1299,6 +1324,7 @@ mod tests {
                     view.roll = 0.0;
                     let projector = Projector::new(&view, 480, 270);
                     let frame = CloudFrame {
+                        cover: [0.0; 4],
                         projector,
                         drift: Clouds::drift(time),
                         sun: (0.0, 0.0),
@@ -1348,6 +1374,7 @@ mod tests {
             view.pitch = 0.0;
             let projector = Projector::new(&view, 480, 270);
             let frame = CloudFrame {
+                cover: [0.0; 4],
                 projector,
                 drift: Clouds::drift(20.0),
                 sun: (0.0, 0.0),
@@ -1423,6 +1450,7 @@ mod tests {
         let projector = Projector::new(&view, width, height);
         let sky = projector.horizon.ceil() as usize;
         let frame = |rows| CloudFrame {
+            cover: [0.0; 4],
             projector,
             drift: Clouds::drift(5.0),
             sun: (30.0, 18.0),
@@ -1471,6 +1499,70 @@ mod tests {
     }
 
     #[test]
+    fn a_cover_offset_moves_how_much_sky_each_layer_covers() {
+        let clouds = Clouds::new(1, &crate::skyfall::mood::NIGHT);
+        let view = crate::skyfall::camera::View::provisional(5.0);
+        let (width, height) = (96, 54);
+        let projector = Projector::new(&view, width, height);
+        let sky = projector.horizon.floor() as usize;
+        let opacity = |cover: [f32; 4]| {
+            let frame = CloudFrame {
+                cover,
+                projector,
+                drift: Clouds::drift(5.0),
+                sun: (60.0, 36.0),
+                sun_radius: 1.0,
+                sun_heading: [0.2, 0.98],
+                rows: Rows::All,
+                layers: 0b111,
+                virga: 0.0,
+                virga_fall: 0.0,
+                lights: [None; MAX_LIGHTS],
+            };
+            let mut out = vec![[0.0f32; 4]; width * height];
+            let clock = BandClock::new(false);
+            clouds.render(&mut out, width, height, &frame, 1, &clock);
+            out[..sky * width].iter().map(|p| 1.0 - p[3]).sum::<f32>() / (sky * width) as f32
+        };
+        let shifts = [-0.3f32, -0.1, 0.0, 0.1, 0.3];
+        let seen: Vec<f32> = shifts.iter().map(|&d| opacity([d; 4])).collect();
+        // More cover for a positive offset, less for a negative, step by step.
+        for pair in seen.windows(2) {
+            assert!(pair[1] > pair[0] + 0.005, "{shifts:?}: {seen:?}");
+        }
+        // Clamped either way, and one layer's offset moves that layer only.
+        assert_eq!(opacity([2.0; 4]), opacity([MAX_COVER_SHIFT; 4]));
+        assert_eq!(opacity([-2.0; 4]), opacity([-MAX_COVER_SHIFT; 4]));
+        assert!(opacity([0.3, 0.0, 0.0, 0.0]) > seen[2] + 0.005);
+    }
+
+    #[test]
+    fn blended_ramps_run_from_one_moods_to_the_others() {
+        use crate::skyfall::mood::{DAWN, NIGHT};
+        let (night, dawn) = (Clouds::new(1, &NIGHT), Clouds::new(1, &DAWN));
+        let mut blend = Clouds::new(1, &NIGHT);
+        let close = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+            a.iter()
+                .zip(b)
+                .all(|(p, q)| p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-3))
+        };
+        blend.blend_ramps(&NIGHT, &DAWN, 0.0);
+        assert!(close(&blend.dark, &night.dark) && close(&blend.lit, &night.lit));
+        blend.blend_ramps(&NIGHT, &DAWN, 1.0);
+        assert!(close(&blend.dark, &dawn.dark) && close(&blend.lit, &dawn.lit));
+        blend.blend_ramps(&NIGHT, &DAWN, 0.5);
+        let mid = |a: &[[f32; 3]], b: &[[f32; 3]]| -> Vec<[f32; 3]> {
+            a.iter()
+                .zip(b)
+                .map(|(p, q)| std::array::from_fn(|k| (p[k] + q[k]) / 2.0))
+                .collect()
+        };
+        assert!(close(&blend.dark, &mid(&night.dark, &dawn.dark)));
+        assert!(close(&blend.lit, &mid(&night.lit, &dawn.lit)));
+        assert!(!close(&night.dark, &dawn.dark), "the moods' ramps differ");
+    }
+
+    #[test]
     fn about_two_in_five_runs_have_a_deck() {
         let decks = (0..2000u64).filter(|&seed| Clouds::has_deck(seed)).count();
         eprintln!("DECK {decks} of 2000 runs");
@@ -1491,6 +1583,7 @@ mod tests {
             view.pitch = 20f32.to_radians();
             view.roll = 0.0;
             let frame = |layers: u8| CloudFrame {
+                cover: [0.0; 4],
                 projector: Projector::new(&view, width, height),
                 drift: Clouds::drift(30.0),
                 sun: (0.0, 0.0),
@@ -1555,6 +1648,7 @@ mod tests {
         let projector = Projector::new(&view, width, height);
         let render = |light: Option<CloudLight>| {
             let frame = CloudFrame {
+                cover: [0.0; 4],
                 projector,
                 drift: Clouds::drift(30.0),
                 sun: (0.0, 0.0),
