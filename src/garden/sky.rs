@@ -139,8 +139,8 @@ const FOG_CEILING: f32 = 0.24;
 
 /// Moonlight at its strongest (a full moon high on a dark night): the cool light it adds to
 /// the land from the moon's side and from the sky it lifts, and to the sky and the lines.
-const MOON_DIRECT: [f32; 3] = [24.0, 28.0, 36.0];
-const MOON_AMBIENT: [f32; 3] = [6.0, 7.0, 9.0];
+const MOON_DIRECT: [f32; 3] = [15.0, 18.0, 24.0];
+const MOON_AMBIENT: [f32; 3] = [3.0, 4.0, 5.0];
 const MOON_ZENITH: [f32; 3] = [2.0, 3.0, 6.0];
 const MOON_HORIZON: [f32; 3] = [4.0, 5.0, 8.0];
 const MOON_LINE: [f32; 3] = [6.0, 7.0, 9.0];
@@ -216,12 +216,12 @@ struct Stop {
 const STOPS: [Stop; 6] = [
     Stop {
         altitude: -15.0,
-        zenith: [5.0, 7.0, 15.0],
-        horizon: [14.0, 17.0, 30.0],
+        zenith: [6.0, 8.0, 18.0],
+        horizon: [15.0, 17.0, 31.0],
         glow: [0.0, 0.0, 0.0],
-        ambient: [10.0, 12.0, 15.0],
+        ambient: [17.0, 20.0, 25.0],
         direct: [0.0, 0.0, 0.0],
-        line: [24.0, 29.0, 37.0],
+        line: [28.0, 33.0, 42.0],
         peak: 0.30,
     },
     Stop {

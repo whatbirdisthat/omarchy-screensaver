@@ -8,7 +8,7 @@ use std::f32::consts::TAU;
 
 use super::{
     camera::Drift,
-    render::{self, Buffers, FIELD, NEAR, View},
+    render::{self, Buffers, NEAR, View},
     scene::{self, Ground, Stone, Wall},
     sky::Light,
     wind::Wind,
@@ -110,6 +110,36 @@ fn hash(mut h: u32) -> u32 {
     h ^= h >> 15;
     h = h.wrapping_mul(0x846c_a68b);
     h ^ (h >> 16)
+}
+
+/// The gap in the canopy over the clearing: out to GAP_FULL metres past the clearing's edge
+/// the ash are felled by GAP_FELL in every one and the rest keep GAP_THIN fewer crown
+/// clusters, easing back to the whole bush by GAP_EDGE. By each tree's own seed, so nothing
+/// else in the layout moves.
+const GAP_FULL: f32 = 30.0;
+const GAP_EDGE: f32 = 80.0;
+const GAP_FELL: f32 = 0.6;
+const GAP_THIN: f32 = 3.0;
+
+fn open_the_gap(ash: &mut Vec<Ash>, ground: &Ground) {
+    ash.retain_mut(|tree| {
+        let beyond = tree.x.hypot(tree.z) - ground.edge(tree.z.atan2(tree.x));
+        let gap = 1.0 - smoothstep(GAP_FULL, GAP_EDGE, beyond);
+        if gap <= 0.0 {
+            return true;
+        }
+        if unit(hash(tree.seed ^ 0x6a09_e667)) < gap * GAP_FELL {
+            return false;
+        }
+        let fewer = (gap * GAP_THIN).round() as u8;
+        tree.clusters = tree.clusters.saturating_sub(fewer).max(1);
+        true
+    });
+}
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// A hash as 0..1.
@@ -277,6 +307,8 @@ impl Flora {
             }
         }
 
+        open_the_gap(&mut ash, ground);
+
         let most_puffs = ash.len() * MAX_CLUSTERS * PUFFS_NEAR;
         let most = ash.len() * MAX_CLUSTERS * (1 + DROOPS)
             + ferns.len() * MAX_FRONDS * (FROND_SEGMENTS + PINNAE);
@@ -292,6 +324,40 @@ impl Flora {
     }
 
     /// This frame's line segments, as last prepared.
+    /// Whether the sky shows from `eye` towards `azimuth` (radians clockwise from north) and
+    /// `altitude` (radians up) past every ash crown, each taken as its clusters' still
+    /// ellipsoids. Allocates nothing; a few thousand tests, so for now and then, not per pixel.
+    pub fn sky_open(&self, eye: [f32; 3], azimuth: f32, altitude: f32) -> bool {
+        let (sa, ca) = azimuth.sin_cos();
+        let (se, ce) = altitude.sin_cos();
+        let d = [ce * sa, se, ce * ca];
+        let still = Wind::still();
+        for tree in &self.ash {
+            let size = crown_size(tree);
+            let (wide, tall) = (size * CROWN_WIDE, size * CROWN_TALL);
+            for k in 0..tree.clusters as usize {
+                let c = cluster(tree, k, &still);
+                // Squash the cluster's height into a sphere of its width.
+                let o = [c[0] - eye[0], (c[1] - eye[1]) * wide / tall, c[2] - eye[2]];
+                let dir = [d[0], d[1] * wide / tall, d[2]];
+                let dd = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                let along = (o[0] * dir[0] + o[1] * dir[1] + o[2] * dir[2]) / dd;
+                if along <= 0.0 {
+                    continue;
+                }
+                let miss = [
+                    o[0] - dir[0] * along,
+                    o[1] - dir[1] * along,
+                    o[2] - dir[2] * along,
+                ];
+                if miss[0] * miss[0] + miss[1] * miss[1] + miss[2] * miss[2] < wide * wide {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
@@ -427,7 +493,7 @@ fn in_view(view: &View, p: [f32; 3], size: f32, range: f32) -> Option<f32> {
         return None;
     }
     let c = view.camera(p);
-    let half = (FIELD / 2.0).tan();
+    let half = view.half_field();
     (c[2] > -size && c[0].abs() < c[2].max(0.0) * half + size).then_some(c[2].max(NEAR))
 }
 
@@ -438,7 +504,7 @@ fn on_screen(view: &View, p: [f32; 3], margin: f32, rows: f32) -> bool {
         return false;
     }
     let (sx, sy) = view.screen(c);
-    let m = view.focal * margin / c[2];
+    let m = view.scale(c) * margin;
     sx > -m && sx < 2.0 * view.centre_x + m && sy > -m && sy < rows + m
 }
 
@@ -499,6 +565,10 @@ fn frond_point(
 
 /// Ash leaves' albedo.
 const LEAVES: [f32; 3] = [0.36, 0.44, 0.3];
+
+/// A crown cluster's reach about its middle, across and up, in its sizes: its puffs'.
+const CROWN_WIDE: f32 = 1.1;
+const CROWN_TALL: f32 = 0.7;
 
 /// How big one of an ash's crown clusters is, metres.
 fn crown_size(tree: &Ash) -> f32 {
@@ -696,7 +766,7 @@ fn trunk_piece(
     colour: [f32; 3],
 ) {
     let (cf, ch) = (view.camera(foot), view.camera(head));
-    let width = view.focal * foot_radius * 2.0 / cf[2].max(NEAR);
+    let width = view.scale(cf) * foot_radius * 2.0;
     if width < 1.2 {
         // Thinner than a pixel: a single column of them.
         stroke(buffers, view, cf, ch, colour);
@@ -841,7 +911,7 @@ impl Flora {
                     }
                     let (sx, sy) = view.screen(c);
                     let radius = size * (0.55 + 0.4 * unit(hash(h ^ 0x3c6e_f372)));
-                    let rx = view.focal * radius / c[2];
+                    let rx = view.scale(c) * radius;
                     let tone = 0.9 + 0.2 * unit(hash(h ^ 0x0a54_ff53));
                     let ry = rx * 0.55;
                     // Rows it covers, by a running difference: about its width each.
@@ -964,6 +1034,58 @@ mod tests {
         let wall = Wall::new(seed, &ground, &drift);
         let flora = Flora::new(seed, &ground, &drift, &wall);
         (ground, drift, wall, flora)
+    }
+
+    /// The share of the sky open past the crowns, from points along the drift, between
+    /// `low` and `high` degrees up.
+    fn open_share(ground: &Ground, drift: &Drift, flora: &Flora, low: f32, high: f32) -> f32 {
+        let (mut open, mut all) = (0, 0);
+        let steps = 24;
+        for i in 0..steps {
+            let p = drift.point_at(drift.length() * i as f64 / steps as f64);
+            let (x, z) = (p[0] as f32, p[1] as f32);
+            let eye = [x, ground.land(x, z) + 1.6, z];
+            let mut alt = low;
+            while alt <= high {
+                for a in (0..360).step_by(10) {
+                    all += 1;
+                    open +=
+                        usize::from(flora.sky_open(eye, (a as f32).to_radians(), alt.to_radians()));
+                }
+                alt += 5.0;
+            }
+        }
+        open as f32 / all as f32
+    }
+
+    #[test]
+    fn a_gap_opens_overhead_framed_by_crowns_lower_down() {
+        for seed in [1, 7] {
+            let (ground, drift, _, flora) = place(seed);
+            let high = open_share(&ground, &drift, &flora, 40.0, 60.0);
+            let higher = open_share(&ground, &drift, &flora, 60.0, 80.0);
+            let low = open_share(&ground, &drift, &flora, 25.0, 40.0);
+            assert!(
+                high >= 0.8 && higher >= 0.93,
+                "seed {seed}: {high} {higher}"
+            );
+            assert!(low <= 0.7, "seed {seed}: framed only {low}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a probe: prints how open the sky is over the drift"]
+    fn probe_the_gap() {
+        for seed in [1, 4, 7, 11] {
+            let (ground, drift, _, flora) = place(seed);
+            eprintln!(
+                "seed {seed}: ash {} open 25-40 {:.2} 40-60 {:.2} 60-80 {:.2}",
+                flora.ash.len(),
+                open_share(&ground, &drift, &flora, 25.0, 40.0),
+                open_share(&ground, &drift, &flora, 40.0, 60.0),
+                open_share(&ground, &drift, &flora, 60.0, 80.0),
+            );
+        }
     }
 
     #[test]

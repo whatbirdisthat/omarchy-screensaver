@@ -8,6 +8,7 @@ pub mod clock;
 pub mod clouds;
 pub mod config;
 pub mod flora;
+pub mod gaze;
 pub mod heavens;
 pub mod json;
 pub mod rain;
@@ -62,6 +63,8 @@ pub struct Garden {
     flora: Flora,
     clouds: clouds::Sky,
     heavens: heavens::Heavens,
+    /// The eye's slow looks up at the night sky.
+    gaze: gaze::Gaze,
     /// Threads for the land march, 1..=4.
     threads: usize,
     contours: Vec<[[f32; 3]; 2]>,
@@ -116,6 +119,25 @@ fn camera_offset_from_env() -> f64 {
             eprintln!("walled-garden: GARDEN_AT {text:?} is not a number of seconds; ignored");
             0.0
         }
+    }
+}
+
+/// `GARDEN_LOOK=elevation,azimuth,until`: a development hook raising the eye from the start
+/// to `elevation` degrees up (at most 55) and the compass `azimuth` in degrees, held until
+/// `until` seconds and then eased back down, so a dump shows the sky through the gap.
+fn look_from_env() -> Option<(f32, f32, f64)> {
+    let text = std::env::var_os("GARDEN_LOOK")?;
+    let text = text.to_string_lossy();
+    let parts: Vec<f64> = text
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .filter(|v: &f64| v.is_finite())
+        .collect();
+    if let &[elevation, azimuth, until] = &parts[..] {
+        Some((elevation as f32, azimuth as f32, until))
+    } else {
+        eprintln!("walled-garden: GARDEN_LOOK {text:?} wants elevation,azimuth,until; ignored");
+        None
     }
 }
 
@@ -206,6 +228,14 @@ impl Garden {
             flora,
             clouds: clouds::Sky::new(seed),
             heavens,
+            gaze: {
+                let mut gaze = gaze::Gaze::default();
+                if let Some((elevation, azimuth, until)) = look_from_env() {
+                    gaze.force(elevation, azimuth, until);
+                }
+                // A forced look starts at once, from the first frame.
+                gaze
+            },
             // Spawning the scoped threads allocates a bounded amount per frame; one thread
             // allocates nothing.
             threads: std::thread::available_parallelism()
@@ -281,11 +311,46 @@ impl Garden {
             .update(unix, sun.altitude as f32, self.weather.current.fog);
     }
 
-    /// The camera's pose now.
-    pub fn pose(&self) -> camera::Pose {
+    /// The camera's pose on its drift now, before any gaze.
+    fn drift_pose(&self) -> camera::Pose {
         self.drift.pose(self.time + self.camera_offset, |x, z| {
             self.ground.land(x, z)
         })
+    }
+
+    /// The camera's pose now, raised by any gaze.
+    pub fn pose(&self) -> camera::Pose {
+        self.gaze.turn(self.time, self.drift_pose())
+    }
+
+    /// Raises the eye to `elevation` and the compass `azimuth`, degrees, from now until
+    /// `until` scene seconds, then eases it back down: `GARDEN_LOOK`'s hook.
+    pub fn look(&mut self, elevation: f32, azimuth: f32, until: f64) {
+        self.gaze.force(elevation, azimuth, until);
+    }
+
+    /// Whether the eye is looking up now.
+    pub fn gazing(&self) -> bool {
+        self.gaze.active(self.time)
+    }
+
+    /// Plans this period's gaze, once: where to look, if the sky is clear enough. Allocates
+    /// nothing.
+    fn plan_gaze(&mut self) {
+        let drift = self.drift_pose();
+        let sun = sky::sun_position(self.unix(), self.observation.lat, self.observation.lon);
+        let sky = gaze::Conditions {
+            sun: sun.altitude as f32,
+            oktas: self.weather.current.oktas,
+            fog: self.weather.current.fog,
+        };
+        let sights = self.heavens.sights();
+        let (flora, eye) = (&self.flora, [drift.x, drift.y, drift.z]);
+        self.gaze.plan(self.time, &drift, || {
+            gaze::choose(&sights, &sky, |azimuth, altitude| {
+                flora.sky_open(eye, azimuth.to_radians(), altitude.to_radians())
+            })
+        });
     }
 
     /// Advances by `dt` seconds, taking in any new observation. Allocates nothing.
@@ -347,6 +412,7 @@ impl Garden {
         };
         self.buffers.fit(width, height);
         self.update_heavens();
+        self.plan_gaze();
         let light = self.light();
         let pose = self.pose();
         let view = View::new(&pose, self.buffers.fb.width, self.buffers.fb.height);
@@ -640,6 +706,32 @@ mod tests {
         Garden::new(&options)
     }
 
+    /// The highest the eye looks over one gaze period from 22:00 on a moonless winter night,
+    /// degrees, with the weather set to `oktas` of cloud and no fog.
+    fn highest_look(oktas: f32) -> f32 {
+        let mut garden = headless_garden(1);
+        garden.pin_time(sky::local_at((2027, 6, 5), 22, 0));
+        garden.weather.current.oktas = oktas;
+        garden.weather.current.fog = 0.0;
+        garden.weather.target = garden.weather.current;
+        let mut highest = f32::MIN;
+        for _ in 0..(gaze::PERIOD as usize * 2) {
+            garden.time += 0.5;
+            garden.update_heavens();
+            garden.plan_gaze();
+            highest = highest.max(garden.pose().pitch.to_degrees());
+        }
+        highest
+    }
+
+    #[test]
+    fn on_a_clear_night_the_eye_looks_up_through_the_gap_and_under_cloud_it_does_not() {
+        let clear = highest_look(0.0);
+        assert!(clear >= 40.0, "clear: {clear}");
+        let overcast = highest_look(8.0);
+        assert!(overcast < 5.0, "overcast: {overcast}");
+    }
+
     /// Prints the moon, the planets, Crux and the camera's heading for candidate nights, to
     /// choose the sheets' dates and views.
     #[test]
@@ -688,6 +780,7 @@ mod tests {
                 garden.heavens.star_now(3)
             );
             eprintln!("  planets {:?}", garden.heavens.planets_now());
+            eprintln!("  sights {:?}", garden.heavens.sights());
             if let Some(at) = std::env::var("PROBE_AT").ok().and_then(|a| a.parse().ok()) {
                 garden.camera_offset = at;
                 let view = View::new(&garden.pose(), 960, 540);

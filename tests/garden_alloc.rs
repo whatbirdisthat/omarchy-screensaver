@@ -81,4 +81,11 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "under a full moon"
     );
+    // Looking up through the gap: the whole frame sky, stars, figures and the moon.
+    garden.look(55.0, 71.0, 1.0e6);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "looking up"
+    );
 }

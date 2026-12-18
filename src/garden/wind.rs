@@ -44,6 +44,17 @@ impl Wind {
         }
     }
 
+    /// No wind at all: everything stands where it grows.
+    pub fn still() -> Self {
+        Self {
+            towards: [1.0, 0.0],
+            strength: 0.0,
+            gusts: 0.0,
+            pace: 0.0,
+            time: 0.0,
+        }
+    }
+
     /// How strong the gust is at (x, z) now, 0..=1: broad bands travelling downwind.
     pub fn gust_at(&self, x: f32, z: f32) -> f32 {
         let along = f64::from(x * self.towards[0] + z * self.towards[1]);
