@@ -273,8 +273,9 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
   places worked out apart from this code.
 - The sun keeps the mood's height but takes the real day's bearing: where it sets for night
   and gloaming, where it rises for dawn (about 242 and 118 degrees in a Sydney December). The
-  rest view looks north-north-east, so the sun is now behind the eye there, and it lights the
-  land's faces toward the eye: the night land reads much brighter than before (open question).
+  rest view looks north-north-east, so the sun is now behind the eye there. At night the land
+  is shaded by the mood's own light instead (`land_sun`): lit from the real bearing, its faces
+  toward the eye read much brighter than the old dark night, and the user chose the old look.
 - Keeping 22,000 stars current costs 0.007 ms a frame: each star is worked out again once a
   half-second, a share of them each step. Working them all out at once cost 0.19 ms every
   thirtieth frame, 40% of it in `atan2`.
@@ -284,6 +285,31 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
   asin(sin w / cos p) of azimuth, or all of it once it takes in the pole): 2,760 stars visited,
   0.021 ms. Tests check that neither the sectors nor the cone ever drop a star the projection
   would put on the frame; each goes red when narrowed.
+- Stars brighter than magnitude 1.5 (about twenty, planets apart) are soft 3x3 points at sRGB
+  52 to 72 and twinkle a quarter as deep; 1.5 to 2.0 are crosses, so Gacrux heads the Cross.
+- The constellation figures (the zodiac, the Cross, the Pointers) are Wu lines through the
+  stars' own pixel rows, so the clouds and the horizon fade treat them as stars; at about 7%
+  luma they are faint, and long thin lines read more as geometry than as figures.
+- The moon's bright limb is worked out from vectors, not from Meeus's position angle: the sun's
+  direction laid along the sky at the moon, on the local right and up. A test checks it against
+  chi less the parallactic angle (48.5, 14.1) to 3 degrees; mirroring it goes red.
+- Planets are five more star slots after the faint field, worked out hourly. A test only at
+  the reference midnight let a three-day error through: Jupiter and Saturn, the planets up then,
+  barely move in three days. Checked over a year at 20:30, midnight and 04:30, every planet is
+  seen, Mercury and Venus included, and the error goes red.
+- The Milky Way's glow at the brief's 1-2% luma is invisible in a sheet; a frame minus the same
+  frame from a glow-off build, times 20, is how to see where it lies. The band's own falloff from
+  the core left the Cross's stretch at a third of the peak, so the table holds its square root.
+- Drawing the glow first cost +0.43 to +0.65 ms a frame: an asin and an atan2 for each of 8,500
+  grid cells, and two bilinear blends a pixel. A quarter of the grid's rows a frame and one
+  vertical blend a segment (cells with no glow skipped) brought it to +0.19 to +0.28 ms.
+- The moon and the Cross are never closer than about 48 degrees with both well up on a dark
+  night (a year's search from the reference), so a frame holding both, the Milky Way and the
+  core overhead needs a chosen night: the reel keeps 2027-07-12, local midnight at Sydney.
+- A cloud cover offset of -1 still left 1% of the sky clouded, in small dark specks; -2 clears
+  it, so MAX_COVER_SHIFT is 2.0.
+- With the moon at full value plus its halo and the glow, the reel's peak luma reached the
+  night cap (35.045%, the dither's half step over): objects belong under the cap, not on it.
 
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
