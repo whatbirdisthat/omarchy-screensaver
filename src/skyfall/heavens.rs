@@ -43,6 +43,12 @@ pub fn showcase_on() -> bool {
     std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "1")
 }
 
+/// Whether this run plays the sun reel (`SKYFALL_SHOWCASE=sun`): a dawn or gloaming cove
+/// facing the low sun, which the eye's own resting swing brings into view about 20 s in.
+pub fn sun_reel_on() -> bool {
+    std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "sun")
+}
+
 /// Where and when the sky is, for a run: `SKYFALL_TIME` (an ISO 8601 UTC time) and
 /// `--location` win; otherwise live runs take the time now and the system time zone's place,
 /// and headless runs keep the [`REFERENCE`] (None), so their frames are reproducible.
@@ -230,6 +236,10 @@ pub struct Heavens {
     /// and up to galactic axes as last worked out.
     equatorial_galactic: [[f32; 3]; 3],
     galactic: [[f32; 3]; 3],
+    /// The compass bearing of the cove's north, radians: the turn every bearing handed
+    /// out is taken back by, and its sine and cosine. Zero leaves the compass as it is.
+    cove_turn: f32,
+    turn_sin_cos: (f32, f32),
 }
 
 impl Heavens {
@@ -316,6 +326,8 @@ impl Heavens {
             since_sort: 0,
             equatorial_galactic: super::milkyway::equatorial_to_galactic(),
             galactic: [[0.0; 3]; 3],
+            cove_turn: 0.0,
+            turn_sin_cos: (0.0, 1.0),
         };
         heavens.stars = heavens
             .looks
@@ -373,12 +385,38 @@ impl Heavens {
         self.start
     }
 
+    /// Turns the cove against the compass: its north at compass bearing `turn` (radians).
+    /// Every bearing is worked out again at the next [`Heavens::update`].
+    pub fn set_cove_turn(&mut self, turn: f32) {
+        self.cove_turn = turn;
+        self.turn_sin_cos = turn.sin_cos();
+        self.refreshed = None;
+        self.moon_time = f64::NAN;
+    }
+
+    /// The compass bearing of the cove's north, radians.
+    pub fn cove_turn(&self) -> f32 {
+        self.cove_turn
+    }
+
+    /// A compass bearing as the cove sees it.
+    fn to_cove(&self, azimuth: f32) -> f32 {
+        if self.cove_turn == 0.0 {
+            azimuth
+        } else {
+            super::camera::wrap_angle(azimuth - self.cove_turn)
+        }
+    }
+
     /// Brings the stars to scene time `time`. Each star is worked out again once every
     /// [`REFRESH`] seconds, a share of them each call in proportion to the time passed, so
     /// no frame pays for them all. Allocates nothing.
     pub fn update(&mut self, time: f64) {
         if self.moon_time.is_nan() || (time - self.moon_time).abs() >= MOON_REFRESH {
-            self.moon = moon_sky(self.observer, self.start + time);
+            self.moon = moon_sky(self.observer, self.start + time).map(|m| MoonSky {
+                azimuth: self.to_cove(m.azimuth),
+                ..m
+            });
             self.moon_time = time;
         }
         let n = self.places.len();
@@ -424,10 +462,25 @@ impl Heavens {
         self.galactic = std::array::from_fn(|r| {
             std::array::from_fn(|c| (0..3).map(|k| m[r][k] * axes[k][c]).sum())
         });
+        // In the cove's frame: its east and north are the compass's turned by the cove.
+        if self.cove_turn != 0.0 {
+            let (s, c) = self.turn_sin_cos;
+            for row in &mut self.galactic {
+                let (e, n) = (row[0], row[1]);
+                row[0] = e * c - n * s;
+                row[1] = e * s + n * c;
+            }
+        }
         for _ in 0..due {
             let i = self.cursor;
             self.cursor = (self.cursor + 1) % n;
             let [east, north, up] = horizon.turn(self.places[i]);
+            let (east, north) = if self.cove_turn == 0.0 {
+                (east, north)
+            } else {
+                let (s, c) = self.turn_sin_cos;
+                (east * c - north * s, north * c + east * s)
+            };
             let flat = (east * east + north * north).sqrt();
             let slot = &mut self.stars[i];
             if up <= 0.0 || flat < 1e-4 || up > MAX_TAN_EL * flat {
@@ -495,10 +548,10 @@ impl Heavens {
         self.stars.iter().filter(|s| s.tan_el > 0.0).count()
     }
 
-    /// The sun's compass bearing in radians as it sets on the day of scene time 0, or as it
-    /// rises when `rising`; None where it neither rises nor sets that day.
+    /// The sun's bearing in the cove's frame, radians, as it sets on the day of scene time
+    /// 0, or as it rises when `rising`; None where it neither rises nor sets that day.
     pub fn sun_azimuth(&self, rising: bool) -> Option<f32> {
-        sun_crossing(self.observer, self.start, rising)
+        sun_crossing(self.observer, self.start, rising).map(|a| self.to_cove(a))
     }
 }
 
@@ -784,6 +837,70 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 300);
+    }
+
+    #[test]
+    fn turning_the_cove_turns_every_bearing_in_the_sky_together() {
+        let start = parse_iso8601("2027-07-12T10:00:00Z").expect("a valid time");
+        let compass = Heavens::new(1, REFERENCE.0, start);
+        let mut turned = Heavens::new(1, REFERENCE.0, start);
+        let turn = 1.9f32;
+        turned.set_cove_turn(turn);
+        turned.update(0.0);
+        let off = |a: f32, b: f32| super::super::camera::wrap_angle(a - b).abs();
+        // Each star: its bearing less the turn, its height as it was.
+        let mut up = 0;
+        for (c, t) in compass.stars.iter().zip(&turned.stars) {
+            assert_eq!(c.tan_el > 0.0, t.tan_el > 0.0);
+            if c.tan_el <= 0.0 {
+                continue;
+            }
+            up += 1;
+            assert!(
+                off(t.azimuth, c.azimuth - turn) < 1e-4,
+                "{} {}",
+                c.azimuth,
+                t.azimuth
+            );
+            assert!((t.tan_el - c.tan_el).abs() < 1e-4);
+            assert!((t.sin_az - (c.azimuth - turn).sin()).abs() < 1e-4);
+        }
+        assert!(up > 1000, "{up}");
+        // The moon, which is up then, and the sun's setting and rising.
+        let (cm, tm) = (compass.moon().expect("up"), turned.moon().expect("up"));
+        assert!(off(tm.azimuth, cm.azimuth - turn) < 1e-5 && tm.tan_el == cm.tan_el);
+        for rising in [false, true] {
+            let (c, t) = (
+                compass.sun_azimuth(rising).expect("it sets and rises"),
+                turned.sun_azimuth(rising).expect("it sets and rises"),
+            );
+            assert!(off(t, c - turn) < 1e-5, "{c} {t}");
+        }
+        // The galactic turn takes a cove direction to the same galactic one as the compass
+        // direction it is.
+        let (gc, gt) = (compass.to_galactic(), turned.to_galactic());
+        for a in [0.3f32, 2.0, -1.2] {
+            let v = |az: f32| [az.sin() * 0.8, az.cos() * 0.8, 0.6];
+            let apply = |m: [[f32; 3]; 3], v: [f32; 3]| {
+                m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+            };
+            let (p, q) = (apply(gc, v(a)), apply(gt, v(a - turn)));
+            assert!(
+                p.iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-5),
+                "{p:?} {q:?}"
+            );
+        }
+        // No turn leaves the compass exactly as it was.
+        let mut zero = Heavens::new(1, REFERENCE.0, start);
+        zero.set_cove_turn(0.0);
+        zero.update(0.0);
+        assert!(
+            zero.stars
+                .iter()
+                .zip(&compass.stars)
+                .all(|(a, b)| a.azimuth == b.azimuth)
+        );
+        assert_eq!(zero.to_galactic(), compass.to_galactic());
     }
 
     #[test]

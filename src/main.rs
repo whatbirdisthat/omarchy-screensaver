@@ -215,10 +215,11 @@ fn event_from_env(animation: &mut Animation, frame_count: usize) {
 }
 
 /// `SKYFALL_LOOK=bearing,elevation,until`: a development hook until meteors draw the eye,
-/// turning it from the start of a headless run to the compass `bearing` in degrees (0 north, 90
+/// turning it from the start of a headless run to the cove's `bearing` in degrees (0 north, 90
 /// east; the cove's land lies from 300 round through north to 130, open sea from 130 round to
 /// 300) and `elevation` degrees up, held until `until` seconds, so a profile or dump shows a
-/// chosen view.
+/// chosen view. The cove's bearings are the compass's, except on dawn and gloaming runs that
+/// turn the cove to face the low sun.
 fn look_from_env(animation: &mut Animation) {
     let Some(spec) = env::var_os("SKYFALL_LOOK") else {
         return;

@@ -130,15 +130,33 @@ pub fn ship_heading(time: f64) -> f64 {
     azimuth(b.0 - a.0, b.1 - a.1)
 }
 
-/// The eye rests towards the land: a world azimuth easing slowly between the north and the
-/// east-north-east, over the cliffs and the mountains behind them.
-const REST_CENTRE: f64 = deg(25.0);
-const REST_SWING: f64 = deg(28.0);
+/// The eye rests towards the land: a world azimuth easing slowly between the north-north-west
+/// and the east-north-east, over the cliffs and the mountains behind them, its right-hand
+/// side reaching the beaches.
+const REST_CENTRE: f64 = deg(35.0);
+const REST_SWING: f64 = deg(40.0);
 const REST_PERIOD: f64 = 290.0;
 
 /// Where the eye rests at `time`, as a world azimuth.
 pub fn rest_azimuth(time: f64) -> f32 {
     (REST_CENTRE + REST_SWING * (time / REST_PERIOD * TAU).sin()) as f32
+}
+
+/// On runs whose cove faces the low sun, the land behind the eastern beaches lies low: a
+/// coastal plain between these bearings (degrees), full between the inner two and easing
+/// out to the outer two, with the mountains either side.
+const PLAIN: [f64; 4] = [58.0, 74.0, 112.0, 128.0];
+
+/// How much of the coastal plain is at bearing `a` (world azimuth from the cove's centre):
+/// 0 outside it, 1 across its middle.
+pub fn plain_share(a: f64) -> f32 {
+    let d = a.rem_euclid(TAU);
+    let ease = |e0: f64, e1: f64, x: f64| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let (p0, p1, p2, p3) = (deg(PLAIN[0]), deg(PLAIN[1]), deg(PLAIN[2]), deg(PLAIN[3]));
+    (ease(p0, p1, d) * (1.0 - ease(p2, p3, d))) as f32
 }
 
 /// Whether bearing `a` (world azimuth) looks from the cove out to open sea.

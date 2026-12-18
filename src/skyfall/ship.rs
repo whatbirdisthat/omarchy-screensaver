@@ -349,8 +349,10 @@ mod tests {
 
     #[test]
     fn a_passing_ring_wave_rocks_the_ship_harder_within_bounds() {
-        // Where impacts land: on the eye's resting bearing, 500 m out, as the shower aims them.
-        let bearing = rest_azimuth(30.0);
+        // Where impacts land: towards the land, 500 m out, as the shower aims them; on a fixed
+        // bearing over the north cliffs (the eye's rest at 30 s before its swing widened), so
+        // the ring meets the hull the same way whatever the gaze does.
+        let bearing = 41.95f32.to_radians();
         let (x, z) = terrain::ship_position(30.0);
         let ring = [Some(Ring {
             x: x + 500.0 * f64::from(bearing.sin()),

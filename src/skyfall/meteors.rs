@@ -112,6 +112,12 @@ const LIGHTS_CLOUDS: (f32, f32) = (300.0, 7000.0);
 /// shore for up to `COAST_CAP` seconds, lingering `COAST_LINGER` once it breaks there; an
 /// ocean strike's to the ship and then, while its waves are still breaking, to the shore.
 const COVE_SPREAD: f32 = 0.9;
+/// A mountain or prairie strike with no ground of its kind on its bearing looks this far
+/// (radians) at a time either side, up to `TARGET_STEPS` steps, never past `TARGET_REACH` of
+/// the eye's rest: in view, as the strikes the shower aims are.
+const TARGET_STEP: f32 = 0.08;
+const TARGET_STEPS: usize = 7;
+const TARGET_REACH: f32 = 0.55;
 const STRIKE_NEAR: f32 = 250.0;
 const COVE_SHORT: (f32, f32) = (300.0, 850.0);
 const COAST_SHORT: (f32, f32) = (250.0, 500.0);
@@ -912,7 +918,17 @@ impl Shower {
                         );
                         Some(out(distance, height))
                     }
-                    _ => find_target(kind, at, sa, ca, terrain, &mut rng),
+                    // Nothing on the bearing (the eye's swing reaches the low beaches): the
+                    // nearest bearing either side that has it, still in view.
+                    _ => (0..=2 * TARGET_STEPS).find_map(|k| {
+                        let side = if k % 2 == 1 { 1.0 } else { -1.0 };
+                        let bearing = azimuth + side * TARGET_STEP * k.div_ceil(2) as f32;
+                        if k > 0 && super::camera::wrap_angle(bearing - rest).abs() > TARGET_REACH {
+                            return None;
+                        }
+                        let (s, c) = bearing.sin_cos();
+                        find_target(kind, at, s, c, terrain, &mut rng)
+                    }),
                 };
                 let Some(target) = target else {
                     return false;
@@ -2337,6 +2353,36 @@ mod tests {
     /// The horizontal direction an event comes from, as a world azimuth.
     fn comes_from(event: &Event) -> f32 {
         ((event.from.x - event.to.x) as f32).atan2((event.from.z - event.to.z) as f32)
+    }
+
+    #[test]
+    fn mountain_and_prairie_strikes_find_their_ground_in_view_all_round_the_swing() {
+        for plain in [false, true] {
+            let terrain = Terrain::with_plain(1, plain);
+            let mut shower = Shower::new(7);
+            shower.scheduled = false;
+            for kind in [Kind::Mountain, Kind::Prairie] {
+                let mut found = 0;
+                // Two of the eye's swings, every 6 s: its whole reach, the beaches included.
+                for k in 0..100 {
+                    let now = f64::from(k) * 5.8;
+                    shower.events = [None; MAX_EVENTS];
+                    if !shower.spawn(kind, now, None, &terrain, 0.0) {
+                        continue;
+                    }
+                    found += 1;
+                    let event = *shower.events().next().expect("the strike");
+                    let at = eye(now, 0.0);
+                    let bearing = (event.to.x - at.x).atan2(event.to.z - at.z) as f32;
+                    let off = wrap_angle(bearing - ship::rest_azimuth(now));
+                    // In view: the frame reaches about 0.6 rad either side of the eye's rest.
+                    assert!(off.abs() <= 0.56, "{kind:?} at {now}: {off} off rest");
+                }
+                // A rare miss (no ground of its kind in view) is skipped: the shower picks again.
+                eprintln!("STRIKES {kind:?} plain {plain}: {found} of 100");
+                assert!(found >= 95, "{kind:?} plain {plain}: {found} of 100");
+            }
+        }
     }
 
     #[test]

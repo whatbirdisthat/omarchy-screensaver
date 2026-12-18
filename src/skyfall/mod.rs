@@ -150,6 +150,9 @@ pub struct Scene {
     gaze: Gaze,
     /// Playing the showcase reel: its sky opening and clear clouds.
     showcase: bool,
+    /// Where the low sun stands in the cove, on runs whose cove faces it (radians, a cove
+    /// bearing over the coastal plain); None where the cove keeps the compass.
+    facing: Option<f32>,
     /// The meteor shower, and this frame's list of what it draws.
     shower: Shower,
     draws: Vec<Draw>,
@@ -389,7 +392,7 @@ impl Scene {
     }
 
     pub fn with_mood(seed: u64, mood: &'static Mood) -> Self {
-        let mut scene = Self::plain(seed, mood);
+        let mut scene = Self::plain(seed, mood, facing(seed, mood, heavens::sun_reel_on()));
         // A development hook: `SKYFALL_SHOWCASE=1` plays the reel of what the shower can do
         // (meteors.rs), timed from the first frame, then the shower takes over.
         if heavens::showcase_on() {
@@ -398,13 +401,14 @@ impl Scene {
         scene
     }
 
-    fn plain(seed: u64, mood: &'static Mood) -> Self {
+    fn plain(seed: u64, mood: &'static Mood, facing: Option<f32>) -> Self {
         let started = Instant::now();
         let clouds = Clouds::new(seed, mood);
-        let heavens = heavens::Heavens::reference(seed);
+        let mut heavens = heavens::Heavens::reference(seed);
+        face_sun(&mut heavens, mood, facing, 0.0);
         let sun = real_sun(&heavens, mood);
         let halo = mood.halo_table();
-        let terrain = Terrain::new(seed);
+        let terrain = Terrain::with_plain(seed, facing.is_some());
         terrain.warm(0.0);
         Self {
             seed,
@@ -431,6 +435,7 @@ impl Scene {
             ship: Ship::default(),
             gaze: Gaze::default(),
             showcase: false,
+            facing,
             shower: Shower::new(seed),
             draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
@@ -443,7 +448,7 @@ impl Scene {
     /// pass the real place and time, headless runs and tests keep the fixed reference.
     pub fn set_sky(&mut self, observer: crate::celestial::Observer, start: f64) {
         self.heavens = heavens::Heavens::new(self.seed, observer, start);
-        self.heavens.update(self.time);
+        face_sun(&mut self.heavens, self.mood, self.facing, self.time);
         self.sun = real_sun(&self.heavens, self.mood);
         // Star buffers are sized by the sky's capacity, which this may change.
         self.targets.clear();
@@ -1591,8 +1596,43 @@ fn sun_spot(projector: &Projector, the_sun: &Sun) -> SunSpot {
     }
 }
 
-/// The mood's sun at the real day's bearing: where it sets, or for dawn where it rises.
-/// Where it does neither that day, the mood's own bearing.
+/// Of the dawn and gloaming runs, the share whose cove faces the low sun.
+const FACING_SHARE: f32 = 0.75;
+/// On those runs the sun stands over the coastal plain at a cove bearing in this range,
+/// degrees: just past the right-hand reach of the eye's resting swing, so the swing carries it
+/// into view now and then and out again.
+const FACING_BEARING: (f32, f32) = (80.0, 100.0);
+/// The sun reel's (`SKYFALL_SHOWCASE=sun`) bearing: the swing brings it in about 20 s in.
+const REEL_BEARING: f32 = 85.0;
+
+/// Where the low sun stands in the cove for the run with `seed`: on most dawn and gloaming
+/// runs a bearing over the coastal plain, the cove turned to put it there; otherwise None.
+/// The night has no sun to face. `reel` always faces it, at [`REEL_BEARING`].
+fn facing(seed: u64, mood: &Mood, reel: bool) -> Option<f32> {
+    if mood.name == "night" {
+        return None;
+    }
+    if reel {
+        return Some(REEL_BEARING.to_radians());
+    }
+    let mut rng = noise::Rng::new(seed ^ 0x434f_5645);
+    (rng.unit() < FACING_SHARE).then(|| rng.range(FACING_BEARING.0, FACING_BEARING.1).to_radians())
+}
+
+/// Turns the cove against the compass so the day's low sun stands at cove bearing `facing`,
+/// then brings the heavens to `time`. Where the sun neither rises nor sets, or the run does
+/// not face it, the cove keeps the compass.
+fn face_sun(heavens: &mut heavens::Heavens, mood: &Mood, facing: Option<f32>, time: f64) {
+    if let Some(target) = facing
+        && let Some(compass) = heavens.sun_azimuth(mood.name == "dawn")
+    {
+        heavens.set_cove_turn(camera::wrap_angle(compass - target));
+    }
+    heavens.update(time);
+}
+
+/// The mood's sun at the real day's bearing, in the cove's frame: where it sets, or for dawn
+/// where it rises. Where it does neither that day, the mood's own bearing.
 fn real_sun(heavens: &heavens::Heavens, mood: &Mood) -> Sun {
     Sun {
         azimuth: heavens
@@ -3759,6 +3799,106 @@ mod tests {
         // Without the reel, no clearing.
         let plain = Scene::with_mood(1, &NIGHT);
         assert_eq!(plain.cover_shift(1.0), 0.0);
+    }
+
+    #[test]
+    fn most_dawn_and_gloaming_coves_face_the_low_sun_wherever_and_whenever() {
+        // Three runs in four, at a bearing over the coastal plain; never at night.
+        for mood in [&mood::DAWN, &mood::GLOAMING] {
+            let facing_runs = (0..400u64)
+                .filter_map(|seed| facing(seed, mood, false))
+                .inspect(|&b| {
+                    let d = b.to_degrees();
+                    assert!((FACING_BEARING.0..=FACING_BEARING.1).contains(&d), "{d}");
+                })
+                .count();
+            assert!((270..=330).contains(&facing_runs), "{facing_runs}");
+        }
+        assert!((0..400u64).all(|seed| facing(seed, &NIGHT, false).is_none()));
+        assert!((0..50u64).all(|seed| facing(seed, &NIGHT, true).is_none()));
+        // Sydney and Melbourne (the live place), through the year: the turned cove puts
+        // the setting or rising sun at the run's bearing; a free run keeps the compass.
+        let places = [
+            crate::celestial::Observer {
+                latitude: -33.87,
+                longitude: 151.21,
+            },
+            crate::celestial::Observer {
+                latitude: -37.81,
+                longitude: 144.96,
+            },
+        ];
+        for observer in places {
+            for date in [
+                "2026-12-18T13:00:00Z",
+                "2027-03-20T13:00:00Z",
+                "2027-06-21T13:00:00Z",
+            ] {
+                let start = crate::celestial::time::parse_iso8601(date).expect("valid");
+                for mood in [&mood::DAWN, &mood::GLOAMING] {
+                    let target = 88f32.to_radians();
+                    let mut heavens = heavens::Heavens::new(1, observer, start);
+                    face_sun(&mut heavens, mood, Some(target), 0.0);
+                    let sun = real_sun(&heavens, mood).azimuth;
+                    assert!(
+                        camera::wrap_angle(sun - target).abs() < 1e-4,
+                        "{date} {sun}"
+                    );
+                    let mut free = heavens::Heavens::new(1, observer, start);
+                    face_sun(&mut free, mood, None, 0.0);
+                    assert_eq!(free.cove_turn(), 0.0);
+                }
+            }
+        }
+    }
+
+    /// The share of `secs` the sun's disc is on a 1920 x 1080 frame, stepping `scene` at 30 Hz,
+    /// and when it first is.
+    fn sun_on_screen(scene: &mut Scene, secs: f64) -> (f64, Option<f64>) {
+        let sun = scene.sun();
+        let (mut shown, mut samples, mut first) = (0, 0, None);
+        for k in 0..(secs * 30.0) as usize {
+            scene.step(1.0 / 30.0);
+            if k % 6 != 0 {
+                continue;
+            }
+            samples += 1;
+            let p = Projector::new(&scene.view(), 1920, 1080);
+            let r = p.focal * sun.radius.tan();
+            if p.project(sun.azimuth, sun.elevation.tan())
+                .is_some_and(|(x, y)| x > -r && x < 1920.0 + r && y > -r && y < 1080.0 + r)
+            {
+                shown += 1;
+                first = first.or(Some(scene.time));
+            }
+        }
+        (f64::from(shown) / f64::from(samples), first)
+    }
+
+    #[test]
+    fn the_eyes_own_swing_brings_the_low_sun_into_view_now_and_then() {
+        // A facing cove: the sun drifts in and out, a good share of the time but not always.
+        let seed = (1..)
+            .find(|&s| facing(s, &mood::GLOAMING, false).is_some())
+            .unwrap();
+        let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+        let (share, _) = sun_on_screen(&mut scene, 600.0);
+        assert!((0.12..=0.40).contains(&share), "facing {share}");
+        // A free cove at the reference sunset (south-west): the eye rests on the land, away.
+        let free = (1..)
+            .find(|&s| facing(s, &mood::GLOAMING, false).is_none())
+            .unwrap();
+        let mut scene = Scene::with_mood(free, &mood::GLOAMING);
+        let (share, _) = sun_on_screen(&mut scene, 300.0);
+        assert!(share < 0.05, "free {share}");
+        // The sun reel: out of view at first, in on the swing within half a minute.
+        let mut reel = Scene::plain(1, &mood::GLOAMING, facing(1, &mood::GLOAMING, true));
+        let (share, first) = sun_on_screen(&mut reel, 120.0);
+        let first = first.expect("the sun comes into view");
+        assert!(
+            (5.0..30.0).contains(&first) && share > 0.3,
+            "{first} {share}"
+        );
     }
 
     #[test]

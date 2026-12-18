@@ -206,6 +206,9 @@ const MOUNTAINS_IN: (f32, f32) = (700.0, 1600.0);
 const MOUNTAINS_OUT: (f32, f32) = (4300.0, 5400.0);
 const PRAIRIE: (f32, f32) = (3800.0, 5000.0);
 const FOOTHILL: f32 = 180.0;
+/// Across a coastal plain: the share of the land's relief taken away (the mountains), and of
+/// the foothills and the prairie's rise.
+const PLAIN_DROP: (f32, f32) = (0.95, 0.85);
 
 /// How far light wraps past a slope's edge-on angle to the sun, as a share of a right angle's
 /// cosine: flanks turned towards a low sun catch it even when they face away a little.
@@ -601,6 +604,8 @@ pub struct Terrain {
     sine: Vec<f32>,
     /// `SKYFALL_CREST_ONLY=1`: sub-pixel top edges only on cells touching a crest.
     crest_only: bool,
+    /// Whether the land behind the eastern beaches lies low ([`world::plain_share`]).
+    plain: bool,
 }
 
 const SINE: usize = 1024;
@@ -618,6 +623,12 @@ fn time_phase(time: f32, speed: f32) -> f32 {
 
 impl Terrain {
     pub fn new(seed: u64) -> Self {
+        Self::with_plain(seed, false)
+    }
+
+    /// The land for the run with `seed`, with a low coastal plain behind the eastern beaches
+    /// when `plain`.
+    pub fn with_plain(seed: u64, plain: bool) -> Self {
         let levels = (0..LEVELS)
             .map(|l| RwLock::new(LevelData::new(SPACING * (1u64 << l) as f64, HALVES[l])))
             .collect();
@@ -628,6 +639,7 @@ impl Terrain {
             shore: Perlin::new(seed ^ 0x5348_4f52),
             relief: Relief::new(seed),
             crest_only: std::env::var_os("SKYFALL_CREST_ONLY").is_some_and(|v| v == "1"),
+            plain,
             sine: (0..=SINE)
                 .map(|i| (i as f32 / SINE as f32 * std::f32::consts::TAU).sin())
                 .collect(),
@@ -788,7 +800,13 @@ impl Terrain {
             * (1.0 - smoothstep(800.0, 2200.0, inland))
             * (0.85 + 0.3 * shore);
         let mut height = (beach * (1.0 - cliff) + face).max(0.5);
-        let relief = coast.relief;
+        // Across a coastal plain the hills and mountains fall away to low, rolling ground.
+        let low = if self.plain {
+            world::plain_share(world::azimuth(x, z))
+        } else {
+            0.0
+        };
+        let relief = coast.relief * (1.0 - PLAIN_DROP.0 * low);
         // Behind a beach the hills start a little way back, over the sand and the dunes.
         let back = BEACH_WIDTH * (1.0 - cliff);
         let foothills = smoothstep(FOOTHILLS_IN.0 + back, FOOTHILLS_IN.1 + back, inland)
@@ -799,8 +817,9 @@ impl Terrain {
         if foothills > 0.0 || prairie > 0.0 {
             let (px, pz) = at(1500.0);
             let rolling = self.rolling.fbm2(px + 91.0, pz - 37.0, 3, 2.0, 0.5);
-            height += foothills * FOOTHILL * (0.5 + 0.5 * relief) * (0.5 + rolling).max(0.0)
-                + prairie * (25.0 + 20.0 * rolling);
+            height += (1.0 - PLAIN_DROP.1 * low)
+                * (foothills * FOOTHILL * (0.5 + 0.5 * relief) * (0.5 + rolling).max(0.0)
+                    + prairie * (25.0 + 20.0 * rolling));
         }
         if mountains > 0.0 {
             let (rx, rz) = at(700.0);
@@ -1875,6 +1894,52 @@ mod tests {
             terrain.prepare(l, f);
         }
         terrain
+    }
+
+    /// The highest the ground stands, as an elevation (radians) from the bridge at the cove's
+    /// centre, along world bearing `degrees`, out to 30 km.
+    fn skyline(terrain: &Terrain, degrees: f32) -> f32 {
+        let (s, c) = degrees.to_radians().sin_cos();
+        let mut best = -1.0f32;
+        let mut d = 20.0f32;
+        while d < 30_000.0 {
+            let [h, _] = terrain.ground_at(f64::from(s * d), f64::from(c * d) - 50.0);
+            best = best.max((h - CAMERA_HEIGHT).atan2(d));
+            d *= 1.01;
+        }
+        best
+    }
+
+    #[test]
+    fn a_cove_facing_the_low_sun_has_a_low_plain_behind_its_beaches() {
+        let sun = super::super::mood::GLOAMING.sun;
+        let gloaming_sun = (sun.elevation - sun.radius).to_degrees();
+        let mut higher = 0;
+        for seed in 1..=6 {
+            let (plain, hills) = (Terrain::with_plain(seed, true), Terrain::new(seed));
+            // Across the plain the land lies under the gloaming sun's lower limb.
+            for bearing in [76.0, 90.0, 104.0, 110.0] {
+                let top = skyline(&plain, bearing).to_degrees();
+                assert!(top < gloaming_sun, "seed {seed} at {bearing}: {top}");
+                higher += usize::from(skyline(&hills, bearing).to_degrees() > gloaming_sun);
+            }
+            // Land there still, with its sand and cover, not open sea.
+            let (s, c) = 90f64.to_radians().sin_cos();
+            assert!(plain.ground_at(s * 2500.0, c * 2500.0)[1] > 0.99);
+            // Elsewhere the land is the same to the bit.
+            for (bearing, d) in [
+                (0.0f64, 3000.0),
+                (30.0, 6000.0),
+                (300.0, 2000.0),
+                (140.0, 900.0),
+            ] {
+                let (s, c) = bearing.to_radians().sin_cos();
+                let (x, z) = (s * d, c * d);
+                assert_eq!(plain.ground_at(x, z), hills.ground_at(x, z), "{bearing}");
+            }
+        }
+        // Without the plain, the hills behind the beaches mostly hide that low a sun.
+        assert!(higher >= 12, "{higher}");
     }
 
     #[test]
