@@ -6,11 +6,13 @@
 pub mod camera;
 pub mod clock;
 pub mod config;
+pub mod flora;
 pub mod json;
 pub mod render;
 pub mod scene;
 pub mod sky;
 pub mod weather;
+pub mod wind;
 
 use std::{
     path::PathBuf,
@@ -29,9 +31,11 @@ use crate::{
 };
 use camera::Drift;
 use config::{Config, Flags, Station};
+use flora::Flora;
 use render::{Buffers, Skyline, View};
 use scene::{Ground, Wall};
 use weather::{Forced, Observation, Reading, Refresher, Source, Weather};
+use wind::Wind;
 
 pub const NAME: &str = "walled-garden";
 
@@ -52,6 +56,7 @@ pub struct Garden {
     drift: Drift,
     skyline: Skyline,
     wall: Wall,
+    flora: Flora,
     contours: Vec<[[f32; 3]; 2]>,
     buffers: Buffers,
     /// The instant the garden starts at, Unix seconds. Headless, or with `GARDEN_TIME`, the
@@ -161,6 +166,7 @@ impl Garden {
         let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
         let skyline = Skyline::new(&ground, &drift);
         let wall = Wall::new(seed, &ground, &drift);
+        let flora = Flora::new(seed, &ground, &drift, &wall);
         let contours = scene::contours(&ground, CONTOUR_RADIUS);
         let real = system_time();
         let forced = sky::forced_time_from_env();
@@ -179,6 +185,7 @@ impl Garden {
             drift,
             skyline,
             wall,
+            flora,
             contours,
             buffers: Buffers::new(),
             start,
@@ -310,7 +317,11 @@ impl Garden {
         mark(Stage::TerrainFills, &mut sample);
         render::sky(&mut self.buffers, &view, &light);
         mark(Stage::Gradient, &mut sample);
-        render::stones(&mut self.buffers, &view, &light, &self.wall);
+        render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
+        render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
+        let wind = Wind::new(&self.weather.current, self.time);
+        flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
+        self.flora.prepare(&view, &light, &wind);
         mark(Stage::Objects, &mut sample);
         self.buffers.fb.upscale_into(canvas, width, height, 1);
         mark(Stage::Compose, &mut sample);
@@ -321,7 +332,7 @@ impl Garden {
             &view,
             &light,
             &self.contours,
-            &self.wall,
+            (&self.wall, &self.flora.rocks, self.flora.segments()),
         );
         mark(Stage::TerrainLines, &mut sample);
         if let Some(clock) = &self.config.clock {

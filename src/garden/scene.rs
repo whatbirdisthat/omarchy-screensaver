@@ -314,7 +314,7 @@ impl Stone {
     ];
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         centre: [f32; 3],
         along: f32,
         length: f32,
@@ -517,7 +517,7 @@ impl Wall {
 const CLEARANCE: f32 = 0.6;
 
 /// The camera's loop as points every 10 cm.
-fn path_points(drift: &Drift) -> Vec<[f32; 2]> {
+pub(super) fn path_points(drift: &Drift) -> Vec<[f32; 2]> {
     let n = (drift.length() / 0.1).ceil() as usize;
     (0..n)
         .map(|k| {
@@ -527,7 +527,7 @@ fn path_points(drift: &Drift) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn clear_of(path: &[[f32; 2]], stone: &Stone) -> bool {
+pub(super) fn clear_of(path: &[[f32; 2]], stone: &Stone) -> bool {
     let foot = &stone.corners[..4];
     path.iter().all(|p| {
         foot.iter()
