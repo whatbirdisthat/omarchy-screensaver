@@ -12,10 +12,50 @@ use ttfx::{
 };
 
 use crate::{
+    garden::{self, Garden},
     options::Options,
-    skyfall::{self, Scene},
+    skyfall::{self, Scene, profile::Profile},
     vt::{self, Cell},
 };
+
+/// A scene that draws its own pixels, as the overlay and headless runs need it.
+pub trait PixelScene {
+    /// Draws the current frame over all of `canvas`: `width` x `height` little-endian
+    /// ARGB8888 pixels with no row padding, at the output's buffer `scale`.
+    fn render(&mut self, canvas: &mut [u8], width: i32, height: i32, scale: i32) -> Result<()>;
+    /// How long making the scene took.
+    fn precompute_time(&self) -> std::time::Duration;
+    /// Per-stage timings, when `SKYFALL_PROFILE` was set.
+    fn profile(&self) -> Option<&Profile>;
+}
+
+impl PixelScene for Scene {
+    fn render(&mut self, canvas: &mut [u8], width: i32, height: i32, scale: i32) -> Result<()> {
+        Scene::render(self, canvas, width, height, scale)
+    }
+
+    fn precompute_time(&self) -> std::time::Duration {
+        Scene::precompute_time(self)
+    }
+
+    fn profile(&self) -> Option<&Profile> {
+        Scene::profile(self)
+    }
+}
+
+impl PixelScene for Garden {
+    fn render(&mut self, canvas: &mut [u8], width: i32, height: i32, scale: i32) -> Result<()> {
+        Garden::render(self, canvas, width, height, scale)
+    }
+
+    fn precompute_time(&self) -> std::time::Duration {
+        Garden::precompute_time(self)
+    }
+
+    fn profile(&self) -> Option<&Profile> {
+        Garden::profile(self)
+    }
+}
 
 struct RunningEffect {
     ctx: EngineCtx,
@@ -27,12 +67,14 @@ struct RunningEffect {
 enum Running {
     Text(Box<RunningEffect>),
     Scene(Box<Scene>),
+    Garden(Box<Garden>),
 }
 
 /// Which animation `pick_effect` chose.
 enum Pick {
     Text(String, Box<ttfx::effects::EffectCommand>),
     Scene,
+    Garden,
 }
 
 pub struct Animation {
@@ -88,10 +130,21 @@ impl Animation {
     /// Advances the simulation while deferring VT parsing until presentation.
     /// A scene steps by one tick of [`FRAME_RATE`].
     pub fn advance_deferred(&mut self) -> Result<()> {
-        if let Running::Scene(scene) = &mut self.running {
-            scene.step(1.0 / f64::from(FRAME_RATE));
-            let pinned = self.options.effect.as_deref() == Some(skyfall::NAME);
-            if pinned || scene.time() < SCENE_SECONDS {
+        let dt = 1.0 / f64::from(FRAME_RATE);
+        let scene_time = match &mut self.running {
+            Running::Scene(scene) => {
+                scene.step(dt);
+                Some(scene.time())
+            }
+            Running::Garden(garden) => {
+                garden.step(dt);
+                Some(garden.time())
+            }
+            Running::Text(_) => None,
+        };
+        if let Some(time) = scene_time {
+            let pinned = self.options.effect.as_deref() == Some(self.effect_name());
+            if pinned || time < SCENE_SECONDS {
                 return Ok(());
             }
             // A scene the rotation picked ends like a text effect does, and the rotation picks again.
@@ -131,18 +184,28 @@ impl Animation {
                 .effect
                 .next_frame(&mut running.ctx)
                 .ok_or_else(|| anyhow!("ttfx effect '{}' produced no frame", running.name)),
-            Running::Scene(_) => Ok(String::new()),
+            Running::Scene(_) | Running::Garden(_) => Ok(String::new()),
         }
     }
 
+    /// Whether the animation draws its own pixels: skyfall or walled-garden.
     pub fn is_scene(&self) -> bool {
-        matches!(self.running, Running::Scene(_))
+        !matches!(self.running, Running::Text(_))
     }
 
-    /// The scene, when the animation is one.
+    /// The skyfall scene, when the animation is one.
     pub fn scene_mut(&mut self) -> Option<&mut Scene> {
         match &mut self.running {
             Running::Scene(scene) => Some(scene),
+            Running::Garden(_) | Running::Text(_) => None,
+        }
+    }
+
+    /// The scene that draws its own pixels, when the animation is one.
+    pub fn pixels_mut(&mut self) -> Option<&mut dyn PixelScene> {
+        match &mut self.running {
+            Running::Scene(scene) => Some(scene.as_mut()),
+            Running::Garden(garden) => Some(garden.as_mut()),
             Running::Text(_) => None,
         }
     }
@@ -163,6 +226,7 @@ impl Animation {
         match &self.running {
             Running::Text(running) => &running.name,
             Running::Scene(_) => skyfall::NAME,
+            Running::Garden(_) => garden::NAME,
         }
     }
 }
@@ -191,6 +255,7 @@ fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running
             }
             Running::Scene(Box::new(scene))
         }
+        Pick::Garden => Running::Garden(Box::new(Garden::new(options))),
         Pick::Text(name, command) => Running::Text(Box::new(build_effect(
             input, options, cols, rows, rng, name, *command,
         )?)),
@@ -222,7 +287,7 @@ pub fn effect_names() -> Vec<String> {
     Cli::command()
         .get_subcommands()
         .map(|command| command.get_name().to_owned())
-        .chain([skyfall::NAME.to_owned()])
+        .chain([skyfall::NAME.to_owned(), garden::NAME.to_owned()])
         .collect()
 }
 
@@ -260,7 +325,11 @@ fn pick_effect(
                 }
             }
             let mut names = all;
-            if !include.is_empty() {
+            if include.is_empty() {
+                // walled-garden joins the rotation at W7, when it is installed; until then
+                // only --effect or --include-effects picks it.
+                names.retain(|name| name != garden::NAME);
+            } else {
                 names.retain(|name| include.contains(name));
             }
             names.retain(|name| !exclude.contains(name));
@@ -278,6 +347,9 @@ fn pick_effect(
     };
     if name == skyfall::NAME {
         return Ok(Pick::Scene);
+    }
+    if name == garden::NAME {
+        return Ok(Pick::Garden);
     }
     let command = effect_by_name(&name).with_context(|| format!("selecting effect '{name}'"))?;
     Ok(Pick::Text(name, Box::new(command)))
@@ -363,6 +435,59 @@ mod tests {
         let scene = animation.scene_mut().unwrap();
         assert_eq!(scene.seed(), 3);
         assert!((scene.time() - 1.0).abs() < 1e-9, "{}", scene.time());
+    }
+
+    #[test]
+    fn walled_garden_is_pinned_or_included_but_not_yet_in_the_rotation() {
+        let names = effect_names();
+        assert_eq!(names.iter().filter(|n| *n == "walled-garden").count(), 1);
+        assert!(matches!(
+            picks(Some("walled-garden"), &[], &[]),
+            Ok(Pick::Garden)
+        ));
+        assert!(matches!(
+            picks(None, &["walled-garden"], &[]),
+            Ok(Pick::Garden)
+        ));
+        // Many random picks never land on it; the same picks with it included do.
+        let mut rng = Rng::seeded(9);
+        let mut picked = (0, 0);
+        for _ in 0..2000 {
+            if matches!(pick_effect(None, &[], &[], &mut rng), Ok(Pick::Garden)) {
+                picked.0 += 1;
+            }
+            let both = ["walled-garden".to_owned(), "print".to_owned()];
+            if matches!(pick_effect(None, &both, &[], &mut rng), Ok(Pick::Garden)) {
+                picked.1 += 1;
+            }
+        }
+        assert_eq!(picked.0, 0);
+        assert!(picked.1 > 500, "{picked:?}");
+    }
+
+    #[test]
+    fn a_pinned_garden_steps_and_draws_pixels() {
+        let options = Options {
+            effect: Some("walled-garden".into()),
+            seed: Some(3),
+            headless: true,
+            ..Options::default()
+        };
+        let mut animation = Animation::new("x".into(), options, 10, 5).unwrap();
+        assert!(animation.is_scene());
+        assert!(animation.scene_mut().is_none());
+        assert_eq!(animation.effect_name(), "walled-garden");
+        for _ in 0..(95 * FRAME_RATE) {
+            animation.advance_deferred().unwrap();
+        }
+        assert_eq!(animation.effect_name(), "walled-garden");
+        let mut canvas = vec![0u8; 8 * 4 * 4];
+        animation
+            .pixels_mut()
+            .unwrap()
+            .render(&mut canvas, 8, 4, 1)
+            .unwrap();
+        assert!(canvas.chunks_exact(4).all(|p| p[3] == 0xff));
     }
 
     fn scene_time_after(options: Options, seconds: f64) -> f64 {

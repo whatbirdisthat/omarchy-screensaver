@@ -177,6 +177,117 @@ fn an_unknown_mood_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--mood"));
 }
 
+/// A fresh, empty HOME under the temp dir, for walled-garden runs that must not touch the real one.
+fn scratch_home(name: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("garden-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".config/omarchy")).unwrap();
+    home
+}
+
+#[test]
+fn weather_prints_the_settings_and_a_fresh_cache_without_fetching() {
+    let home = scratch_home("cache");
+    std::fs::write(
+        home.join(".config/omarchy/shell.json"),
+        r#"{"screensaver": {"walled_garden": {"station": "Viewbank", "clock": "off"}}}"#,
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::create_dir_all(home.join(".cache/walled-garden")).unwrap();
+    std::fs::write(
+        home.join(".cache/walled-garden/weather.txt"),
+        format!(
+            "fetched={now}\nstation=95874\ncloud_station=94870\nlat=-37.7408\nlon=145.0972\nheight=66.1\nair_temperature=21.2\ncloud_oktas=3\n"
+        ),
+    )
+    .unwrap();
+    // No curl on the PATH: a fetch would fail, and the output would say so.
+    let output = binary()
+        .arg("--weather")
+        .env("HOME", &home)
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("station        Viewbank (WMO 95874)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("cloud_station  Moorabbin Airport (WMO 94870)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("clock          off"), "{stdout}");
+    assert!(
+        stdout.contains("not needed: the cache is fresh"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("air_temperature  21.2 °C"), "{stdout}");
+    assert!(stdout.contains("dew_point        missing"), "{stdout}");
+    assert!(stdout.contains("cloud_oktas      3.0"), "{stdout}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn weather_without_a_cache_or_network_is_made_up_and_the_same_for_a_seed() {
+    let home = scratch_home("offline");
+    let run = || {
+        binary()
+            .args(["--weather", "--seed", "7", "--station", "atlantis"])
+            .env("HOME", &home)
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap()
+    };
+    let (first, second) = (run(), run());
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("--station \"atlantis\" is not one of"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("making up plausible weather"), "{stderr}");
+    assert!(
+        stdout.contains("station        Ferny Creek (WMO 94872)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("source         made up"), "{stdout}");
+    assert_eq!(first.stdout, second.stdout);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn headless_walled_garden_renders_dim() {
+    let home = scratch_home("render");
+    let output = binary()
+        .args([
+            "--headless",
+            "--effect",
+            "walled-garden",
+            "--size",
+            "160x90",
+            "--frames",
+            "3",
+            "--seed",
+            "2",
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("effect=walled-garden"), "{stdout}");
+    let mean = stat(&stdout, "mean_luma");
+    assert!((2.0..8.0).contains(&mean), "{stdout}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_bad_location_is_a_usage_error() {
     for bad in ["91,0", "-33.9", "north,east"] {
