@@ -332,7 +332,8 @@ impl Garden {
             self.threads,
         );
         mark(Stage::TerrainFills, &mut sample);
-        if self.clouds.on {
+        self.clouds.set(self.weather.current.oktas, &light);
+        if self.clouds.showing() {
             let half = (self.buffers.fb.width, self.buffers.fb.height);
             self.clouds.draw(
                 &view,
@@ -344,7 +345,7 @@ impl Garden {
             );
         }
         mark(Stage::Clouds, &mut sample);
-        let clouds = self.clouds.on.then_some(&self.clouds);
+        let clouds = self.clouds.showing().then_some(&self.clouds);
         render::sky(&mut self.buffers, &view, &light, clouds, self.threads);
         mark(Stage::Gradient, &mut sample);
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
