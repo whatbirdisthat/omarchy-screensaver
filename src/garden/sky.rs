@@ -9,6 +9,7 @@ use crate::celestial::{
     sun::sun,
     time::{julian_day, local_sidereal},
 };
+use crate::skyfall::palette::cap_luma;
 
 /// Where the sun is, seen from (`lat`, `lon`) degrees at `unix` seconds UTC.
 pub fn sun_position(unix: f64, lat: f64, lon: f64) -> Horizontal {
@@ -86,6 +87,8 @@ pub struct Light {
 pub const CLEAR_HAZE: f32 = 420.0;
 /// In the thickest fog, over this many.
 const THICK_FOG: f32 = 22.0;
+/// Fog fills the frame, so it is no brighter than this, as luma, however bright the sky.
+const FOG_CEILING: f32 = 0.24;
 
 impl Light {
     /// This light in `fog` (0 to 1): the sky and the distance go to a grey lit by it, the near
@@ -100,13 +103,16 @@ impl Light {
         let y = 0.299 * sky[0] + 0.587 * sky[1] + 0.114 * sky[2];
         let grey = mix(sky, [y * 0.97, y, y * 1.02], 0.75);
         let veil = fog.powf(0.6);
+        // In the clear the sky keeps its own ceiling; toward thick fog the fog's comes in.
+        let ceiling = FOG_CEILING + (1.0 - FOG_CEILING) * (1.0 - veil) * (1.0 - veil);
+        let veiled = |c: [f32; 3]| cap_luma(mix(c, grey, veil), ceiling);
         Self {
-            zenith: mix(self.zenith, grey, veil),
-            horizon: mix(self.horizon, grey, veil),
+            zenith: veiled(self.zenith),
+            horizon: veiled(self.horizon),
             glow: self.glow.map(|c| c * (1.0 - veil)),
             line: self.line.map(|c| c * (1.0 - 0.5 * veil)),
             fog,
-            haze_colour: mix(self.horizon, grey, veil),
+            haze_colour: veiled(self.horizon),
             haze: CLEAR_HAZE * (THICK_FOG / CLEAR_HAZE).powf(fog),
             haze_most: 0.85 + 0.15 * fog,
             ..self
