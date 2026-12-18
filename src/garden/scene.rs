@@ -20,8 +20,17 @@ const FAR_GRID: usize = 304;
 const FAR_CELL: f32 = 8.2;
 const FAR_HALF: f32 = FAR_GRID as f32 * FAR_CELL / 2.0;
 
-/// The bush's canopy above the ground, at its full height.
-const CANOPY: f32 = 12.0;
+/// The understorey's top above the ground, at its full height.
+const CANOPY: f32 = 9.0;
+/// The far ash forest's crowns join into a canopy from here out to there, metres.
+const ASH_CANOPY_FROM: f32 = 260.0;
+const ASH_CANOPY_FULL: f32 = 460.0;
+/// The ridge: how far it rises above the clearing, and how far off.
+const RIDGE: f32 = 150.0;
+const RIDGE_REACH: f32 = 700.0;
+/// The clearing's half-length along the contour and half-width across the slope, metres.
+pub const CLEARING_ALONG: f32 = 40.0;
+pub const CLEARING_ACROSS: f32 = 27.0;
 
 pub struct Ground {
     noise: Perlin,
@@ -107,12 +116,31 @@ impl Ground {
         (i as f32 * CELL - HALF, j as f32 * CELL - HALF)
     }
 
-    /// The clearing's radius on bearing `angle` (radians from east, anticlockwise).
+    /// Along the slope's contour: a unit vector (east, north), level across the hill.
+    pub fn contour(&self) -> [f32; 2] {
+        [self.downhill[1], -self.downhill[0]]
+    }
+
+    /// The contour's bearing, radians from east, anticlockwise.
+    pub fn contour_bearing(&self) -> f32 {
+        let c = self.contour();
+        c[1].atan2(c[0])
+    }
+
+    /// The clearing's radius on bearing `angle` (radians from east, anticlockwise): an
+    /// ellipse long along the contour and short across the slope, its edge wobbling.
     pub fn edge(&self, angle: f32) -> f32 {
-        let [a, b, c] = self.edge_phase;
-        44.0 + 3.5 * (2.0 * angle + a).sin()
-            + 2.5 * (3.0 * angle + b).sin()
-            + 1.5 * (5.0 * angle + c).sin()
+        let [p, q, r] = self.edge_phase;
+        let (s, c) = angle.sin_cos();
+        let contour = self.contour();
+        let along = c * contour[0] + s * contour[1];
+        let across = c * self.downhill[0] + s * self.downhill[1];
+        let ellipse =
+            1.0 / ((along / CLEARING_ALONG).powi(2) + (across / CLEARING_ACROSS).powi(2)).sqrt();
+        ellipse
+            + 2.0 * (2.0 * angle + p).sin()
+            + 1.5 * (3.0 * angle + q).sin()
+            + 1.0 * (5.0 * angle + r).sin()
     }
 
     /// How much bush stands at (x, z): none in the clearing, all beyond its ragged edge.
@@ -122,19 +150,31 @@ impl Ground {
         smoothstep(edge - 3.0, edge + 7.0, r)
     }
 
-    /// The bare land's height: a hillside rising away from `downhill`, with rolls and lumps.
+    /// The bare land's height: a hillside rising away from `downhill` to a rounded ridge,
+    /// broad smooth spurs and gullies across it, and small lumps only near the clearing.
     pub fn land(&self, x: f32, z: f32) -> f32 {
         let along = -(x * self.downhill[0] + z * self.downhill[1]);
-        let rise = 0.13 * along + 0.00012 * along * along.abs();
-        rise + 7.0 * self.noise.fbm2(x / 90.0, z / 90.0, 3, 2.0, 0.5)
-            + 0.5 * self.noise.fbm2(x / 9.0 + 40.0, z / 9.0, 2, 2.0, 0.5)
+        // About a fifth in the clearing, levelling off to a ridge some 150 m up and falling
+        // away below: the Dandenongs' soft, forested skylines, not peaks.
+        let rise = RIDGE * (along / RIDGE_REACH).tanh();
+        let spurs = 40.0 * self.noise.fbm2(x / 420.0, z / 420.0, 2, 2.0, 0.4);
+        let rolls = 4.0 * self.noise.fbm2(x / 70.0 + 13.0, z / 70.0, 2, 2.0, 0.45);
+        let near = 1.0 - smoothstep(60.0, 140.0, x.hypot(z));
+        let lumps = 0.4 * near * self.noise.fbm2(x / 9.0 + 40.0, z / 9.0, 2, 2.0, 0.5);
+        rise + spurs + rolls + lumps
     }
 
     fn canopy(&self, x: f32, z: f32, bush: f32) -> f32 {
-        // Crowns of a few metres on a rolling canopy, ragged where it meets the clearing.
-        let rolls = self.canopy_noise.fbm2(x / 30.0, z / 30.0, 2, 2.0, 0.5);
-        let crowns = self.canopy_noise.noise2(x / 4.5 + 31.0, z / 4.5 - 17.0);
-        bush * bush * (CANOPY + 6.0 * rolls + 3.5 * crowns)
+        // The understorey (tree ferns, wattle, musk) as a smooth rolling mass; the mountain
+        // ash near enough to draw stand above it one by one. Further off, where they are
+        // not drawn, their crowns join into an even, high canopy.
+        let rolls = self.canopy_noise.fbm2(x / 35.0, z / 35.0, 2, 2.0, 0.5);
+        let understorey = CANOPY + 3.0 * rolls;
+        let crowns = self
+            .canopy_noise
+            .fbm2(x / 140.0 - 7.0, z / 140.0, 2, 2.0, 0.45);
+        let ash = smoothstep(ASH_CANOPY_FROM, ASH_CANOPY_FULL, x.hypot(z)) * (48.0 + 10.0 * crowns);
+        bush * bush * understorey.max(ash)
     }
 
     /// The surface the camera sees at (x, z): land, and the bush's canopy above it. Bilinear
@@ -331,20 +371,23 @@ pub struct Wall {
     pub line: Vec<[f32; 2]>,
 }
 
-/// The wall's line: across the clearing, gently bowed.
-fn wall_line(rng: &mut Rng) -> Vec<[f32; 2]> {
-    let turn = rng.range(0.0, TAU);
-    let bow = rng.range(3.0, 7.0);
+/// The wall's line: along the slope's contour, as dry-stone walls run, gently bowed, and
+/// `offset` metres up or down the slope from the clearing's middle.
+fn wall_line(rng: &mut Rng, turn: f32, offset: f32) -> Vec<[f32; 2]> {
+    let bow = rng.range(0.8, 1.8) * if rng.unit() < 0.5 { -1.0 } else { 1.0 };
     let (s, c) = turn.sin_cos();
     (0..=120)
         .map(|k| {
             let t = k as f32 / 120.0;
-            let along = -33.0 + 66.0 * t;
-            let off = bow * (PI * t).sin() + 0.6 * (TAU * 3.0 * t).sin();
+            let along = -WALL_REACH + 2.0 * WALL_REACH * t;
+            let off = offset + bow * (PI * t).sin() + 0.4 * (TAU * 3.0 * t).sin();
             [along * c - off * s, along * s + off * c]
         })
         .collect()
 }
+
+/// How far the wall runs either way along the contour, metres: nearly the clearing's length.
+const WALL_REACH: f32 = CLEARING_ALONG - 5.0;
 
 /// Distances along `line` (metres) where the camera's loop crosses it.
 fn crossings(line: &[[f32; 2]], drift: &Drift) -> Vec<f32> {
@@ -389,7 +432,10 @@ pub const PASSAGE: f32 = 1.6;
 impl Wall {
     pub fn new(seed: u64, ground: &Ground, drift: &Drift) -> Self {
         let mut rng = Rng::new(seed ^ 0xbb67_ae85);
-        let line = wall_line(&mut rng);
+        // Beside the camera's loop, so the drift runs along it between two crossings.
+        let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+        let offset = side * rng.range(0.55, 0.8) * drift.across() as f32;
+        let line = wall_line(&mut rng, ground.contour_bearing(), offset);
         let passages = crossings(&line, drift);
         let path = path_points(drift);
         let noise = Perlin::new(rng.next_u64());
@@ -415,7 +461,7 @@ impl Wall {
             let (x, z) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f);
             let bearing = (b[0] - a[0]).atan2(b[1] - a[1]);
             // How much wall stands here: 0..3 courses, ragged; nothing near a passage.
-            let standing = 1.25 + 2.3 * noise.fbm2(mid / 6.0, 3.3, 3, 2.0, 0.5);
+            let standing = 1.8 + 2.4 * noise.fbm2(mid / 6.0, 3.3, 3, 2.0, 0.5);
             let near_passage = passages.iter().any(|&p| (p - mid).abs() < PASSAGE);
             let courses = if near_passage {
                 0
@@ -579,9 +625,97 @@ mod tests {
 
     fn scene(seed: u64) -> (Ground, Drift, Wall) {
         let ground = Ground::new(seed);
-        let drift = Drift::new(seed);
+        let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
         let wall = Wall::new(seed, &ground, &drift);
         (ground, drift, wall)
+    }
+
+    /// The skyline seen from the clearing's middle at eye height: the highest elevation angle
+    /// of the surface on each bearing, degrees, every half degree.
+    fn skyline_from_the_middle(ground: &Ground) -> Vec<f32> {
+        let eye = ground.land(0.0, 0.0) + 1.6;
+        (0..720)
+            .map(|k| {
+                let a = (k as f32 * 0.5).to_radians();
+                let mut highest = f32::MIN;
+                let mut r = 45.0;
+                while r < 1150.0 {
+                    let h = ground.surface(r * a.cos(), r * a.sin());
+                    highest = highest.max(((h - eye) / r).atan().to_degrees());
+                    r += 4.0;
+                }
+                highest
+            })
+            .collect()
+    }
+
+    /// The largest bend in a skyline: the second difference over 2 degrees of bearing.
+    fn sharpest_bend(skyline: &[f32]) -> f32 {
+        let n = skyline.len();
+        (0..n)
+            .map(|k| (skyline[(k + 4) % n] - 2.0 * skyline[k] + skyline[(k + n - 4) % n]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// The fraction of the loop within `metres` of the wall's line.
+    fn near_the_wall(drift: &Drift, wall: &Wall, metres: f32) -> f32 {
+        let samples = 400;
+        let near = (0..samples)
+            .filter(|&k| {
+                let p = drift.at_parameter(k as f64 / samples as f64);
+                let (x, z) = (p[0] as f32, p[1] as f32);
+                wall.line
+                    .iter()
+                    .any(|q| (q[0] - x).hypot(q[1] - z) < metres)
+            })
+            .count();
+        near as f32 / samples as f32
+    }
+
+    /// How steep the clearing is: the mean slope of the bare land inside its edge.
+    fn clearing_slope(ground: &Ground) -> f32 {
+        let (mut sum, mut n) = (0.0, 0);
+        for j in -20..=20 {
+            for i in -20..=20 {
+                let (x, z) = (i as f32 * 1.5, j as f32 * 1.5);
+                if ground.bush_at(x, z) > 0.0 {
+                    continue;
+                }
+                let dx = ground.land(x + 0.5, z) - ground.land(x - 0.5, z);
+                let dz = ground.land(x, z + 0.5) - ground.land(x, z - 0.5);
+                sum += dx.hypot(dz);
+                n += 1;
+            }
+        }
+        sum / n as f32
+    }
+
+    #[test]
+    fn the_skyline_is_soft_and_rounded() {
+        // Measured: at most 0.69 degrees of bend over 2 degrees of bearing (seeds 0-5); W2's
+        // jagged crowns gave 2.5 or more.
+        for seed in 0..6 {
+            let skyline = skyline_from_the_middle(&Ground::new(seed));
+            let bend = sharpest_bend(&skyline);
+            assert!(bend < 1.5, "seed {seed}: a bend of {bend} degrees");
+            let top = skyline.iter().copied().fold(f32::MIN, f32::max);
+            assert!(top < 30.0, "seed {seed}: the skyline reaches {top} degrees");
+        }
+    }
+
+    #[test]
+    fn the_clearing_slopes_and_the_drift_runs_beside_the_wall() {
+        for seed in 0..6 {
+            let (ground, drift, wall) = scene(seed);
+            // A hillside, not a valley floor: measured 0.16-0.32.
+            let slope = clearing_slope(&ground);
+            assert!((0.12..0.4).contains(&slope), "seed {seed}: slope {slope}");
+            // Within a few metres of the wall for a good stretch: measured 21-40 % within 4 m.
+            let near = near_the_wall(&drift, &wall, 4.0);
+            assert!(near > 0.15, "seed {seed}: {near} of the loop near the wall");
+            // And through it, by two gaps.
+            assert_eq!(crossings(&wall.line, &drift).len(), 2, "seed {seed}");
+        }
     }
 
     #[test]
