@@ -43,8 +43,7 @@ use wayland_client::{
 };
 
 use crate::{
-    engine::PixelScene,
-    engine::{Animation, FRAME_RATE},
+    engine::{Animation, FRAME_RATE, PixelScene},
     options::Options,
     pacing::Pacer,
     raster::{Damage, Rasterizer},
