@@ -1780,8 +1780,54 @@ mod tests {
             }
             out
         };
+        let buffers = |scene: &Scene| {
+            let t = scene
+                .targets
+                .iter()
+                .max_by_key(|t| t.frames)
+                .expect("a target");
+            (
+                t.terrain_colour.clone(),
+                t.terrain_depth.clone(),
+                t.fb.width,
+                t.quarter.clone(),
+                t.fb.pixels.clone(),
+                t.quarter_size.0,
+            )
+        };
         let even = frame(false, &mut scene);
+        let (even_colour, even_depth, fb_width, even_quarter, even_half, qw) = buffers(&scene);
         let skewed = frame(true, &mut scene);
+        let (skewed_colour, skewed_depth, _, skewed_quarter, skewed_half, _) = buffers(&scene);
+        let quarter_rows: Vec<usize> = (0..even_quarter.len() / qw)
+            .filter(|&y| even_quarter[y * qw..(y + 1) * qw] != skewed_quarter[y * qw..(y + 1) * qw])
+            .collect();
+        let half_rows: Vec<usize> = (0..even_half.len() / fb_width)
+            .filter(|&y| {
+                even_half[y * fb_width..(y + 1) * fb_width]
+                    != skewed_half[y * fb_width..(y + 1) * fb_width]
+            })
+            .collect();
+        eprintln!("BANDCUT rolled {rolled} quarter rows {quarter_rows:?}, half rows {half_rows:?}");
+        let mut rows: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, ((a, b), (c, d))) in even_colour
+            .iter()
+            .zip(&skewed_colour)
+            .zip(even_depth.iter().zip(&skewed_depth))
+            .enumerate()
+        {
+            if a != b || c != d {
+                let y = i / fb_width;
+                match rows.last_mut() {
+                    Some(r) if r.0 == y => {
+                        r.1 += usize::from(a != b);
+                        r.2 += usize::from(c != d);
+                    }
+                    _ => rows.push((y, usize::from(a != b), usize::from(c != d))),
+                }
+            }
+        }
+        eprintln!("BANDCUT rolled {rolled} terrain rows (half row, colour, depth): {rows:?}");
         let mut diffs = Vec::new();
         for (i, (a, b)) in even.chunks(4).zip(skewed.chunks(4)).enumerate() {
             let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
@@ -1790,6 +1836,110 @@ mod tests {
             }
         }
         diffs
+    }
+
+    #[test]
+    #[ignore]
+    fn repeat_probe() {
+        let (width, height) = (1920usize, 1080usize);
+        for threads in [1usize, 4] {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(threads);
+            scene.shower.scheduled = false;
+            scene.roll_on = false;
+            for _ in 0..(20 * 120) {
+                scene.step(1.0 / 120.0);
+            }
+            let mut canvas = vec![0u8; width * height * 4];
+            let mut last: Option<Vec<[f32; 4]>> = None;
+            for f in 0..8 {
+                scene
+                    .render(&mut canvas, width as i32, height as i32, 1)
+                    .unwrap();
+                let t = scene.targets.iter().max_by_key(|t| t.frames).unwrap();
+                let qw = t.quarter_size.0;
+                let q = t.quarter.clone();
+                if let Some(prev) = &last {
+                    let rows: Vec<usize> = (0..q.len() / qw)
+                        .filter(|&y| q[y * qw..(y + 1) * qw] != prev[y * qw..(y + 1) * qw])
+                        .collect();
+                    let horizon = t.frames;
+                    if let Some(&y) = rows.first() {
+                        let x = (0..qw)
+                            .find(|&x| q[y * qw + x] != prev[y * qw + x])
+                            .unwrap();
+                        let n = (0..qw)
+                            .filter(|&x| q[y * qw + x] != prev[y * qw + x])
+                            .count();
+                        eprintln!(
+                            "REPEAT row {y}: {n} px differ, first x {x}: {:?} -> {:?}",
+                            prev[y * qw + x],
+                            q[y * qw + x]
+                        );
+                    }
+                    eprintln!(
+                        "REPEAT threads {threads} frame {f} (target frame {horizon}): quarter rows changed {:?}",
+                        &rows[..rows.len().min(12)]
+                    );
+                }
+                last = Some(q);
+            }
+        }
+    }
+
+    /// `cargo test --release --lib cut_sweep_probe -- --ignored --nocapture`: band cuts forced
+    /// at random on a four-thread frame, against one thread: which canvas rows differ.
+    #[test]
+    #[ignore]
+    fn cut_sweep_probe() {
+        let (width, height) = (960usize, 540usize);
+        let rolled = std::env::var_os("SWEEP_ROLL").is_some();
+        let run = |threads: usize, pattern: Option<u64>| {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(threads);
+            scene.roll_on = rolled;
+            scene.shower.scheduled = false;
+            let mut canvas = vec![0u8; width * height * 4];
+            for tick in 0..521 {
+                scene.step(1.0 / 120.0);
+                if tick >= 480 {
+                    if let Some(seed) = pattern {
+                        let mut rng = crate::skyfall::noise::Rng::new(seed * 1000 + tick as u64);
+                        for c in scene.level_cost.iter_mut() {
+                            *c = rng.range(0.0, 1.0e6);
+                        }
+                        for t in &mut scene.targets {
+                            for c in t.row_cost.iter_mut().chain(t.turn_cost.iter_mut()) {
+                                *c = if rng.unit() < 0.01 {
+                                    1.0e6
+                                } else {
+                                    rng.range(0.001, 1.0)
+                                };
+                            }
+                        }
+                    }
+                    scene
+                        .render(&mut canvas, width as i32, height as i32, 1)
+                        .unwrap();
+                }
+            }
+            canvas
+        };
+        let one = run(1, None);
+        for pattern in 0..24u64 {
+            let four = run(4, Some(pattern));
+            let rows: Vec<usize> = (0..height)
+                .filter(|&y| {
+                    one[y * width * 4..(y + 1) * width * 4]
+                        != four[y * width * 4..(y + 1) * width * 4]
+                })
+                .collect();
+            eprintln!(
+                "SWEEP rolled {rolled} pattern {pattern}: {} rows differ {:?}",
+                rows.len(),
+                &rows[..rows.len().min(10)]
+            );
+        }
     }
 
     /// The same 1080p gloaming moment rendered by fresh scenes, every tick as headless does:

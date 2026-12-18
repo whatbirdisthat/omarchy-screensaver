@@ -171,6 +171,18 @@ const DECK_CELL: f32 = 6.0;
 const DECK_ROWS: f32 = 1.6;
 const DECK_PATCH_BETA: f32 = 3.6;
 const DECK_PATCHES: (f32, f32) = (-0.2, 0.9);
+/// The deck's empty-block table: blocks of this many texels, each holding the largest value
+/// within this many blocks of it (a bilinear lookup at mip level 3 reaches 12 texels from
+/// its point, under two blocks), used up to this mip level.
+const DECK_BLOCK: usize = 8;
+const DECK_DILATE: i64 = 2;
+const DECK_SKIP_LOD: f32 = 3.0;
+const DECK_BLOCKS: usize = FIELD / DECK_BLOCK;
+/// The deck is looked up at every other quarter column (up to mip level `DECK_SKIP_LOD`,
+/// and rows up to `DECK_HALF_MOST` lookups wide, a 5K frame's quarter width): its cells span
+/// several quarter pixels, and odd columns take their neighbours' mean. With the empty-block
+/// table it took the deck from 2.3 to 1.3 ms a frame on one thread (development box).
+const DECK_HALF_MOST: usize = 720;
 /// The spectral slope of each field, by `Layer::field`: the cirrus has the most fine detail.
 const BETA: [f32; 3] = [2.4, 2.8, 3.0];
 
@@ -357,6 +369,10 @@ pub struct Clouds {
     lit: Vec<[f32; 3]>,
     /// Whether this run has the cirrocumulus deck.
     pub deck: bool,
+    /// The deck field's largest value round each `DECK_BLOCK`-texel block, over every block
+    /// within `DECK_DILATE` of it: where it is under the deck's cover threshold, a lookup at mip
+    /// level `DECK_SKIP_LOD` or finer can find no cloud, and the deck is skipped there.
+    deck_max: Vec<f32>,
 }
 
 /// A meteor lighting the clouds as it passes through them: where it is, in kilometres from the
@@ -535,6 +551,7 @@ impl Clouds {
             .map(|(&c, &p)| smoothstep(DECK_PATCHES.0, DECK_PATCHES.1, p) * (0.55 + 0.45 * c))
             .collect();
         textures.push(Texture::new(&field, FIELD));
+        let deck_max = deck_blocks(&textures[LAYERS[DECK].field].levels[0]);
         let ramp = |stops: &[(f32, u32)]| {
             (0..RAMP_LUT)
                 .map(|i| gradient(stops, i as f32 / (RAMP_LUT - 1) as f32))
@@ -547,12 +564,20 @@ impl Clouds {
             dark: ramp(mood.cloud_dark),
             lit: ramp(mood.cloud_lit),
             deck,
+            deck_max,
         }
     }
 
     /// Whether the run with `seed` has the cirrocumulus deck: two in five do.
     pub fn has_deck(seed: u64) -> bool {
         Rng::new(seed ^ DECK_SEED).unit() < DECK_CHANCE
+    }
+
+    /// Whether the deck's field can reach no cover round field point (u, v), from the
+    /// empty-block table: for lookups at mip level `DECK_SKIP_LOD` or finer.
+    fn deck_empty(&self, u: f32, v: f32, cover_low: f32) -> bool {
+        let block = |t: f32| (fast_floor(t) >> 3).rem_euclid(DECK_BLOCKS as i32) as usize;
+        self.deck_max[block(v) * DECK_BLOCKS + block(u)] < cover_low - 1e-4
     }
 
     /// The layers this run draws, bit i for `LAYERS[i]`.
@@ -641,6 +666,7 @@ impl Clouds {
                 layer,
                 k,
                 mip: self.textures[layer.field].mip(footprint.max(1.0).log2()),
+                lod: footprint.max(1.0).log2(),
                 drift,
                 cover_low: layer.threshold - layer.softness,
                 cover_inv: 0.5 / layer.softness,
@@ -665,6 +691,27 @@ impl Clouds {
                     );
                     nearby[i] += 1;
                 }
+            }
+        }
+        // The deck's lookups at even columns: odd columns take their neighbours' mean.
+        let deck = &rows[DECK];
+        let deck_half = frame.layers & (1 << DECK) != 0
+            && deck.lod <= DECK_SKIP_LOD
+            && row.len() / 2 + 2 <= DECK_HALF_MOST;
+        let mut deck_looks = [[0.0f32; 3]; DECK_HALF_MOST];
+        if deck_half {
+            let none = [deck.cover_low - 1.0, 0.0, 0.0];
+            for (k, look) in deck_looks.iter_mut().take(row.len() / 2 + 2).enumerate() {
+                let dx = ((2 * k) as f32 + 0.5 - p.cx) * inv_focal;
+                let (cx, cz) = (deck.k * dx, deck.k * forward);
+                let wx = cx * cos_yaw + cz * sin_yaw;
+                let wz = cz * cos_yaw - cx * sin_yaw;
+                let [u, v] = field_point(&self.warp, deck.layer, &deck.drift, wx, wz);
+                *look = if self.deck_empty(u, v, deck.cover_low) {
+                    none
+                } else {
+                    deck.mip.sample(u, v)
+                };
             }
         }
         for (x, out) in row.iter_mut().enumerate() {
@@ -693,8 +740,24 @@ impl Clouds {
                 let (cx, cz) = (row_layer.k * dx, row_layer.k * forward);
                 let wx = cx * cos_yaw + cz * sin_yaw;
                 let wz = cz * cos_yaw - cx * sin_yaw;
-                let [u, v] = field_point(&self.warp, layer, &row_layer.drift, wx, wz);
-                let [value, gx, gy] = row_layer.mip.sample(u, v);
+                let [value, gx, gy] = if index == DECK && deck_half {
+                    let (a, b) = (deck_looks[x >> 1], deck_looks[(x >> 1) + 1]);
+                    if x & 1 == 0 {
+                        a
+                    } else {
+                        std::array::from_fn(|i| 0.5 * (a[i] + b[i]))
+                    }
+                } else {
+                    let [u, v] = field_point(&self.warp, layer, &row_layer.drift, wx, wz);
+                    // Where the deck's field can reach no cover, there is nothing to look up.
+                    if index == DECK
+                        && row_layer.lod <= DECK_SKIP_LOD
+                        && self.deck_empty(u, v, row_layer.cover_low)
+                    {
+                        continue;
+                    }
+                    row_layer.mip.sample(u, v)
+                };
                 let cover = unit_smooth((value - row_layer.cover_low) * row_layer.cover_inv);
                 if cover <= 0.0 {
                     continue;
@@ -895,6 +958,8 @@ struct RowLayer<'a> {
     /// Plane distance per unit of ray: the point under a ray is `k * (dx, forward)`.
     k: f32,
     mip: Mip<'a>,
+    /// The mip level the row samples at, before clamping.
+    lod: f32,
     drift: Drift,
     cover_low: f32,
     cover_inv: f32,
@@ -916,6 +981,36 @@ fn field_point(warp: &[[f32; 2]], layer: &Layer, drift: &Drift, wx: f32, wz: f32
         wx * layer.scale + drift.wind[0] + push[0] * layer.warp_push,
         wz * layer.scale + drift.wind[1] + push[1] * layer.warp_push,
     ]
+}
+
+/// The deck's empty-block table from its level-0 field: see `Clouds::deck_max`.
+fn deck_blocks(level: &Level) -> Vec<f32> {
+    let n = DECK_BLOCKS as i64;
+    let block_max: Vec<f32> = (0..DECK_BLOCKS * DECK_BLOCKS)
+        .map(|b| {
+            let (bx, by) = (b % DECK_BLOCKS, b / DECK_BLOCKS);
+            let mut most = f32::MIN;
+            for y in by * DECK_BLOCK..(by + 1) * DECK_BLOCK {
+                for x in bx * DECK_BLOCK..(bx + 1) * DECK_BLOCK {
+                    most = most.max(f32::from(level.texels[y * FIELD + x][0]) / TEXEL_SCALE);
+                }
+            }
+            most
+        })
+        .collect();
+    (0..n * n)
+        .map(|b| {
+            let (bx, by) = (b % n, b / n);
+            let mut most = f32::MIN;
+            for dy in -DECK_DILATE..=DECK_DILATE {
+                for dx in -DECK_DILATE..=DECK_DILATE {
+                    let (x, y) = ((bx + dx).rem_euclid(n), (by + dy).rem_euclid(n));
+                    most = most.max(block_max[(y * n + x) as usize]);
+                }
+            }
+            most
+        })
+        .collect()
 }
 
 /// A smoothstep whose argument is already scaled so the ramp runs over 0..1.
@@ -1350,6 +1445,28 @@ mod tests {
                 let skipped = y + HORIZON_REDRAW < sky && rows == quarter && y % 4 != 1;
                 assert_eq!(untouched, skipped, "{rows:?} threads={threads} row {y}");
             }
+        }
+    }
+
+    /// `cargo test --release --lib deck_empty_probe -- --ignored --nocapture`: the share of the
+    /// deck field the empty-block table rules out, by seed.
+    #[test]
+    #[ignore]
+    fn deck_empty_probe() {
+        for seed in [1u64, 2, 3, 37] {
+            let clouds = Clouds::new(seed, &crate::skyfall::mood::GLOAMING);
+            let low = LAYERS[DECK].threshold - LAYERS[DECK].softness;
+            let empty = clouds.deck_max.iter().filter(|&&m| m < low - 1e-4).count();
+            let raw = clouds.textures[LAYERS[DECK].field].levels[0]
+                .texels
+                .iter()
+                .filter(|t| f32::from(t[0]) / TEXEL_SCALE < low)
+                .count();
+            eprintln!(
+                "DECKEMPTY seed {seed}: table {:.2} empty, texels {:.2} under cover",
+                empty as f32 / clouds.deck_max.len() as f32,
+                raw as f32 / (FIELD * FIELD) as f32
+            );
         }
     }
 

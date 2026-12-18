@@ -227,7 +227,17 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
 - Per-vertex work every frame adds up: classifying the land's cover per visible vertex
   doubled the vertex stage (+0.4 ms). The ship moves slowly, so the cover is worked out once
   as ground enters the store (startup 37 to 107 ms), and the vertex stage is as before.
-- The deck costs about 0.3 ms a frame (development box) in the runs that have it.
+- The deck costs about 0.3 ms a frame (development box) in the runs that have it, but about
+  1.45 ms on the i5-2400S: four layers' worth of texture lookups hurt more there than the
+  development box suggests. An empty-block table (exact) and lookups at every other column
+  took the deck from 2.3 to 1.3 ms on one thread.
+- Known defect, open: since 99e3bd8, `band_cuts_never_change_a_frame` fails in debug builds in
+  about one run in three (release passed 6 of 6). The failure seen: one half-resolution pixel
+  (canvas rows 373-374, columns 792-793, turned view, tick 520) a level off. Release and
+  debug sweeps forcing random band cuts and level orders every frame (`cut_sweep_probe`)
+  never reproduce it; 2c43cc6, 13e3f57 and 804cc41 passed 4 of 4 debug runs each. The
+  first-frame clouds also differ from later interlaced ones near the horizon
+  (`repeat_probe`), an older, separate effect.
 - Faces pack into the terrain buffer at a scale chosen from the mood's brightest colour, so
   any tint that lightens land (snow) needs headroom in `face_scale`, or it clips flat.
 - Ridged mountains on a 64 m grid are steeper than real snow-holding slopes; the snow's slope
