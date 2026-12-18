@@ -1,6 +1,7 @@
 //! Three cloud layers, each a perspective plane overhead at its own altitude (a mode-7
 //! ceiling): a high thin cirrus band, mid storm clouds, and a low dark rolling band near the
-//! horizon. Their density comes from tileable FFT fields made once, morphed over time by a
+//! horizon. Some runs also have a fourth, a cirrocumulus deck: a mackerel sky of small cells in
+//! rows, in patches, between the mid clouds and the cirrus. Their density comes from tileable FFT fields made once, morphed over time by a
 //! slowly drifting domain warp, and shaded with meteor-background's dark and lit ramps.
 //!
 //! Layers are drawn at quarter resolution into premultiplied colour plus transmittance, and
@@ -9,7 +10,7 @@
 use super::{
     camera::Projector,
     fb::costed_bands,
-    fft::{Fft2, spectral_pair, stretched_pair},
+    fft::{Fft2, ring_pair, spectral_pair, stretched_pair},
     mood::Mood,
     noise::Rng,
     profile::BandClock,
@@ -85,8 +86,9 @@ pub struct Layer {
 /// arithmetic never meets infinity times zero.
 const NO_TOP: (f32, f32) = (1.0e3, 2.0e3);
 
-/// Front to back: low, mid, high. Drawing front to back lets a dense near layer hide the rest.
-pub const LAYERS: [Layer; 3] = [
+/// Low, mid and high, then the deck, which only some runs have. They are drawn front to back,
+/// in `DRAW_ORDER` (the deck below the cirrus), so a dense near layer hides the rest.
+pub const LAYERS: [Layer; 4] = [
     // Low, darker rolling band near the horizon.
     Layer {
         altitude: 0.6,
@@ -138,7 +140,37 @@ pub const LAYERS: [Layer; 3] = [
         top: NO_TOP,
         field: 0,
     },
+    // A cirrocumulus or altocumulus deck: small cells in rows along the shear, in patches.
+    Layer {
+        altitude: 4.0,
+        scale: 24.0,
+        wind: [0.5, 0.12],
+        warp_scale: 0.25,
+        warp_drift: [0.0003, -0.0002],
+        warp_push: 3.0,
+        threshold: 0.62,
+        softness: 0.2,
+        opacity: 0.6,
+        underlight: 0.8,
+        edgelight: 0.6,
+        fade: (0.03, 0.1),
+        top: NO_TOP,
+        field: 3,
+    },
 ];
+/// The order layers are drawn in, nearest first.
+const DRAW_ORDER: [usize; 4] = [0, 1, 3, 2];
+/// Which layer is the deck, and the share of runs that have one (`SKYFALL_DECK=0` or `1`
+/// decides it instead). Its cells come from a ring spectrum `DECK_CELL` texels across, rows
+/// stretched `DECK_ROWS` along the field's y, in patches from a smooth field of slope
+/// `DECK_PATCH_BETA`, cells showing from `DECK_PATCHES.0` of it to full at `DECK_PATCHES.1`.
+pub const DECK: usize = 3;
+const DECK_CHANCE: f32 = 0.4;
+const DECK_SEED: u64 = 0x4445_434b;
+const DECK_CELL: f32 = 6.0;
+const DECK_ROWS: f32 = 1.6;
+const DECK_PATCH_BETA: f32 = 3.6;
+const DECK_PATCHES: (f32, f32) = (-0.2, 0.9);
 /// The spectral slope of each field, by `Layer::field`: the cirrus has the most fine detail.
 const BETA: [f32; 3] = [2.4, 2.8, 3.0];
 
@@ -323,7 +355,27 @@ pub struct Clouds {
     streaks: Vec<[f32; 1]>,
     dark: Vec<[f32; 3]>,
     lit: Vec<[f32; 3]>,
+    /// Whether this run has the cirrocumulus deck.
+    pub deck: bool,
 }
+
+/// A meteor lighting the clouds as it passes through them: where it is, in kilometres from the
+/// eye along the world's axes (east, up, north), how bright (0 to 1) and its colour (sRGB
+/// values).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CloudLight {
+    pub at: [f32; 3],
+    pub power: f32,
+    pub colour: [f32; 3],
+}
+
+/// Lights a frame's clouds can carry.
+pub const MAX_LIGHTS: usize = 4;
+/// A light reaches a layer this far (km) above or below it, and falls off over `LIGHT_REACH`
+/// (km) along it: as the cube of `reach^2 / (reach^2 + d^2)` (the square's tail lit 38% of
+/// a view).
+const LIGHT_BAND: f32 = 1.5;
+const LIGHT_REACH: f32 = 1.2;
 
 /// What a frame's cloud pass needs besides the clouds: the view on the quarter buffer, the
 /// time, the sun's position there and its radius in quarter pixels, and the direction toward
@@ -331,7 +383,7 @@ pub struct Clouds {
 pub struct CloudFrame {
     pub projector: Projector,
     /// Each layer's drift at this time, from [`Clouds::drift`].
-    pub drift: [Drift; 3],
+    pub drift: [Drift; 4],
     pub sun: (f32, f32),
     pub sun_radius: f32,
     pub sun_heading: [f32; 2],
@@ -343,6 +395,8 @@ pub struct CloudFrame {
     /// have fallen, in streak texels, wrapped to the field.
     pub virga: f32,
     pub virga_fall: f32,
+    /// Meteors lighting the clouds.
+    pub lights: [Option<CloudLight>; MAX_LIGHTS],
 }
 
 /// Quarter rows just above the horizon that every frame redraws, interlace or not: they read
@@ -372,7 +426,10 @@ impl CloudFrame {
         let tan_el = (p.horizon - (y as f32 + 0.5)) / p.focal;
         let layers = LAYERS
             .iter()
-            .filter(|layer| tan_el > layer.fade.0 && tan_el < layer.top.1)
+            .enumerate()
+            .filter(|&(i, layer)| {
+                self.layers & (1 << i) != 0 && tan_el > layer.fade.0 && tan_el < layer.top.1
+            })
             .count();
         0.2 + layers as f32
     }
@@ -410,7 +467,7 @@ pub struct Drift {
 impl Clouds {
     /// Each layer's drift at `time`. The fields tile, so the offsets are wrapped to a tile in
     /// f64 and keep full precision however long the scene runs.
-    pub fn drift(time: f64) -> [Drift; 3] {
+    pub fn drift(time: f64) -> [Drift; 4] {
         let wrap = |rate: f32, tile: usize| (f64::from(rate) * time).rem_euclid(tile as f64) as f32;
         LAYERS.map(|layer| Drift {
             wind: layer.wind.map(|w| wrap(w, FIELD)),
@@ -452,6 +509,29 @@ impl Clouds {
         let streaks = (0..STREAK_W * STREAK_H)
             .map(|i| [streak[(i / STREAK_W) * (FIELD / STREAK_H) * FIELD + i % STREAK_W]])
             .collect();
+        // The deck, from its own generator too: a ring spectrum's cells in rows, shown where
+        // a smooth field makes patches. Made whether or not the run shows it.
+        let mut deck_rng = Rng::new(seed ^ DECK_SEED);
+        deck_rng.unit();
+        let deck = match std::env::var("SKYFALL_DECK").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => Self::has_deck(seed),
+        };
+        let (cells, _) = ring_pair(
+            &mut fft,
+            FIELD as f32 / DECK_CELL,
+            1.5,
+            DECK_ROWS,
+            &mut deck_rng,
+        );
+        let (patches, _) = spectral_pair(&mut fft, DECK_PATCH_BETA, &mut deck_rng);
+        let field: Vec<f32> = cells
+            .iter()
+            .zip(&patches)
+            .map(|(&c, &p)| smoothstep(DECK_PATCHES.0, DECK_PATCHES.1, p) * (0.55 + 0.45 * c))
+            .collect();
+        textures.push(Texture::new(&field, FIELD));
         let ramp = |stops: &[(f32, u32)]| {
             (0..RAMP_LUT)
                 .map(|i| gradient(stops, i as f32 / (RAMP_LUT - 1) as f32))
@@ -463,7 +543,18 @@ impl Clouds {
             streaks,
             dark: ramp(mood.cloud_dark),
             lit: ramp(mood.cloud_lit),
+            deck,
         }
+    }
+
+    /// Whether the run with `seed` has the cirrocumulus deck: two in five do.
+    pub fn has_deck(seed: u64) -> bool {
+        Rng::new(seed ^ DECK_SEED).unit() < DECK_CHANCE
+    }
+
+    /// The layers this run draws, bit i for `LAYERS[i]`.
+    pub fn layers(&self) -> u8 {
+        0b111 | if self.deck { 1 << DECK } else { 0 }
     }
 
     /// Draws every layer into `out`, a `width` x `height` row-major quarter-resolution buffer
@@ -537,7 +628,7 @@ impl Clouds {
         // The row's ray: (dx, up, forward) before the yaw, up and forward the same all along.
         let (up, forward) = p.row_ray(yc);
         // Everything about a layer that holds along the whole row.
-        let rows = std::array::from_fn::<_, 3, _>(|i| {
+        let rows = std::array::from_fn::<_, 4, _>(|i| {
             let layer = &LAYERS[i];
             let k = layer.altitude / up;
             // A step down the screen covers the most ground: it picks the mip level.
@@ -554,6 +645,25 @@ impl Clouds {
                 top_inv: 1.0 / (layer.top.1 - layer.top.0),
             }
         });
+        // The lights near each layer's height: where over the plane, the height between
+        // squared, and their colour times power.
+        let reach2 = LIGHT_REACH * LIGHT_REACH;
+        let mut near = [[(0.0f32, 0.0f32, 0.0f32, [0.0f32; 3]); MAX_LIGHTS]; 4];
+        let mut nearby = [0usize; 4];
+        for (i, layer) in LAYERS.iter().enumerate() {
+            for light in frame.lights.iter().flatten() {
+                let dy = light.at[1] - layer.altitude;
+                if dy.abs() < LIGHT_BAND && light.power > 0.0 {
+                    near[i][nearby[i]] = (
+                        light.at[0],
+                        light.at[2],
+                        dy * dy,
+                        light.colour.map(|c| c * light.power),
+                    );
+                    nearby[i] += 1;
+                }
+            }
+        }
         for (x, out) in row.iter_mut().enumerate() {
             let xc = x as f32 + 0.5;
             let dx = (xc - p.cx) * inv_focal;
@@ -562,7 +672,8 @@ impl Clouds {
             let sun_near = 1.0 / (1.0 + (sun_dx * sun_dx + sun_dy2) * inv_sun_r2);
             let glow = 1.0 / (1.0 + tan_el * 9.0);
             let (mut colour, mut transmit) = ([0.0f32; 3], 1.0f32);
-            for (index, row_layer) in rows.iter().enumerate() {
+            for index in DRAW_ORDER {
+                let row_layer = &rows[index];
                 if frame.layers & (1 << index) == 0 {
                     continue;
                 }
@@ -598,6 +709,16 @@ impl Clouds {
                 let weight = transmit * alpha;
                 for ((c, d), b) in colour.iter_mut().zip(dark).zip(bright) {
                     *c += weight * (d + (b - d) * lit);
+                }
+                // A meteor passing through lights the cloud round it: thin edges glow, dense
+                // cores take less, so the light flickers through the cells as it goes.
+                for &(lx, lz, dy2, shine) in &near[index][..nearby[index]] {
+                    let d2 = (wx - lx) * (wx - lx) + (wz - lz) * (wz - lz) + dy2;
+                    let g = reach2 / (reach2 + d2);
+                    let g = g * g * g * (1.2 - cover);
+                    for (c, s) in colour.iter_mut().zip(shine) {
+                        *c += weight * g * s;
+                    }
                 }
                 transmit *= 1.0 - alpha;
                 if transmit < 1.0 / 512.0 {
@@ -1087,6 +1208,7 @@ mod tests {
                         layers: 0b111,
                         virga: 0.0,
                         virga_fall: 0.0,
+                        lights: [None; MAX_LIGHTS],
                     };
                     let mut out = vec![[0.0f32; 4]; 480 * 270];
                     clouds.render(&mut out, 480, 270, &frame, 1, &BandClock::new(false));
@@ -1135,6 +1257,7 @@ mod tests {
                 layers: 0b111,
                 virga: 1.0,
                 virga_fall: 0.0,
+                lights: [None; MAX_LIGHTS],
             };
             let mut out = vec![[0.0f32; 4]; 480 * 270];
             clouds.render(&mut out, 480, 270, &frame, 1, &BandClock::new(false));
@@ -1209,6 +1332,7 @@ mod tests {
             layers: 0b111,
             virga: 1.0,
             virga_fall: 0.0,
+            lights: [None; MAX_LIGHTS],
         };
         let sentinel = [f32::NAN; 4];
         let quarter = Rows::Phase { phase: 1, of: 4 };
@@ -1222,6 +1346,138 @@ mod tests {
                 assert_eq!(untouched, skipped, "{rows:?} threads={threads} row {y}");
             }
         }
+    }
+
+    #[test]
+    fn about_two_in_five_runs_have_a_deck() {
+        let decks = (0..2000u64).filter(|&seed| Clouds::has_deck(seed)).count();
+        eprintln!("DECK {decks} of 2000 runs");
+        assert!((700..=900).contains(&decks), "{decks}");
+    }
+
+    #[test]
+    fn the_deck_comes_in_patches_of_small_cells_and_only_when_drawn() {
+        // Looking 20 degrees up at several bearings, the deck alone: it covers some of the
+        // sky, not all, in many small cells; drawn with the others it adds cover, and left out
+        // it changes nothing.
+        let clouds = Clouds::new(1, &crate::skyfall::mood::GLOAMING);
+        let (width, height) = (480usize, 270usize);
+        let (mut covered, mut sky, mut runs, mut added) = (0usize, 0usize, 0usize, 0usize);
+        for yaw in [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0] {
+            let mut view = crate::skyfall::camera::View::provisional(0.0);
+            view.yaw = yaw;
+            view.pitch = 20f32.to_radians();
+            view.roll = 0.0;
+            let frame = |layers: u8| CloudFrame {
+                projector: Projector::new(&view, width, height),
+                drift: Clouds::drift(30.0),
+                sun: (0.0, 0.0),
+                sun_radius: 1.0,
+                sun_heading: [0.3f32.sin(), 0.3f32.cos()],
+                rows: Rows::All,
+                layers,
+                virga: 0.0,
+                virga_fall: 0.0,
+                lights: [None; MAX_LIGHTS],
+            };
+            let render = |layers: u8| {
+                let mut out = vec![[0.0f32; 4]; width * height];
+                clouds.render(
+                    &mut out,
+                    width,
+                    height,
+                    &frame(layers),
+                    1,
+                    &BandClock::new(false),
+                );
+                out
+            };
+            let (alone, without, with) = (render(1 << DECK), render(0b111), render(0b1111));
+            for row in alone.chunks(width) {
+                let mut inside = false;
+                for p in row {
+                    sky += 1;
+                    let on = p[3] < 0.7;
+                    covered += usize::from(on);
+                    runs += usize::from(on && !inside);
+                    inside = on;
+                }
+            }
+            added += without
+                .iter()
+                .zip(&with)
+                .filter(|(a, b)| b[3] < a[3] - 0.05)
+                .count();
+        }
+        let share = covered as f32 / sky as f32;
+        let mean_run = covered as f32 / runs.max(1) as f32;
+        eprintln!(
+            "DECK covers {share:.3} of the view in {runs} runs, {mean_run:.1} quarter px each; adds cover to {added}"
+        );
+        assert!((0.02..0.6).contains(&share), "{share}");
+        assert!(runs >= 200 && mean_run < 25.0, "{runs} runs of {mean_run}");
+        assert!(added * 2 >= covered, "{added} of {covered}");
+    }
+
+    #[test]
+    fn a_meteor_in_a_layer_lights_the_cloud_round_it_and_nowhere_else() {
+        // Looking north, 25 degrees up: a light 2 km up, 5 km north, in the mid layer, makes
+        // the cloud near it brighter and the far side of the sky not; one far above every
+        // layer changes nothing.
+        let clouds = Clouds::new(1, &crate::skyfall::mood::GLOAMING);
+        let (width, height) = (480usize, 270usize);
+        let mut view = crate::skyfall::camera::View::provisional(0.0);
+        view.yaw = 0.0;
+        view.pitch = 25f32.to_radians();
+        view.roll = 0.0;
+        let projector = Projector::new(&view, width, height);
+        let render = |light: Option<CloudLight>| {
+            let frame = CloudFrame {
+                projector,
+                drift: Clouds::drift(30.0),
+                sun: (0.0, 0.0),
+                sun_radius: 1.0,
+                sun_heading: [0.3f32.sin(), 0.3f32.cos()],
+                rows: Rows::All,
+                layers: 0b111,
+                virga: 0.0,
+                virga_fall: 0.0,
+                lights: [light, None, None, None],
+            };
+            let mut out = vec![[0.0f32; 4]; width * height];
+            clouds.render(&mut out, width, height, &frame, 1, &BandClock::new(false));
+            out
+        };
+        let light = |up: f32| CloudLight {
+            at: [0.0, up, 5.0],
+            power: 1.0,
+            colour: [255.0, 220.0, 170.0],
+        };
+        let dark = render(None);
+        let lit = render(Some(light(2.0)));
+        let above = render(Some(light(30.0)));
+        // Where the light is on screen, and how much brighter each pixel got.
+        let (lx, ly, _) = projector.project_local(0.0, 2.0, 5.0).expect("in view");
+        let (mut near, mut far, mut changed) = (0.0f32, 0.0f32, 0usize);
+        for (i, (a, b)) in dark.iter().zip(&lit).enumerate() {
+            let gain = (b[0] + b[1] + b[2]) - (a[0] + a[1] + a[2]);
+            let (x, y) = ((i % width) as f32, (i / width) as f32);
+            let off = (x - lx).hypot(y - ly);
+            if off < 40.0 {
+                near = near.max(gain);
+            } else if off > 200.0 {
+                far = far.max(gain);
+            }
+            changed += usize::from(gain > 1.0);
+        }
+        let unchanged = dark.iter().zip(&above).all(|(a, b)| a == b);
+        eprintln!(
+            "CLOUDLIGHT near +{near:.1}, far +{far:.2}, {changed} quarter px brighter; far above changes nothing: {unchanged}"
+        );
+        assert!(near > 20.0, "{near}");
+        // Far off, under one level summed over the channels (measured 0.48).
+        assert!(far < 1.0, "{far}");
+        assert!(unchanged);
     }
 
     #[test]

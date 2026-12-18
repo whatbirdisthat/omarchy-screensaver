@@ -160,6 +160,39 @@ pub fn stretched_pair(
     (re, im)
 }
 
+/// Two independent tileable n x n fields whose power lies on a ring: amplitude
+/// exp(-(f - k0)^2 / 2 width^2), with vertical frequencies counted `stretch` times over. Cells
+/// about n / k0 texels across, in rows along x when `stretch` is over 1: a mackerel sky.
+pub fn ring_pair(
+    fft: &mut Fft2,
+    k0: f32,
+    width: f32,
+    stretch: f32,
+    rng: &mut Rng,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = fft.fft.len();
+    let mut re = vec![0.0f32; n * n];
+    let mut im = vec![0.0f32; n * n];
+    let wrapped = |k: usize| k.min(n - k) as f32;
+    for ky in 0..n {
+        for kx in 0..n {
+            let f = (wrapped(kx).powi(2) + (wrapped(ky) * stretch).powi(2)).sqrt();
+            let phase = rng.unit() * std::f32::consts::TAU;
+            if f == 0.0 {
+                continue;
+            }
+            let off = (f - k0) / width;
+            let amplitude = (-0.5 * off * off).exp();
+            re[ky * n + kx] = amplitude * phase.cos();
+            im[ky * n + kx] = amplitude * phase.sin();
+        }
+    }
+    fft.transform(&mut re, &mut im, true);
+    normalise(&mut re);
+    normalise(&mut im);
+    (re, im)
+}
+
 /// Shifts and scales `field` to zero mean and unit standard deviation.
 pub fn normalise(field: &mut [f32]) {
     if field.is_empty() {
@@ -273,6 +306,31 @@ mod tests {
         // The two halves of the pair are different fields.
         let corr = a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>() / a.len() as f32;
         assert!(corr.abs() < 0.2, "{corr}");
+    }
+
+    #[test]
+    fn a_ring_spectrum_makes_cells_of_its_size() {
+        // Along x, a field of cells 16 texels across correlates negatively at half a cell
+        // and positively again at a whole one; a 1/f field only falls away.
+        let n = 128;
+        let mut fft = Fft2::new(n);
+        let mut rng = Rng::new(9);
+        let (cells, _) = ring_pair(&mut fft, n as f32 / 16.0, 1.5, 1.0, &mut rng);
+        let (smooth, _) = spectral_pair(&mut fft, 3.0, &mut rng);
+        let lag = |field: &[f32], d: usize| {
+            (0..n * n)
+                .map(|i| field[i] * field[(i / n) * n + (i % n + d) % n])
+                .sum::<f32>()
+                / (n * n) as f32
+        };
+        let (half, whole) = (lag(&cells, 8), lag(&cells, 16));
+        eprintln!(
+            "RING lag 8 {half:.3}, lag 16 {whole:.3}; 1/f lag 8 {:.3}",
+            lag(&smooth, 8)
+        );
+        // Measured -0.36 and 0.13: the ring's width loosens the cells' period a little.
+        assert!(half < -0.2 && whole > 0.05, "{half} {whole}");
+        assert!(lag(&smooth, 8) > 0.0);
     }
 
     #[test]

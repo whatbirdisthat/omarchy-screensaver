@@ -7,6 +7,7 @@
 
 use super::{
     camera::wrap_angle,
+    clouds::{CloudLight, MAX_LIGHTS},
     mood::Mood,
     noise::Rng,
     palette::{hex, luma},
@@ -58,8 +59,9 @@ pub enum Pick {
     Bolide,
     DoubleOcean,
     Earthgrazer,
+    LowGrazer,
 }
-pub const PICKS: usize = 8;
+pub const PICKS: usize = 9;
 /// Most of the action is in front of the land round the cove: its mountains and cliffs, its
 /// water and its shore.
 const MIX: [(Pick, u32); PICKS] = [
@@ -71,6 +73,7 @@ const MIX: [(Pick, u32); PICKS] = [
     (Pick::Bolide, 8),
     (Pick::DoubleOcean, 5),
     (Pick::Earthgrazer, 6),
+    (Pick::LowGrazer, 7),
 ];
 
 impl Pick {
@@ -91,6 +94,17 @@ const GRAZER_TIME: f64 = 9.0;
 const GRAZER_REACH: f32 = 400_000.0;
 const GRAZER_HEIGHT: f32 = 100_000.0;
 const GRAZER_SWEEP: f32 = 1.2;
+/// A low grazer skims through the cloud layers' heights for `LOW_GRAZER_TIME` seconds, in
+/// from its radiant across the eye's rest bearing: its path's nearest point is `LOW_NEAR`
+/// metres out, `LOW_HEIGHT` up, and it runs `LOW_REACH` metres either side, sinking
+/// `LOW_SINK` metres over its run.
+const LOW_GRAZER_TIME: f64 = 8.0;
+const LOW_NEAR: (f32, f32) = (4000.0, 9000.0);
+const LOW_HEIGHT: (f32, f32) = (1500.0, 4500.0);
+const LOW_REACH: f32 = 25_000.0;
+const LOW_SINK: f32 = 1200.0;
+/// A meteor lights the clouds while its head is between these heights (m).
+const LIGHTS_CLOUDS: (f32, f32) = (300.0, 7000.0);
 /// Strikes in the cove land on a bearing within `COVE_SPREAD` (radians) of the eye's rest,
 /// towards the land, at least `STRIKE_NEAR` metres from the ship: an ocean strike
 /// `COVE_SHORT` metres short of the shore along it, so its rings reach the cliffs and beaches
@@ -177,6 +191,8 @@ pub enum Kind {
     Coast,
     /// A meteor skimming the upper air across the whole sky.
     Earthgrazer,
+    /// A meteor skimming low, through the clouds, lighting them as it goes.
+    LowGrazer,
 }
 
 impl Kind {
@@ -189,6 +205,7 @@ impl Kind {
             "ocean" => Self::Ocean,
             "coast" => Self::Coast,
             "earthgrazer" => Self::Earthgrazer,
+            "lowgrazer" => Self::LowGrazer,
             _ => return None,
         })
     }
@@ -208,7 +225,7 @@ impl Kind {
     /// How long after its strike an event's glow and particles last, in seconds.
     fn aftermath(self) -> f64 {
         match self {
-            Self::BurnUp | Self::Earthgrazer => 0.0,
+            Self::BurnUp | Self::Earthgrazer | Self::LowGrazer => 0.0,
             Self::Airburst => 3.0,
             Self::Mountain | Self::Prairie => 16.0,
             Self::Ocean | Self::Coast => 12.0,
@@ -223,6 +240,7 @@ impl Kind {
             Self::Mountain | Self::Prairie => 1.3,
             Self::Ocean | Self::Coast => APPROACH,
             Self::Earthgrazer => GRAZER_TIME,
+            Self::LowGrazer => LOW_GRAZER_TIME,
         }
     }
 }
@@ -723,6 +741,7 @@ impl Shower {
             Pick::Coast => one(Kind::Coast),
             Pick::Airburst => one(Kind::Airburst),
             Pick::Earthgrazer => one(Kind::Earthgrazer),
+            Pick::LowGrazer => one(Kind::LowGrazer),
             Pick::Bolide => (Kind::Mountain, Some((self.rng.range(-0.55, 0.55), 0.0))),
         };
         if !self.spawn(kind, now, place, terrain, heave) {
@@ -857,6 +876,30 @@ impl Shower {
                     struck: false,
                 }
             }
+            Kind::LowGrazer => {
+                // Through the clouds, in from its radiant, across the rest bearing ahead.
+                let near = place
+                    .map(|p| p.1)
+                    .filter(|&d| d > 0.0)
+                    .unwrap_or_else(|| rng.range(LOW_NEAR.0, LOW_NEAR.1));
+                let height = rng.range(LOW_HEIGHT.0, LOW_HEIGHT.1);
+                let closest = out(near, at.y + height);
+                let run = r[0].hypot(r[2]).max(1e-3);
+                let back = [
+                    r[0] / run * LOW_REACH,
+                    0.5 * LOW_SINK,
+                    r[2] / run * LOW_REACH,
+                ];
+                Event {
+                    kind,
+                    start: now,
+                    strike: now + LOW_GRAZER_TIME,
+                    from: closest.offset(back),
+                    to: closest.offset(back.map(|c| -c)),
+                    size: size.max(0.8),
+                    struck: false,
+                }
+            }
             Kind::Mountain | Kind::Prairie | Kind::Ocean | Kind::Coast => {
                 let target = match place {
                     // A distance of zero or less: find somewhere along this bearing.
@@ -900,7 +943,7 @@ impl Shower {
         };
         if notable && now - self.last_look >= LOOK_GAP {
             self.last_look = now;
-            let focus = if kind == Kind::Earthgrazer {
+            let focus = if matches!(kind, Kind::Earthgrazer | Kind::LowGrazer) {
                 event.from.lerp(event.to, 0.5)
             } else {
                 event.to
@@ -910,6 +953,45 @@ impl Shower {
             self.look = Some((azimuth, elevation.max(0.02), hold));
         }
         true
+    }
+
+    /// The meteors lighting the clouds at `time`, seen from `eye`: those whose heads are at
+    /// the cloud layers' heights, brightest as they burn hardest, in kilometres from the eye.
+    pub fn cloud_lights(
+        &self,
+        time: f64,
+        eye: Point,
+        colour: [f32; 3],
+    ) -> [Option<CloudLight>; MAX_LIGHTS] {
+        let mut lights = [None; MAX_LIGHTS];
+        let mut n = 0;
+        for event in self.events() {
+            if n == MAX_LIGHTS || time < event.start || time >= event.strike {
+                continue;
+            }
+            let head = event.head(time);
+            if !(LIGHTS_CLOUDS.0..LIGHTS_CLOUDS.1).contains(&head.y) {
+                continue;
+            }
+            let s = event.progress(time);
+            let burn = match event.kind {
+                Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer => {
+                    (s * std::f32::consts::PI).sin()
+                }
+                _ => 0.35 + 0.65 * s,
+            };
+            lights[n] = Some(CloudLight {
+                at: [
+                    ((head.x - eye.x) * 1e-3) as f32,
+                    (head.y - eye.y) * 1e-3,
+                    ((head.z - eye.z) * 1e-3) as f32,
+                ],
+                power: (burn * event.size).clamp(0.0, 1.0),
+                colour,
+            });
+            n += 1;
+        }
+        lights
     }
 
     /// Asks for an event of `kind` that strikes at `strike` (place: azimuth off the eye's
@@ -1055,7 +1137,7 @@ impl Shower {
         let mut rng = Rng::new(self.rng.next_u64());
         let at = event.to;
         match event.kind {
-            Kind::BurnUp | Kind::Earthgrazer => {}
+            Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer => {}
             Kind::Airburst => {
                 // Fragments rush on along the meteor's line, spreading.
                 let along = [
@@ -1258,7 +1340,9 @@ impl Shower {
                 // The streak: its head, and a trail behind.
                 let s = t / span;
                 let bright = match event.kind {
-                    Kind::BurnUp | Kind::Earthgrazer => (s * std::f32::consts::PI).sin(),
+                    Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer => {
+                        (s * std::f32::consts::PI).sin()
+                    }
                     _ => 0.35 + 0.65 * s,
                 } * event.size;
                 let tail = (s - 0.35).max(0.0);
@@ -1310,7 +1394,12 @@ impl Shower {
                 }
             }
             let after = (time - event.strike) as f32;
-            if after >= 0.0 && !matches!(event.kind, Kind::BurnUp | Kind::Earthgrazer) {
+            if after >= 0.0
+                && !matches!(
+                    event.kind,
+                    Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer
+                )
+            {
                 let Some(p) = place(event.to) else {
                     continue;
                 };
@@ -2325,6 +2414,47 @@ mod tests {
             from_south * 30 >= total && from_south * 6 <= total,
             "{from_south} of {total}"
         );
+    }
+
+    #[test]
+    fn a_low_grazer_runs_through_the_clouds_and_lights_them() {
+        let terrain = Terrain::new(1);
+        let colour = [255.0, 220.0, 170.0];
+        for (k, seed) in (1..=8u64).enumerate() {
+            let mut shower = Shower::new(seed);
+            shower.scheduled = false;
+            let now = 40.0 + k as f64 * 13.0;
+            assert!(shower.spawn(Kind::LowGrazer, now, None, &terrain, 0.0));
+            let event = *shower.events().next().expect("a grazer");
+            let at = eye(now, 0.0);
+            // Through the cloud layers' heights all the way, and in from a radiant.
+            for step in 0..=20 {
+                let head = event.head(now + LOW_GRAZER_TIME * f64::from(step) / 20.0);
+                assert!((900.0..5300.0).contains(&head.y), "{k}: {} m up", head.y);
+            }
+            let from = comes_from(&event);
+            let off_radiant = wrap_angle(from - RADIANT_AZIMUTH)
+                .abs()
+                .min(wrap_angle(from - SOUTH_AZIMUTH).abs());
+            assert!(off_radiant < RADIANT_JITTER + 0.05, "{k}: from {from}");
+            // Mid-run it lights the clouds, brightly, near where it is.
+            let mid = now + LOW_GRAZER_TIME / 2.0;
+            let lights = shower.cloud_lights(mid, at, colour);
+            let light = lights[0].expect("a light mid-run");
+            let head = event.head(mid);
+            assert!(light.power > 0.7, "{k}: {}", light.power);
+            assert!(((head.y - at.y) * 1e-3 - light.at[1]).abs() < 1e-3);
+        }
+        // A burn-up high in the sky, and an earthgrazer, never light the clouds.
+        let mut shower = Shower::new(3);
+        shower.scheduled = false;
+        assert!(shower.spawn(Kind::BurnUp, 50.0, None, &terrain, 0.0));
+        assert!(shower.spawn(Kind::Earthgrazer, 50.0, None, &terrain, 0.0));
+        for step in 0..10 {
+            let time = 50.0 + f64::from(step) * 0.08;
+            let lights = shower.cloud_lights(time, eye(time, 0.0), colour);
+            assert!(lights.iter().all(Option::is_none), "{lights:?}");
+        }
     }
 
     #[test]
