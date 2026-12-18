@@ -43,11 +43,11 @@ use wayland_client::{
 };
 
 use crate::{
+    engine::PixelScene,
     engine::{Animation, FRAME_RATE},
-    pacing::Pacer,
     options::Options,
+    pacing::Pacer,
     raster::{Damage, Rasterizer},
-    skyfall::Scene,
     vt::Cell,
 };
 
@@ -60,7 +60,7 @@ enum Frame<'a> {
         cols: i32,
         rows: i32,
     },
-    Scene(&'a mut Scene),
+    Scene(&'a mut dyn PixelScene),
 }
 
 #[derive(Clone, Copy)]
@@ -356,7 +356,7 @@ impl App {
             let frame = if animation.is_scene() {
                 Frame::Scene(
                     animation
-                        .scene_mut()
+                        .pixels_mut()
                         .expect("a scene animation has a scene"),
                 )
             } else {
@@ -499,8 +499,8 @@ fn raster_surface(
             }));
         }
     };
-    let can_update_incrementally = surface.rendered_grid == (cols, rows)
-        && surface.rendered_cells.len() == cells.len();
+    let can_update_incrementally =
+        surface.rendered_grid == (cols, rows) && surface.rendered_cells.len() == cells.len();
     let damage = if can_update_incrementally {
         rasterizer.render_delta(
             pixels,
@@ -513,15 +513,7 @@ fn raster_surface(
             surface.scale,
         )?
     } else {
-        rasterizer.render(
-            pixels,
-            width,
-            height,
-            cells,
-            cols,
-            rows,
-            surface.scale,
-        )?;
+        rasterizer.render(pixels, width, height, cells, cols, rows, surface.scale)?;
         Some(Damage {
             x: 0,
             y: 0,
