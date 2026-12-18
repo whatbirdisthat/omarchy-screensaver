@@ -1,5 +1,5 @@
-//! Steady-state walled-garden frames allocate nothing: sky, land, stones, lines and the clock,
-//! by day and by night. Its own test binary, so no other test's allocations land in the count.
+//! Steady-state walled-garden frames allocate nothing on one thread: sky, land, stones,
+//! plants, lines and the clock, by day and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -54,6 +54,8 @@ fn steady_garden_frames_allocate_nothing() {
         ..Options::default()
     };
     let mut garden = Garden::new(&options);
+    // One thread: with more, only the scoped threads' spawns allocate.
+    garden.set_threads(1);
     let size = (320, 180);
     let mut canvas = vec![0u8; 320 * 180 * 4];
     // 2026-12-18 13:00 and 03:00 AEDT.

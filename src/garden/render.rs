@@ -155,6 +155,8 @@ pub(super) const NEAR: f32 = 0.15;
 const FAR: f32 = 1200.0;
 /// Haze: the fraction of the way to the horizon's colour a thing this far off has gone.
 const HAZE: f32 = 420.0;
+/// The most threads the land march uses.
+pub const MAX_THREADS: usize = 4;
 /// Contours further than this are not drawn.
 const CONTOUR_RANGE: f32 = 75.0;
 
@@ -169,6 +171,9 @@ pub struct Buffers {
     glow_columns: Vec<f32>,
     /// Per half-resolution column, the rows above this one are left to the sky by the land.
     open: Vec<usize>,
+    /// Column-major scratch for the threaded land march: pixels and depths.
+    columns: Vec<u32>,
+    column_depth: Vec<f32>,
     size: (usize, usize),
 }
 
@@ -181,6 +186,8 @@ impl Buffers {
             glow_rows: Vec::new(),
             glow_columns: Vec::new(),
             open: Vec::new(),
+            columns: Vec::new(),
+            column_depth: Vec::new(),
             size: (0, 0),
         }
     }
@@ -197,6 +204,8 @@ impl Buffers {
         self.glow_rows = vec![0.0; h];
         self.glow_columns = vec![0.0; w];
         self.open = vec![h; w];
+        self.columns = vec![0; w * h];
+        self.column_depth = vec![f32::INFINITY; w * h];
         self.size = (width, height);
     }
 }
@@ -337,29 +346,24 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
     }
 }
 
-/// The land, marched out from the eye along each half-resolution column, nearest first: each
-/// sample fills the rows it rises above everything nearer, so nothing is drawn twice.
-pub fn land(
-    buffers: &mut Buffers,
-    view: &View,
-    light: &Light,
-    ground: &Ground,
-    skyline: Option<&Skyline>,
-) -> u32 {
-    let (w, h) = (buffers.fb.width, buffers.fb.height);
-    let clearing = [70.0f32, 80.0, 52.0].map(|c| c / 128.0);
-    let bush = [40.0f32, 58.0, 48.0].map(|c| c / 128.0);
-    let mut samples = 0u32;
-    let table = skyline.and_then(|s| Some((s, s.table(view.eye[0], view.eye[2])?.0)));
-    // Nearer than `start` nothing within NEAR_GROUND of the eye can rise above the bottom row:
-    // the march begins there rather than at the eye's feet.
-    let below = view.eye[1] - ground.highest_within(view.eye[0], view.eye[2], NEAR_GROUND);
-    let start = if below > 0.0 && h as f32 > view.horizon {
-        view.focal * below / (h as f32 - view.horizon)
-    } else {
-        0.0
-    };
-    for x in 0..w {
+/// What every column's march shares in one frame.
+struct March<'a> {
+    view: &'a View,
+    light: &'a Light,
+    ground: &'a Ground,
+    table: Option<(&'a Skyline, &'a [f32])>,
+    start: f32,
+    h: usize,
+}
+
+impl March<'_> {
+    /// Marches column `x` out from the eye, nearest first: each sample fills the rows it rises
+    /// above everything nearer, through `put(row, pixel, depth)`, so nothing is drawn twice.
+    /// Gives the lowest row left open, and the samples taken.
+    fn column(&self, x: usize, mut put: impl FnMut(usize, u32, f32)) -> (usize, u32) {
+        let (view, light, ground, h) = (self.view, self.light, self.ground, self.h);
+        let clearing = [70.0f32, 80.0, 52.0].map(|c| c / 128.0);
+        let bush = [40.0f32, 58.0, 48.0].map(|c| c / 128.0);
         let u = (x as f32 + 0.5 - view.centre_x) / view.focal;
         let dir = [
             view.forward[0] + view.right[0] * u,
@@ -369,11 +373,11 @@ pub fn land(
         // The lowest row still open: everything below it is drawn.
         let mut open = h as f32;
         // Kept within NEAR_GROUND of the eye across the ground, where `below` holds.
-        let mut z = start.min(NEAR_GROUND / stretch).max(0.4);
+        let mut z = self.start.min(NEAR_GROUND / stretch).max(0.4);
         let mut step = 0u32;
         while z < FAR && open > 0.0 {
             step += 1;
-            if let Some((skyline, table)) = table.filter(|_| step.is_multiple_of(8)) {
+            if let Some((skyline, table)) = self.table.filter(|_| step.is_multiple_of(8)) {
                 // Further samples are further off, so the highest surface beyond here
                 // shows no higher than it would here.
                 let rise = (skyline.above(table, bearing, z * stretch) - view.eye[1]).max(0.0);
@@ -401,25 +405,132 @@ pub fn land(
                     let packed: [u32; 8] =
                         std::array::from_fn(|k| dither_pixel(colour, bayer_threshold(x, k)));
                     for y in top..bottom {
-                        let i = y * w + x;
-                        buffers.fb.pixels[i] = packed[y & 7];
-                        buffers.depth[i] = z;
+                        put(y, packed[y & 7], z);
                     }
                 } else {
                     for y in top..bottom {
-                        let i = y * w + x;
-                        buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x, y));
-                        buffers.depth[i] = z;
+                        put(y, dither_pixel(colour, bayer_threshold(x, y)), z);
                     }
                 }
                 open = row.max(0.0).ceil();
             }
             z = next_sample(z);
         }
-        buffers.open[x] = (open as usize).min(h);
-        samples += step;
+        ((open as usize).min(h), step)
     }
-    samples
+}
+
+/// The land on one thread; see `land_threaded`.
+pub fn land(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    ground: &Ground,
+    skyline: Option<&Skyline>,
+) -> u32 {
+    land_threaded(buffers, view, light, ground, skyline, 1)
+}
+
+/// The land, marched out from the eye along each half-resolution column, nearest first. With
+/// more than one thread, each marches a run of columns into a column-major scratch and the
+/// frame's row bands are then filled from it, a band a thread: the same pixels either way.
+/// Spawning the scoped threads is the only allocation.
+pub fn land_threaded(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    ground: &Ground,
+    skyline: Option<&Skyline>,
+    threads: usize,
+) -> u32 {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    let table = skyline.and_then(|s| Some((s, s.table(view.eye[0], view.eye[2])?.0)));
+    // Nearer than `start` nothing within NEAR_GROUND of the eye can rise above the bottom row:
+    // the march begins there rather than at the eye's feet.
+    let below = view.eye[1] - ground.highest_within(view.eye[0], view.eye[2], NEAR_GROUND);
+    let start = if below > 0.0 && h as f32 > view.horizon {
+        view.focal * below / (h as f32 - view.horizon)
+    } else {
+        0.0
+    };
+    let march = March {
+        view,
+        light,
+        ground,
+        table,
+        start,
+        h,
+    };
+    let threads = threads.clamp(1, MAX_THREADS).min(w.max(1));
+    if threads == 1 {
+        let mut samples = 0;
+        let (pixels, depth) = (&mut buffers.fb.pixels, &mut buffers.depth);
+        for x in 0..w {
+            let (open, steps) = march.column(x, |y, pixel, z| {
+                pixels[y * w + x] = pixel;
+                depth[y * w + x] = z;
+            });
+            buffers.open[x] = open;
+            samples += steps;
+        }
+        return samples;
+    }
+    // Columns: a contiguous run of them a thread.
+    let per = w.div_ceil(threads);
+    let mut counts = [0u32; MAX_THREADS];
+    std::thread::scope(|scope| {
+        let runs = buffers
+            .columns
+            .chunks_mut(per * h)
+            .zip(buffers.column_depth.chunks_mut(per * h))
+            .zip(buffers.open.chunks_mut(per))
+            .zip(counts.iter_mut())
+            .enumerate();
+        for (k, (((pixels, depth), open), count)) in runs {
+            let march = &march;
+            scope.spawn(move || {
+                for (i, open) in open.iter_mut().enumerate() {
+                    let column = i * h;
+                    let (o, steps) = march.column(k * per + i, |y, pixel, z| {
+                        pixels[column + y] = pixel;
+                        depth[column + y] = z;
+                    });
+                    *open = o;
+                    *count += steps;
+                }
+            });
+        }
+    });
+    // Rows: a band a thread, copied from the columns in tiles that stay in the cache. Rows
+    // above a column's open row are the sky's, and left alone.
+    let band = h.div_ceil(threads);
+    let (columns, column_depth, open) = (&buffers.columns, &buffers.column_depth, &buffers.open);
+    std::thread::scope(|scope| {
+        let bands = buffers
+            .fb
+            .pixels
+            .chunks_mut(band * w)
+            .zip(buffers.depth.chunks_mut(band * w))
+            .enumerate();
+        for (k, (pixels, depth)) in bands {
+            scope.spawn(move || {
+                let first = k * band;
+                let rows = pixels.len() / w;
+                for x0 in (0..w).step_by(32) {
+                    for r in 0..rows {
+                        let y = first + r;
+                        for x in x0..(x0 + 32).min(w) {
+                            if y >= open[x] {
+                                pixels[r * w + x] = columns[x * h + y];
+                                depth[r * w + x] = column_depth[x * h + y];
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    counts.iter().sum()
 }
 
 /// Up to this many corners after clipping a face at the near plane.
@@ -690,6 +801,36 @@ pub fn lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_land_is_the_same_on_any_number_of_threads() {
+        use super::super::{camera::Drift, sky::light};
+        let ground = Ground::new(3);
+        let drift = Drift::along(3, f64::from(ground.contour_bearing()));
+        let skyline = Skyline::new(&ground, &drift);
+        let light = light(35.0, 120.0);
+        for at in [0.0, 170.0, 333.0] {
+            let pose = drift.pose(at, |x, z| ground.land(x, z));
+            let mut one = Buffers::new();
+            one.fit(322, 182);
+            let view = View::new(&pose, one.fb.width, one.fb.height);
+            let samples = land(&mut one, &view, &light, &ground, Some(&skyline));
+            for threads in 2..=4 {
+                let mut many = Buffers::new();
+                many.fit(322, 182);
+                let n = land_threaded(&mut many, &view, &light, &ground, Some(&skyline), threads);
+                assert_eq!(n, samples, "{threads} threads");
+                assert_eq!(many.open, one.open, "{threads} threads");
+                for (i, &o) in one.open.iter().enumerate() {
+                    let w = one.fb.width;
+                    for y in o..one.fb.height {
+                        assert_eq!(many.fb.pixels[y * w + i], one.fb.pixels[y * w + i]);
+                        assert_eq!(many.depth[y * w + i], one.depth[y * w + i]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_skyline_saves_samples_and_changes_no_pixel() {
