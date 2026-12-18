@@ -58,7 +58,7 @@ fn steady_garden_frames_allocate_nothing() {
     garden.set_threads(1);
     let size = (320, 180);
     let mut canvas = vec![0u8; 320 * 180 * 4];
-    // 2026-12-18 13:00 and 03:00 AEDT.
+    // 2026-12-18 13:00 and 03:00 AEDT, then a moonlit night.
     garden.pin_time(1_797_559_200.0);
     // The first frame at a size makes its buffers.
     let first = allocations(&mut garden, &mut canvas, size, 1);
@@ -73,5 +73,12 @@ fn steady_garden_frames_allocate_nothing() {
         allocations(&mut garden, &mut canvas, size, 60),
         0,
         "by night"
+    );
+    // 2027-01-22 23:30 AEDT: a full moon up, its halo and its light on the land.
+    garden.pin_time(1800621000.0);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "under a full moon"
     );
 }

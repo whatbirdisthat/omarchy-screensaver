@@ -328,9 +328,19 @@ fn headless_walled_garden_renders_dim_at_any_time_of_day() {
 
 /// Headless walled-garden luma at a local time: mean, 99.99th percentile and brightest Y', in
 /// percent.
-fn garden_luma(time: &str) -> (f64, f64, f64) {
-    let home = scratch_home(&format!("luma-{}", time.replace(':', "")));
-    let output = binary()
+fn garden_luma(date: Option<&str>, time: &str) -> (f64, f64, f64) {
+    let home = scratch_home(&format!(
+        "luma-{}-{}",
+        date.unwrap_or("today"),
+        time.replace(':', "")
+    ));
+    let mut command = binary();
+    if let Some(date) = date {
+        command.env("GARDEN_DATE", date);
+    } else {
+        command.env_remove("GARDEN_DATE");
+    }
+    let output = command
         .args([
             "--headless",
             "--effect",
@@ -343,6 +353,7 @@ fn garden_luma(time: &str) -> (f64, f64, f64) {
         .env("HOME", &home)
         .env("GARDEN_TIME", time)
         .env_remove("GARDEN_AT")
+        .env_remove("GARDEN_WEATHER")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -357,12 +368,20 @@ fn garden_luma(time: &str) -> (f64, f64, f64) {
 
 #[test]
 fn walled_garden_keeps_the_night_rule_and_caps_the_day() {
-    // Night: the night rule's mean; no stars yet, so nothing near its peaks.
-    let (mean, _, max) = garden_luma("03:00");
-    assert!((5.0..=8.0).contains(&mean), "03:00 mean {mean}");
-    assert!(max <= 35.0, "03:00 max {max}");
+    // A moonless night is darker than the night rule; a full moon high brings the land up
+    // into it. Stars and the moon stay under half luma.
+    let (moonless, _, max) = garden_luma(Some("2027-01-08"), "03:00");
+    assert!((1.5..5.0).contains(&moonless), "moonless mean {moonless}");
+    assert!(max <= 50.0, "moonless max {max}");
+    let (full, _, max) = garden_luma(Some("2027-01-23"), "00:30");
+    assert!((5.0..=8.0).contains(&full), "full moon mean {full}");
+    assert!(
+        full > moonless + 1.0,
+        "full moon {full} against moonless {moonless}"
+    );
+    assert!(max <= 50.0, "full moon max {max}");
     // Day: no brighter than skyfall's gloaming band.
-    let (mean, peak, max) = garden_luma("13:00");
+    let (mean, peak, max) = garden_luma(None, "13:00");
     assert!((12.0..=18.0).contains(&mean), "13:00 mean {mean}");
     assert!(peak <= 55.0 && max <= 55.5, "13:00 peak {peak} max {max}");
 }
