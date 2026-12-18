@@ -81,12 +81,16 @@ const MOON_LIMB_DARK: f32 = 0.2;
 /// The halo's reach in moon radii, and the sRGB value it adds at the limb at full moon.
 const MOON_HALO: f32 = 3.0;
 const MOON_GLOW: f32 = 9.0;
-/// The Milky Way's glow is worked out every this many pixels and blended between.
-const GLOW_CELL: usize = 8;
-/// After a target's first frame, each frame works out one grid row in this many.
+/// The Milky Way's glow is worked out every this many pixels and blended between: about the
+/// glow table's own half degree at 1080p.
+const GLOW_CELL: usize = 16;
+/// After a target's first frame, each frame works out one grid row in this many, and only
+/// while the sky has moved on the frame since the grid was last begun.
 const GLOW_PHASES: u64 = 4;
-/// The sRGB values the glow adds at its brightest: under 2% luma.
-const GLOW_TINT: [f32; 3] = [4.0, 4.3, 5.2];
+/// How far (px) the view or the sky may move on the frame before the grid is worked out again.
+const GLOW_STILL: f32 = 0.5;
+/// The sRGB values the glow adds at its brightest: about 4% luma, seen but faint.
+const GLOW_TINT: [f32; 3] = [10.0, 10.75, 13.0];
 /// The showcase reel's opening: the eye holds on the sky this long (s), the clouds come
 /// back between these times, and the meteor reel starts this much later than it would.
 const SKY_HOLD: f64 = 16.0;
@@ -177,6 +181,9 @@ struct Target {
     glow: Vec<f32>,
     glow_rows: Vec<f32>,
     glow_width: usize,
+    /// What the glow grid was last begun from, and how many phased frames it still needs.
+    glow_from: Option<GlowFrom>,
+    glow_due: u64,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
     /// The view's yaw and pitch at the last frame, to tell how fast the view is turning.
@@ -192,6 +199,88 @@ struct Target {
     turn_cost: Vec<f32>,
     /// Scratch for timing cloud layers alone; made on the first profiled frame.
     profile_quarter: Option<Vec<[f32; 4]>>,
+}
+
+/// What the Milky Way's glow grid depends on: the view through the projector, the sky's turn
+/// and the mood.
+#[derive(Clone, Copy, Debug)]
+struct GlowFrom {
+    yaw: f32,
+    horizon: f32,
+    cx: f32,
+    focal: f32,
+    turn: [[f32; 3]; 3],
+    mood: *const Mood,
+}
+
+impl GlowFrom {
+    fn new(projector: &Projector, turn: [[f32; 3]; 3], mood: &Mood) -> Self {
+        Self {
+            yaw: projector.yaw,
+            horizon: projector.horizon,
+            cx: projector.cx,
+            focal: projector.focal,
+            turn,
+            mood,
+        }
+    }
+
+    /// Whether the glow has moved on the frame from `other` by more than `GLOW_STILL`.
+    fn moved(&self, other: &Self) -> bool {
+        let turned = self
+            .turn
+            .iter()
+            .flatten()
+            .zip(other.turn.iter().flatten())
+            .fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
+        let yawed = camera::wrap_angle(self.yaw - other.yaw).abs();
+        !std::ptr::eq(self.mood, other.mood)
+            || self.focal != other.focal
+            || self.cx != other.cx
+            || (self.horizon - other.horizon).abs() > GLOW_STILL
+            || (yawed + turned) * self.focal > GLOW_STILL
+    }
+}
+
+/// The bucket of a frame `width` wide that a star pixel at (x, y) sorts into: its row, then its
+/// compose segment.
+fn star_bucket(width: usize) -> impl Fn(u32, u32) -> usize {
+    let segments = width.div_ceil(SEGMENT);
+    move |x, y| y as usize * segments + x as usize / SEGMENT
+}
+
+/// Adds the Milky Way's glow to `colours`, the row segment starting at column `start`, from
+/// the glow grid's rows `r0` and `r1`, `ty` of the way down: bilinear between cells.
+fn blend_glow(r0: &[f32], r1: &[f32], ty: f32, colours: &mut [[f32; 3]], start: usize) {
+    let w = r0.len();
+    // The two rows blended once for the cells this segment spans.
+    let cell = |x: usize| (((x as f32 + 0.5) / GLOW_CELL as f32) as usize).min(w - 2);
+    let (c0, c1) = (cell(start), cell(start + colours.len() - 1) + 1);
+    let mut column = [0.0f32; SEGMENT / GLOW_CELL + 3];
+    for (k, c) in (c0..=c1).enumerate() {
+        column[k] = r0[c] + (r1[c] - r0[c]) * ty;
+    }
+    if column[..=c1 - c0].iter().all(|&v| v == 0.0) {
+        return;
+    }
+    // Cell by cell: cell k spans pixels k * GLOW_CELL onward, and across it the glow
+    // steps evenly from one grid value to the next.
+    let end = start + colours.len();
+    for k in c0..c1 {
+        let (a, b) = (column[k - c0], column[k - c0 + 1]);
+        if a == 0.0 && b == 0.0 {
+            continue;
+        }
+        let (x0, x1) = ((k * GLOW_CELL).max(start), ((k + 1) * GLOW_CELL).min(end));
+        let step = (b - a) / GLOW_CELL as f32;
+        let mut v = a + step * ((x0 - k * GLOW_CELL) as f32 + 0.5);
+        for c in &mut colours[x0 - start..x1 - start] {
+            for (c, t) in c.iter_mut().zip(GLOW_TINT) {
+                *c += t * v;
+            }
+            v += step;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -631,14 +720,7 @@ impl Scene {
             time,
             mood,
         );
-        let glow_phase = (target.frames > 0).then_some((target.frames % GLOW_PHASES) as usize);
-        target.fill_glow(
-            &projector,
-            heavens.to_galactic(),
-            &self.milky,
-            mood,
-            glow_phase,
-        );
+        target.refresh_glow(&projector, heavens.to_galactic(), &self.milky, mood);
         sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = projector.scaled(2.0);
@@ -1101,10 +1183,12 @@ impl Target {
             quarter_size,
             star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR + FIGURE_PIXELS),
             star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR + FIGURE_PIXELS],
-            star_row_start: vec![0; fb.height + 1],
+            star_row_start: vec![0; fb.height * fb.width.div_ceil(SEGMENT) + 1],
             glow: vec![0.0; (fb.width / GLOW_CELL + 2) * (fb.height / GLOW_CELL + 2)],
             glow_rows: vec![0.0; fb.height / GLOW_CELL + 2],
             glow_width: fb.width / GLOW_CELL + 2,
+            glow_from: None,
+            glow_due: 0,
             row_cost: vec![1.0; fb.height],
             turn_cost: vec![1.0; height],
             frames: 0,
@@ -1175,24 +1259,57 @@ impl Target {
         if let Some(catalogue) = figures.filter(|_| mood.figures > 0.0) {
             self.collect_figures(catalogue, &layers[1], horizon, mood);
         }
-        // Counting sort by row.
+        // Counting sort by row, and within a row by compose segment, so composing a segment
+        // walks only its own stars.
+        let bucket = star_bucket(width);
+        let buckets = height * width.div_ceil(SEGMENT);
         self.star_row_start.fill(0);
         for pixel in &self.star_pixels {
-            self.star_row_start[pixel.y as usize + 1] += 1;
+            self.star_row_start[bucket(pixel.x, pixel.y) + 1] += 1;
         }
-        for y in 0..height {
-            self.star_row_start[y + 1] += self.star_row_start[y];
+        for b in 0..buckets {
+            self.star_row_start[b + 1] += self.star_row_start[b];
         }
         for pixel in &self.star_pixels {
-            let slot = &mut self.star_row_start[pixel.y as usize];
+            let slot = &mut self.star_row_start[bucket(pixel.x, pixel.y)];
             self.star_rows[*slot as usize] = *pixel;
             *slot += 1;
         }
-        // The scatter advanced each start to the next row's; shift them back.
-        for y in (1..=height).rev() {
-            self.star_row_start[y] = self.star_row_start[y - 1];
+        // The scatter advanced each start to the next bucket's; shift them back.
+        for b in (1..=buckets).rev() {
+            self.star_row_start[b] = self.star_row_start[b - 1];
         }
         self.star_row_start[0] = 0;
+    }
+
+    /// Brings the glow grid up to date for this frame: all of it on a target's first frame;
+    /// then, once the view or the sky has moved on the frame, one row in `GLOW_PHASES` a frame
+    /// until every row has been worked out again; nothing while they hold still.
+    fn refresh_glow(
+        &mut self,
+        projector: &Projector,
+        turn: [[f32; 3]; 3],
+        milky: &milkyway::MilkyWay,
+        mood: &Mood,
+    ) {
+        let now = GlowFrom::new(projector, turn, mood);
+        match self.glow_from {
+            None => {
+                self.fill_glow(projector, turn, milky, mood, None);
+                self.glow_from = Some(now);
+                return;
+            }
+            Some(from) if from.moved(&now) => {
+                self.glow_from = Some(now);
+                self.glow_due = GLOW_PHASES;
+            }
+            Some(_) => {}
+        }
+        if self.glow_due > 0 {
+            self.glow_due -= 1;
+            let phase = (self.frames % GLOW_PHASES) as usize;
+            self.fill_glow(projector, turn, milky, mood, Some(phase));
+        }
     }
 
     /// The Milky Way's glow at every `GLOW_CELL`-th pixel of the frame through `projector`,
@@ -1532,8 +1649,7 @@ impl Compose<'_> {
         }
         let ocean = terrain::sea_colour(yc, self.horizon, self.focal, 2.0, self.mood);
         let (face_scale, luma_cap) = (self.mood.face_scale(), self.mood.luma_cap);
-        let stars =
-            &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
+        let bucket = star_bucket(self.width);
         let sun_dy = yc - self.sun.y;
         let sun_row = sun_dy.abs() < self.sun.radius * sky::HALO_REACH;
         let glow_y = yc / GLOW_CELL as f32;
@@ -1547,6 +1663,9 @@ impl Compose<'_> {
         let thresholds: [f32; 8] = std::array::from_fn(|x| bayer_threshold(x, y));
         for start in (0..out.len()).step_by(SEGMENT) {
             let end = (start + SEGMENT).min(out.len());
+            let b = bucket(start as u32, y as u32);
+            let stars = &self.star_rows
+                [self.star_row_start[b] as usize..self.star_row_start[b + 1] as usize];
             // Solid terrain at either end of the segment hides the sky behind it: those pixels
             // take the ground's colour straight, and sky, stars, sun and clouds are worked out
             // only between, from a multiple of 8 so the lanes keep their dither thresholds.
@@ -1685,32 +1804,13 @@ impl Compose<'_> {
     /// the grid rows `g0` and the one below, `ty` of the way down: bilinear between cells.
     fn add_glow(&self, colours: &mut [[f32; 3]], start: usize, g0: usize, ty: f32) {
         let w = self.glow_width;
-        let (r0, r1) = (
+        blend_glow(
             &self.glow[g0 * w..(g0 + 1) * w],
             &self.glow[(g0 + 1) * w..(g0 + 2) * w],
+            ty,
+            colours,
+            start,
         );
-        // The two rows blended once for the cells this segment spans.
-        let cell = |x: usize| (((x as f32 + 0.5) / GLOW_CELL as f32) as usize).min(w - 2);
-        let (c0, c1) = (cell(start), cell(start + colours.len() - 1) + 1);
-        let mut column = [0.0f32; SEGMENT / GLOW_CELL + 3];
-        for (k, c) in (c0..=c1).enumerate() {
-            column[k] = r0[c] + (r1[c] - r0[c]) * ty;
-        }
-        if column[..=c1 - c0].iter().all(|&v| v == 0.0) {
-            return;
-        }
-        for (i, c) in colours.iter_mut().enumerate() {
-            let xf = ((start + i) as f32 + 0.5) / GLOW_CELL as f32;
-            let x0 = cell(start + i);
-            let (a, b) = (column[x0 - c0], column[x0 - c0 + 1]);
-            if a == 0.0 && b == 0.0 {
-                continue;
-            }
-            let v = a + (b - a) * (xf - x0 as f32);
-            for (c, t) in c.iter_mut().zip(GLOW_TINT) {
-                *c += t * v;
-            }
-        }
     }
 
     /// Lays the moon over `colours`, the row segment starting at column `start`, on a row `dy`
@@ -2062,7 +2162,7 @@ mod tests {
             );
         }
         // Rows sorted and complete, figures and all.
-        assert_eq!(target.star_row_start[540] as usize, pixels.len());
+        assert_eq!(target.star_row_start[540 * 4] as usize, pixels.len());
         // A mood without figures draws none, though its stars show; dawn and gloaming have none.
         let dark = Mood {
             figures: 0.0,
@@ -2151,12 +2251,112 @@ mod tests {
             .fold(0.0f32, f32::max);
         let mean = target.glow.iter().sum::<f32>() / target.glow.len() as f32;
         assert!(near > 2.0 * mean, "near Acrux {near}, mean {mean}");
-        // Faint: under 2% luma at its brightest.
+        // Seen but faint: 3 to 5% luma at its brightest.
         let luma = 0.2126 * GLOW_TINT[0] + 0.7152 * GLOW_TINT[1] + 0.0722 * GLOW_TINT[2];
-        assert!(luma / 255.0 < 0.02);
+        assert!((0.03..0.05).contains(&(luma / 255.0)), "luma {luma}");
         target.fill_glow(&projector, turn, &scene.milky, &mood::DAWN, None);
         assert!(target.glow.iter().all(|&v| v == 0.0), "a glow at dawn");
         assert!(target.glow_rows.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn the_glow_grid_is_worked_out_again_only_once_the_sky_moves_on_the_frame() {
+        let scene = Scene::new(5);
+        let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
+        let at = |yaw: f32| View {
+            yaw: (155f32 + yaw).to_radians(),
+            pitch: 25f32.to_radians(),
+            ..View::provisional(0.0)
+        };
+        let turn = scene.heavens.to_galactic();
+        let refresh = |target: &mut Target, yaw: f32, turn: [[f32; 3]; 3]| {
+            let projector = Projector::new(&at(yaw), 960, 540);
+            target.refresh_glow(&projector, turn, &scene.milky, &NIGHT);
+            target.frames += 1;
+        };
+        // The first frame works out the whole grid.
+        refresh(&mut target, 0.0, turn);
+        let full = target.glow.clone();
+        assert!(full.iter().any(|&v| v > 0.0));
+        // Held still, nothing is worked out again: a mark left in the grid stays.
+        target.glow.fill(-1.0);
+        for _ in 0..8 {
+            refresh(&mut target, 0.0, turn);
+        }
+        assert!(
+            target.glow.iter().all(|&v| v == -1.0),
+            "refilled while still"
+        );
+        // Turned a degree, the whole grid is worked out again over GLOW_PHASES frames, and
+        // only then.
+        for frame in 0..GLOW_PHASES {
+            assert!(
+                target.glow.iter().any(|&v| v == -1.0),
+                "done by frame {frame}"
+            );
+            refresh(&mut target, 1.0, turn);
+        }
+        assert!(target.glow.iter().all(|&v| v != -1.0), "rows left stale");
+        let mut still = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
+        still.fill_glow(
+            &Projector::new(&at(1.0), 960, 540),
+            turn,
+            &scene.milky,
+            &NIGHT,
+            None,
+        );
+        assert_eq!(target.glow, still.glow);
+        // The sky's own turn moves it too.
+        target.glow.fill(-1.0);
+        let mut turned = turn;
+        turned[0][0] += 0.01;
+        refresh(&mut target, 1.0, turned);
+        assert!(
+            target.glow.iter().any(|&v| v != -1.0),
+            "the sky's turn ignored"
+        );
+    }
+
+    #[test]
+    fn the_glow_blends_bilinearly_between_its_cells_in_every_segment() {
+        // Two grid rows 960 px across, some cells dark; every segment of a row, as compose
+        // cuts them (whole and trimmed to a multiple of 8 either end).
+        let w = 960 / GLOW_CELL + 2;
+        let mut rng = noise::Rng::new(3);
+        let mut row = || -> Vec<f32> {
+            (0..w)
+                .map(|i| if i % 7 < 2 { 0.0 } else { rng.unit() })
+                .collect()
+        };
+        let (r0, r1) = (row(), row());
+        let ty = 0.3;
+        for (start, end) in [
+            (0, 256),
+            (256, 512),
+            (512, 768),
+            (768, 960),
+            (40, 216),
+            (520, 528),
+        ] {
+            let mut colours = vec![[1.0f32; 3]; end - start];
+            blend_glow(&r0, &r1, ty, &mut colours, start);
+            for (i, c) in colours.iter().enumerate() {
+                // The reference: each pixel's centre between its two grid columns.
+                let xf = ((start + i) as f32 + 0.5) / GLOW_CELL as f32;
+                let x0 = xf as usize;
+                let at = |c: usize| r0[c] + (r1[c] - r0[c]) * ty;
+                let v = at(x0) + (at(x0 + 1) - at(x0)) * (xf - x0 as f32);
+                for (k, t) in GLOW_TINT.iter().enumerate() {
+                    assert!(
+                        (c[k] - (1.0 + t * v)).abs() < 1e-3,
+                        "pixel {} channel {k}: {} against {}",
+                        start + i,
+                        c[k],
+                        1.0 + t * v
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2177,12 +2377,18 @@ mod tests {
                 );
             }
             lit += target.star_pixels.len();
-            // Rows are sorted and complete.
+            // Sorted by row and, within a row, by compose segment (four across 960), and
+            // complete.
             let start = &target.star_row_start;
-            assert_eq!(start[540] as usize, target.star_pixels.len());
+            assert_eq!(start.len(), 540 * 4 + 1);
+            assert_eq!(start[540 * 4] as usize, target.star_pixels.len());
             for y in 0..540 {
-                for pixel in &target.star_rows[start[y] as usize..start[y + 1] as usize] {
-                    assert_eq!(pixel.y as usize, y);
+                for s in 0..4 {
+                    let b = y * 4 + s;
+                    for pixel in &target.star_rows[start[b] as usize..start[b + 1] as usize] {
+                        assert_eq!(pixel.y as usize, y);
+                        assert_eq!(pixel.x as usize / SEGMENT, s);
+                    }
                 }
             }
         }
