@@ -29,6 +29,8 @@ pub struct Mood {
     pub figures: f32,
     /// How strongly the moon shows against this sky, 0 to 1.
     pub moon: f32,
+    /// How strongly the Milky Way's glow shows, as stars fade down the sky.
+    pub milky_way: f32,
     /// Clouds: the dark ramp by sky position and density, the lit ramp by light.
     pub cloud_dark: &'static [(f32, u32)],
     pub cloud_lit: &'static [(f32, u32)],
@@ -90,6 +92,7 @@ pub static NIGHT: Mood = Mood {
     star_fade: (0.48, 0.74),
     figures: 1.0,
     moon: 1.0,
+    milky_way: 1.0,
     cloud_dark: &[
         (0.0, 0x030205),
         (0.45, 0x08040c),
@@ -151,6 +154,7 @@ pub static DAWN: Mood = Mood {
     star_fade: (0.0, 0.2),
     figures: 0.0,
     moon: 0.45,
+    milky_way: 0.0,
     cloud_dark: &[
         (0.0, 0x3b485b),
         (0.45, 0x4b5565),
@@ -213,6 +217,7 @@ pub static GLOAMING: Mood = Mood {
     star_fade: (0.22, 0.48),
     figures: 0.0,
     moon: 0.7,
+    milky_way: 0.0,
     cloud_dark: &[
         (0.0, 0x1a1e30),
         (0.45, 0x242638),

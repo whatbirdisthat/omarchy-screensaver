@@ -423,7 +423,8 @@ pub struct CloudFrame {
 }
 
 /// The most a layer's cover threshold moves either way.
-pub const MAX_COVER_SHIFT: f32 = 0.5;
+/// At the most negative, a clear sky.
+pub const MAX_COVER_SHIFT: f32 = 2.0;
 
 /// Quarter rows just above the horizon that every frame redraws, interlace or not: they read
 /// the same float horizon as the sky, sun and terrain drawn with them, so the pitch can't leave
@@ -1534,6 +1535,12 @@ mod tests {
         assert_eq!(opacity([2.0; 4]), opacity([MAX_COVER_SHIFT; 4]));
         assert_eq!(opacity([-2.0; 4]), opacity([-MAX_COVER_SHIFT; 4]));
         assert!(opacity([0.3, 0.0, 0.0, 0.0]) > seen[2] + 0.005);
+        // The most negative clears the sky.
+        assert!(
+            opacity([-MAX_COVER_SHIFT; 4]) < 0.002,
+            "{}",
+            opacity([-1.0; 4])
+        );
     }
 
     #[test]

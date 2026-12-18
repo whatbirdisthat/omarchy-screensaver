@@ -32,6 +32,17 @@ pub const REFERENCE: (Observer, &str) = (
     "2026-12-18T13:00:00Z",
 );
 
+/// The showcase reel's sky (`SKYFALL_SHOWCASE=1`), from the reference place: local
+/// midnight on 2027-07-12, the Milky Way's core overhead, and the moon, two-thirds lit,
+/// 48 degrees from the Cross with both 23 degrees up in the south-west: the closest the
+/// two come, dark and both well up, in the year from the reference (`moon_and_cross_probe`).
+pub const SHOWCASE_TIME: &str = "2027-07-12T14:00:00Z";
+
+/// Whether this run plays the showcase reel.
+pub fn showcase_on() -> bool {
+    std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "1")
+}
+
 /// Where and when the sky is, for a run: `SKYFALL_TIME` (an ISO 8601 UTC time) and
 /// `--location` win; otherwise live runs take the time now and the system time zone's place,
 /// and headless runs keep the [`REFERENCE`] (None), so their frames are reproducible.
@@ -43,6 +54,11 @@ pub fn sky_for(location: Option<Observer>, headless: bool) -> Option<(Observer, 
         }
         time
     });
+    // The reel keeps its own night, from the reference place unless told otherwise.
+    if showcase_on() {
+        let start = time.or_else(|| parse_iso8601(SHOWCASE_TIME));
+        return start.map(|start| (location.unwrap_or(REFERENCE.0), start));
+    }
     if headless && location.is_none() && time.is_none() {
         return None;
     }
@@ -210,6 +226,10 @@ pub struct Heavens {
     order: Box<[u32]>,
     starts: [u32; SECTORS + 1],
     since_sort: usize,
+    /// The turn from equatorial to galactic axes, and from the observer's east, north
+    /// and up to galactic axes as last worked out.
+    equatorial_galactic: [[f32; 3]; 3],
+    galactic: [[f32; 3]; 3],
 }
 
 impl Heavens {
@@ -294,6 +314,8 @@ impl Heavens {
             order: vec![0; STAR_COUNT + FAINT + PLANETS.len()].into_boxed_slice(),
             starts: [0; SECTORS + 1],
             since_sort: 0,
+            equatorial_galactic: super::milkyway::equatorial_to_galactic(),
+            galactic: [[0.0; 3]; 3],
         };
         heavens.stars = heavens
             .looks
@@ -330,6 +352,11 @@ impl Heavens {
     /// The moon, if it is up, as last worked out.
     pub fn moon(&self) -> Option<MoonSky> {
         self.moon
+    }
+
+    /// The turn from the observer's east, north and up to galactic axes, as rows.
+    pub fn to_galactic(&self) -> [[f32; 3]; 3] {
+        self.galactic
     }
 
     /// The most stars ever above the horizon at once.
@@ -390,6 +417,13 @@ impl Heavens {
             local_sidereal(jd, self.observer.longitude),
             self.observer.latitude,
         );
+        // East, north and up to galactic: the horizon's turn undone (its columns are the
+        // equatorial axes seen from here), then the galactic turn.
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|e| horizon.turn(e));
+        let m = self.equatorial_galactic;
+        self.galactic = std::array::from_fn(|r| {
+            std::array::from_fn(|c| (0..3).map(|k| m[r][k] * axes[k][c]).sum())
+        });
         for _ in 0..due {
             let i = self.cursor;
             self.cursor = (self.cursor + 1) % n;
@@ -611,6 +645,62 @@ mod tests {
         assert!(seen.iter().all(|&n| n >= 3), "planets seen up: {seen:?}");
     }
 
+    /// `cargo test --release --lib moon_and_cross_probe -- --ignored --nocapture`: dark hours
+    /// of the year from the reference when the moon and Acrux are both up and close.
+    #[test]
+    #[ignore]
+    fn moon_and_cross_probe() {
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        let acrux = (0..STAR_COUNT)
+            .find(|&i| star(i).hr == 4730)
+            .expect("in the table");
+        let observer = REFERENCE.0;
+        let mut best = Vec::new();
+        for hour in 0..24 * 365 {
+            let unix = start + f64::from(hour) * 3600.0;
+            let jd = julian_day(unix);
+            let lst = local_sidereal(jd, observer.longitude);
+            let the_sun = to_horizontal(sun(jd).place, lst, observer.latitude);
+            if the_sun.altitude > -12.0 {
+                continue;
+            }
+            let Some(m) = moon_sky(observer, unix) else {
+                continue;
+            };
+            let cross = to_horizontal(star(acrux).place, lst, observer.latitude);
+            let moon_alt = m.tan_el.atan().to_degrees();
+            if moon_alt < 12.0 || cross.altitude < 12.0 {
+                continue;
+            }
+            let v = |alt: f64, az: f64| {
+                let (a, z) = (alt.to_radians(), az.to_radians());
+                [a.cos() * z.sin(), a.cos() * z.cos(), a.sin()]
+            };
+            let p = v(f64::from(moon_alt), f64::from(m.azimuth.to_degrees()));
+            let q = v(cross.altitude, cross.azimuth);
+            let apart = (p[0] * q[0] + p[1] * q[1] + p[2] * q[2])
+                .acos()
+                .to_degrees();
+            best.push((
+                apart,
+                hour,
+                moon_alt,
+                m.azimuth.to_degrees(),
+                m.illuminated,
+                cross,
+            ));
+        }
+        best.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (apart, hour, alt, az, lit, cross) in best.iter().take(12) {
+            eprintln!(
+                "CROSS {apart:.1} apart at +{hour} h: moon {alt:.1} up at {:.1}, lit {lit:.2}; Acrux {:.1} up at {:.1}",
+                az.rem_euclid(360.0),
+                cross.altitude,
+                cross.azimuth
+            );
+        }
+    }
+
     /// `cargo test --release --lib moon_probe -- --ignored --nocapture`: where the moon
     /// stands from the reference place, evenings for a month from the reference.
     #[test]
@@ -668,6 +758,32 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 20, "only {checked} moons checked");
+    }
+
+    #[test]
+    fn the_turn_to_galactic_axes_agrees_with_the_galactic_formulae() {
+        // Each star's drawn direction, turned to galactic axes, against its J2000 place through
+        // the spherical formulae (precession since 2000 moves it about 0.3 degrees).
+        let heavens = Heavens::reference(1);
+        let turn = heavens.to_galactic();
+        let mut checked = 0;
+        for i in (0..STAR_COUNT)
+            .filter(|&i| heavens.stars[i].tan_el > 0.1)
+            .take(300)
+        {
+            let s = heavens.stars[i];
+            let el = s.tan_el.atan();
+            let d = [s.sin_az * el.cos(), s.cos_az * el.cos(), el.sin()];
+            let g = turn.map(|r| r[0] * d[0] + r[1] * d[1] + r[2] * d[2]);
+            let want = galactic(star(i).place);
+            let (l, b) = (want.l.to_radians(), want.b.to_radians());
+            let w = [b.cos() * l.cos(), b.cos() * l.sin(), b.sin()];
+            let cos = (0..3).map(|k| f64::from(g[k]) * w[k]).sum::<f64>();
+            let apart = cos.clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(apart < 0.6, "star {i}: {apart} degrees from {want:?}");
+            checked += 1;
+        }
+        assert_eq!(checked, 300);
     }
 
     #[test]

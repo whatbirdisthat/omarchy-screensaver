@@ -12,6 +12,7 @@ pub mod fb;
 pub mod fft;
 pub mod heavens;
 pub mod meteors;
+pub mod milkyway;
 pub mod mood;
 pub mod noise;
 pub mod palette;
@@ -70,15 +71,32 @@ const GLOW_CORNER: f32 = 0.28;
 /// The moon's angular radius as drawn: two and a half times the real one, as the sun is
 /// drawn large, so its phase reads.
 const MOON_RADIUS: f32 = 0.012;
-/// The sRGB values the lit moon adds at its centre: about 33% luma over the night sky,
-/// under the night's cap.
-const MOON_VALUE: [f32; 3] = [74.0, 76.0, 80.0];
+/// The sRGB values the lit moon adds at its centre: about 30% luma over the night sky, so
+/// with its halo and the Milky Way behind it, it stays under the night's 35% cap rather than
+/// flattened against it.
+const MOON_VALUE: [f32; 3] = [68.0, 70.0, 74.0];
 /// The dark side's share of the light, from the earth.
 const EARTHSHINE: f32 = 0.07;
 const MOON_LIMB_DARK: f32 = 0.2;
 /// The halo's reach in moon radii, and the sRGB value it adds at the limb at full moon.
 const MOON_HALO: f32 = 3.0;
 const MOON_GLOW: f32 = 9.0;
+/// The Milky Way's glow is worked out every this many pixels and blended between.
+const GLOW_CELL: usize = 8;
+/// After a target's first frame, each frame works out one grid row in this many.
+const GLOW_PHASES: u64 = 4;
+/// The sRGB values the glow adds at its brightest: under 2% luma.
+const GLOW_TINT: [f32; 3] = [4.0, 4.3, 5.2];
+/// The showcase reel's opening: the eye holds on the sky this long (s), the clouds come
+/// back between these times, and the meteor reel starts this much later than it would.
+const SKY_HOLD: f64 = 16.0;
+const CLEAR_UNTIL: (f32, f32) = (14.0, 24.0);
+const SKY_OPENING: f64 = 20.0;
+/// The Cross's brightest star, the reel's mark; the moon shares the frame with it when
+/// within this angle; the eye looks this far below them, so the land shows.
+const ACRUX_HR: u16 = 4730;
+const SHARE_FRAME: f32 = 1.0;
+const OPENING_DROP: f32 = 0.09;
 /// Room for the constellation figures' pixels, past the stars'.
 const FIGURE_PIXELS: usize = 1 << 15;
 /// The sRGB values a figure's line adds at full strength: about 7% luma.
@@ -105,6 +123,7 @@ pub struct Scene {
     clouds: Clouds,
     /// The real sky: the stars where they stand, and the sun's bearing.
     heavens: heavens::Heavens,
+    milky: milkyway::MilkyWay,
     /// The mood's sun at the real sunset's (or, at dawn, sunrise's) bearing.
     sun: Sun,
     halo: Vec<[f32; 3]>,
@@ -125,6 +144,8 @@ pub struct Scene {
     /// The hull's motion and where the eye looks.
     ship: Ship,
     gaze: Gaze,
+    /// Playing the showcase reel: its sky opening and clear clouds.
+    showcase: bool,
     /// The meteor shower, and this frame's list of what it draws.
     shower: Shower,
     draws: Vec<Draw>,
@@ -151,6 +172,11 @@ struct Target {
     star_pixels: Vec<StarPixel>,
     star_rows: Vec<StarPixel>,
     star_row_start: Vec<u32>,
+    /// The Milky Way's glow on a grid of every `GLOW_CELL`-th pixel, `glow_width` across,
+    /// and each grid row's most.
+    glow: Vec<f32>,
+    glow_rows: Vec<f32>,
+    glow_width: usize,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
     /// The view's yaw and pitch at the last frame, to tell how fast the view is turning.
@@ -252,8 +278,8 @@ impl Scene {
         let mut scene = Self::plain(seed, mood);
         // A development hook: `SKYFALL_SHOWCASE=1` plays the reel of what the shower can do
         // (meteors.rs), timed from the first frame, then the shower takes over.
-        if std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "1") {
-            scene.shower.showcase();
+        if heavens::showcase_on() {
+            scene.showcase();
         }
         scene
     }
@@ -276,6 +302,7 @@ impl Scene {
                 .min(MAX_THREADS),
             clouds,
             heavens,
+            milky: milkyway::MilkyWay::new(seed),
             sun,
             halo,
             terrain,
@@ -289,6 +316,7 @@ impl Scene {
             mood,
             ship: Ship::default(),
             gaze: Gaze::default(),
+            showcase: false,
             shower: Shower::new(seed),
             draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
@@ -305,6 +333,54 @@ impl Scene {
         self.sun = real_sun(&self.heavens, self.mood);
         // Star buffers are sized by the sky's capacity, which this may change.
         self.targets.clear();
+        if self.showcase {
+            self.aim_opening();
+        }
+    }
+
+    /// Plays the showcase reel: the sky of [`heavens::SHOWCASE_TIME`] with the eye on it
+    /// and the clouds cleared, then the meteor reel from `SKY_OPENING` s.
+    pub fn showcase(&mut self) {
+        self.showcase = true;
+        self.shower.showcase(SKY_OPENING);
+        let start = crate::celestial::time::parse_iso8601(heavens::SHOWCASE_TIME)
+            .expect("a valid showcase time");
+        self.set_sky(heavens::REFERENCE.0, start);
+    }
+
+    /// Opens the showcase reel on the real sky: the eye already on the Cross and the moon (the
+    /// midpoint, when they are close enough to share the frame), or whichever is up, a little
+    /// above the horizon so the land stays in view; held for `SKY_HOLD`, then back to rest.
+    fn aim_opening(&mut self) {
+        let catalogue = self.heavens.catalogue();
+        let up = |azimuth: f32, tan_el: f32| (tan_el > 0.1).then(|| (azimuth, tan_el.atan()));
+        let cross = (0..catalogue.len())
+            .find(|&i| crate::celestial::stars::star(i).hr == ACRUX_HR)
+            .and_then(|i| up(catalogue[i].azimuth, catalogue[i].tan_el));
+        let moon = self.heavens.moon().and_then(|m| up(m.azimuth, m.tan_el));
+        let (azimuth, elevation) = match (cross, moon) {
+            (Some(c), Some(m)) if apart(c, m) < SHARE_FRAME => {
+                (c.0 + camera::wrap_angle(m.0 - c.0) / 2.0, (c.1 + m.1) / 2.0)
+            }
+            (Some(c), _) => c,
+            (None, Some(m)) => m,
+            (None, None) => return,
+        };
+        let elevation = (elevation - OPENING_DROP).max(0.05);
+        let heading = terrain::ship_heading(self.time) as f32;
+        self.gaze.yaw = camera::wrap_angle(azimuth - heading);
+        self.gaze.pitch = elevation;
+        self.gaze.look(azimuth, elevation, self.time + SKY_HOLD);
+    }
+
+    /// The clouds' cover offset: the reel clears them, then lets them back from
+    /// `CLEAR_UNTIL.0` to `CLEAR_UNTIL.1`; otherwise none.
+    fn cover_shift(&self, time: f64) -> f32 {
+        if self.showcase {
+            -clouds::MAX_COVER_SHIFT * (1.0 - smoothstep(CLEAR_UNTIL.0, CLEAR_UNTIL.1, time as f32))
+        } else {
+            0.0
+        }
     }
 
     /// The sun as drawn: the mood's, at the day's real bearing.
@@ -467,6 +543,7 @@ impl Scene {
         let index = self.target_index(width, height, margin);
         let (heavens, clouds, halo) = (&self.heavens, &self.clouds, &self.halo);
         let real_sun = self.sun;
+        let cover = self.cover_shift(time);
         let terrain_store = &self.terrain;
         // Canvas-resolution projection onto the frame, margin and all.
         let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
@@ -554,6 +631,14 @@ impl Scene {
             time,
             mood,
         );
+        let glow_phase = (target.frames > 0).then_some((target.frames % GLOW_PHASES) as usize);
+        target.fill_glow(
+            &projector,
+            heavens.to_galactic(),
+            &self.milky,
+            mood,
+            glow_phase,
+        );
         sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = projector.scaled(2.0);
@@ -581,7 +666,7 @@ impl Scene {
         let (sun_sin, sun_cos) = real_sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
-            cover: [0.0; 4],
+            cover: [cover; 4],
             projector: quarter_projector,
             drift: Clouds::drift(time),
             sun: (sun.x / 2.0, sun.y / 2.0),
@@ -600,6 +685,9 @@ impl Scene {
             quarter,
             star_rows,
             star_row_start,
+            glow,
+            glow_rows,
+            glow_width,
             profile_quarter,
             terrain_depth,
             terrain_colour,
@@ -613,6 +701,9 @@ impl Scene {
             quarter_height: qh,
             star_rows,
             star_row_start,
+            glow,
+            glow_rows,
+            glow_width: *glow_width,
             halo,
             sun,
             moon,
@@ -960,7 +1051,6 @@ impl Scene {
                 .enumerate()
             {
                 let alone = CloudFrame {
-                    cover: [0.0; 4],
                     layers: 1 << bit,
                     ..cloud_frame
                 };
@@ -1012,6 +1102,9 @@ impl Target {
             star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR + FIGURE_PIXELS),
             star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR + FIGURE_PIXELS],
             star_row_start: vec![0; fb.height + 1],
+            glow: vec![0.0; (fb.width / GLOW_CELL + 2) * (fb.height / GLOW_CELL + 2)],
+            glow_rows: vec![0.0; fb.height / GLOW_CELL + 2],
+            glow_width: fb.width / GLOW_CELL + 2,
             row_cost: vec![1.0; fb.height],
             turn_cost: vec![1.0; height],
             frames: 0,
@@ -1100,6 +1193,46 @@ impl Target {
             self.star_row_start[y] = self.star_row_start[y - 1];
         }
         self.star_row_start[0] = 0;
+    }
+
+    /// The Milky Way's glow at every `GLOW_CELL`-th pixel of the frame through `projector`,
+    /// faded down the sky as the stars are, and each grid row's most.
+    fn fill_glow(
+        &mut self,
+        projector: &Projector,
+        turn: [[f32; 3]; 3],
+        milky: &milkyway::MilkyWay,
+        mood: &Mood,
+        phase: Option<usize>,
+    ) {
+        let width = self.glow_width;
+        let (sin_yaw, cos_yaw) = projector.yaw.sin_cos();
+        for (gy, row) in self.glow.chunks_exact_mut(width).enumerate() {
+            // Only this frame's share of rows, if a share: the rest keep a recent frame's.
+            if phase.is_some_and(|p| gy % GLOW_PHASES as usize != p) {
+                continue;
+            }
+            let y = (gy * GLOW_CELL) as f32;
+            let visible = mood.milky_way * mood.star_visibility(y / projector.horizon);
+            if visible <= 0.0 || y > projector.horizon + GLOW_CELL as f32 {
+                row.fill(0.0);
+                self.glow_rows[gy] = 0.0;
+                continue;
+            }
+            let (up, forward) = projector.row_ray(y);
+            let mut most = 0.0f32;
+            for (gx, v) in row.iter_mut().enumerate() {
+                let dx = ((gx * GLOW_CELL) as f32 - projector.cx) / projector.focal;
+                let east = dx * cos_yaw + forward * sin_yaw;
+                let north = forward * cos_yaw - dx * sin_yaw;
+                let inv = 1.0 / (east * east + north * north + up * up).sqrt();
+                let d = [east * inv, north * inv, up * inv];
+                let g = turn.map(|r| r[0] * d[0] + r[1] * d[1] + r[2] * d[2]);
+                *v = visible * milky.at(g);
+                most = most.max(*v);
+            }
+            self.glow_rows[gy] = most;
+        }
     }
 
     /// The constellation figures among the catalogue's `stars`: faint antialiased lines
@@ -1317,6 +1450,15 @@ fn real_sun(heavens: &heavens::Heavens, mood: &Mood) -> Sun {
     }
 }
 
+/// The angle between two directions given as (azimuth, elevation), radians.
+fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let v = |(az, el): (f32, f32)| [el.cos() * az.sin(), el.cos() * az.cos(), el.sin()];
+    let (p, q) = (v(a), v(b));
+    (p[0] * q[0] + p[1] * q[1] + p[2] * q[2])
+        .clamp(-1.0, 1.0)
+        .acos()
+}
+
 /// The light the land is shaded by. At night the sun is well down wherever it set, so the
 /// land keeps the mood's own faint sky light, from ahead, and its faces toward the eye stay
 /// dark; dawn and gloaming light it from the real bearing.
@@ -1359,6 +1501,9 @@ struct Compose<'a> {
     quarter_height: usize,
     star_rows: &'a [StarPixel],
     star_row_start: &'a [u32],
+    glow: &'a [f32],
+    glow_rows: &'a [f32],
+    glow_width: usize,
     halo: &'a [[f32; 3]],
     sun: SunSpot,
     moon: MoonSpot,
@@ -1391,6 +1536,9 @@ impl Compose<'_> {
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;
         let sun_row = sun_dy.abs() < self.sun.radius * sky::HALO_REACH;
+        let glow_y = yc / GLOW_CELL as f32;
+        let glow_row = (glow_y as usize).min(self.glow_rows.len() - 2);
+        let glow_on = self.glow_rows[glow_row].max(self.glow_rows[glow_row + 1]) > 0.0;
         let moon_dy = yc - self.moon.y;
         let moon_row = self.moon.strength > 0.0 && moon_dy.abs() < self.moon.radius * MOON_HALO;
         let clouds_row = QuarterRow::new(|q| clouds.row(q), self.quarter_height, y);
@@ -1426,6 +1574,9 @@ impl Compose<'_> {
             let (start, end) = (inner_start, inner_end);
             let colours = &mut segment[..end - start];
             colours.fill(base);
+            if glow_on {
+                self.add_glow(colours, start, glow_row, glow_y - glow_row as f32);
+            }
             if sun_row {
                 self.add_sun(colours, start, sun_dy);
             }
@@ -1526,6 +1677,38 @@ impl Compose<'_> {
                 for (c, d) in c.iter_mut().zip(disc) {
                     *c += (d - *c) * cover;
                 }
+            }
+        }
+    }
+
+    /// Adds the Milky Way's glow to `colours`, the row segment starting at column `start`, from
+    /// the grid rows `g0` and the one below, `ty` of the way down: bilinear between cells.
+    fn add_glow(&self, colours: &mut [[f32; 3]], start: usize, g0: usize, ty: f32) {
+        let w = self.glow_width;
+        let (r0, r1) = (
+            &self.glow[g0 * w..(g0 + 1) * w],
+            &self.glow[(g0 + 1) * w..(g0 + 2) * w],
+        );
+        // The two rows blended once for the cells this segment spans.
+        let cell = |x: usize| (((x as f32 + 0.5) / GLOW_CELL as f32) as usize).min(w - 2);
+        let (c0, c1) = (cell(start), cell(start + colours.len() - 1) + 1);
+        let mut column = [0.0f32; SEGMENT / GLOW_CELL + 3];
+        for (k, c) in (c0..=c1).enumerate() {
+            column[k] = r0[c] + (r1[c] - r0[c]) * ty;
+        }
+        if column[..=c1 - c0].iter().all(|&v| v == 0.0) {
+            return;
+        }
+        for (i, c) in colours.iter_mut().enumerate() {
+            let xf = ((start + i) as f32 + 0.5) / GLOW_CELL as f32;
+            let x0 = cell(start + i);
+            let (a, b) = (column[x0 - c0], column[x0 - c0 + 1]);
+            if a == 0.0 && b == 0.0 {
+                continue;
+            }
+            let v = a + (b - a) * (xf - x0 as f32);
+            for (c, t) in c.iter_mut().zip(GLOW_TINT) {
+                *c += t * v;
             }
         }
     }
@@ -1931,6 +2114,49 @@ mod tests {
             ..half
         };
         assert!(moon_light(0.0, -0.5, &up) > 0.99 && moon_light(0.0, 0.5, &up) < dark);
+    }
+
+    #[test]
+    fn the_milky_ways_glow_lies_on_the_cross_at_night_and_not_at_dawn() {
+        let scene = Scene::new(5);
+        let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
+        // Toward the Cross, which lies in the band.
+        let view = View {
+            yaw: 155f32.to_radians(),
+            pitch: 25f32.to_radians(),
+            ..View::provisional(0.0)
+        };
+        let projector = Projector::new(&view, 960, 540);
+        let turn = scene.heavens.to_galactic();
+        target.fill_glow(&projector, turn, &scene.milky, &NIGHT, None);
+        let w = target.glow_width;
+        let most = target.glow.iter().fold(0.0f32, |a, &b| a.max(b));
+        assert!(most > 0.2, "most {most}");
+        assert_eq!(target.glow_rows.iter().fold(0.0f32, |a, &b| a.max(b)), most);
+        // Brighter round Acrux than over the frame as a whole.
+        let star_view = StarView::new(&view, 1.0, (1920, 1080), (0, 0), (960, 540));
+        let acrux = (0..crate::celestial::stars::STAR_COUNT)
+            .find(|&i| crate::celestial::stars::star(i).hr == 4730)
+            .expect("in the table");
+        let (x, y) = star_view
+            .project_any(&scene.heavens.catalogue()[acrux])
+            .expect("in front");
+        let (gx, gy) = (
+            (x / GLOW_CELL as f32) as usize,
+            (y / GLOW_CELL as f32) as usize,
+        );
+        let near = (0..2)
+            .flat_map(|j| (0..2).map(move |i| (i, j)))
+            .map(|(i, j)| target.glow[(gy + j) * w + gx + i])
+            .fold(0.0f32, f32::max);
+        let mean = target.glow.iter().sum::<f32>() / target.glow.len() as f32;
+        assert!(near > 2.0 * mean, "near Acrux {near}, mean {mean}");
+        // Faint: under 2% luma at its brightest.
+        let luma = 0.2126 * GLOW_TINT[0] + 0.7152 * GLOW_TINT[1] + 0.0722 * GLOW_TINT[2];
+        assert!(luma / 255.0 < 0.02);
+        target.fill_glow(&projector, turn, &scene.milky, &mood::DAWN, None);
+        assert!(target.glow.iter().all(|&v| v == 0.0), "a glow at dawn");
+        assert!(target.glow_rows.iter().all(|&v| v == 0.0));
     }
 
     #[test]
@@ -3231,9 +3457,61 @@ mod tests {
     }
 
     #[test]
+    fn the_reel_opens_on_the_cross_and_the_moon_under_a_clear_sky() {
+        let mut scene = Scene::with_mood(1, &NIGHT);
+        scene.showcase();
+        let catalogue = scene.heavens.catalogue();
+        let acrux = (0..catalogue.len())
+            .find(|&i| crate::celestial::stars::star(i).hr == ACRUX_HR)
+            .expect("in the table");
+        let on_frame = |scene: &Scene, azimuth: f32, tan_el: f32| {
+            Projector::new(&scene.view(), 1920, 1080)
+                .project(azimuth, tan_el)
+                .is_some_and(|(x, y)| (40.0..1880.0).contains(&x) && (40.0..1000.0).contains(&y))
+        };
+        // From the first frame to the end of the hold, both in view, and no cloud.
+        for _ in 0..(14 * 30) {
+            scene.step(1.0 / 30.0);
+            let star = scene.heavens.catalogue()[acrux];
+            let moon = scene.heavens.moon().expect("the moon is up");
+            assert!(
+                on_frame(&scene, star.azimuth, star.tan_el),
+                "Acrux at {}",
+                scene.time
+            );
+            assert!(
+                on_frame(&scene, moon.azimuth, moon.tan_el),
+                "moon at {}",
+                scene.time
+            );
+            assert_eq!(scene.cover_shift(scene.time), -clouds::MAX_COVER_SHIFT);
+            // The meteor reel waits: only burn-ups while the eye is on the sky.
+            assert!(
+                scene.shower.events().all(|e| e.kind == Kind::BurnUp),
+                "a notable meteor at {}",
+                scene.time
+            );
+        }
+        // Then the clouds come back and the eye goes home.
+        for _ in 0..(26 * 30) {
+            scene.step(1.0 / 30.0);
+        }
+        assert_eq!(scene.cover_shift(scene.time), 0.0);
+        let rest = ship::rest_yaw(scene.time);
+        assert!(
+            camera::wrap_angle(scene.gaze.yaw - rest).abs() < 0.5,
+            "{}",
+            scene.gaze.yaw
+        );
+        // Without the reel, no clearing.
+        let plain = Scene::with_mood(1, &NIGHT);
+        assert_eq!(plain.cover_shift(1.0), 0.0);
+    }
+
+    #[test]
     fn the_showcase_plays_its_reel_then_hands_over_to_the_shower() {
         let mut scene = Scene::with_mood(1, &mood::GLOAMING);
-        scene.shower.showcase();
+        scene.shower.showcase(0.0);
         let dt = 1.0 / 30.0;
         let (mut seen, mut struck) = (Vec::new(), Vec::new());
         let mut before: Vec<meteors::Event> = Vec::new();
