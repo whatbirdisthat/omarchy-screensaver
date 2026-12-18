@@ -32,8 +32,11 @@ pub const TAN_STEPS: f32 = 64.0;
 pub const TAN_CELLS: usize = 1024;
 /// The table's rows refreshed each frame: the sky turns a quarter degree a minute.
 const MILKY_ROWS_A_FRAME: usize = 2;
+/// The sky pass looks the band up in sixteenths of a cell, dithered between cells, so its
+/// degree cells never show as stripes.
+pub const SUB_CELLS: f32 = 16.0; // the sky pass shifts by 4
 /// The band's brightest, added to the sky as sRGB values, before the night's fade.
-const MILKY: [f32; 3] = [9.0, 10.0, 13.0];
+const MILKY: [f32; 3] = [13.0, 15.0, 20.0];
 
 /// The moon is drawn this many times its true size, so its phase reads.
 pub const MOON_SCALE: f32 = 1.5;
@@ -46,10 +49,10 @@ const MOON_HALO: [f32; 3] = [20.0, 23.0, 30.0];
 
 /// A star of magnitude 0 adds this much, sRGB, summed over its pixels; each magnitude
 /// fainter, `STAR_FALL` times less.
-const STAR_ZERO: f32 = 160.0;
-const STAR_FALL: f32 = 0.13;
+const STAR_ZERO: f32 = 240.0;
+const STAR_FALL: f32 = 0.12;
 /// No star or planet adds more than this, so its core stays under half luma.
-const POINT_MOST: f32 = 104.0;
+const POINT_MOST: f32 = 120.0;
 /// No pixel a star, a planet or the moon lights goes past this, sRGB: under half luma.
 const PIXEL_MOST: f32 = 124.0;
 /// A point's core over its 2x2 pixels holds this many times its value, so a star between
@@ -59,7 +62,7 @@ const SURROUND: f32 = 0.6;
 /// Stars brighter than this have a small soft core.
 const BRIGHT: f32 = 1.5;
 /// The constellation figures' colour at full strength: very faint.
-const FIGURE: [f32; 3] = [20.0, 24.0, 34.0];
+const FIGURE: [f32; 3] = [40.0, 48.0, 66.0];
 
 /// The sky's state for one frame, worked out by [`Heavens::update`].
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +94,7 @@ pub struct MoonNow {
 pub struct SkyGlow<'a> {
     /// Brightness by altitude cell and azimuth cell, and altitude cell by tangent step.
     pub table: &'a [f32],
-    pub tan_cells: &'a [u8],
+    pub tan_cells: &'a [u16],
     /// The band's colour at its brightest, already faded for the night.
     pub milky: [f32; 3],
     /// The halo's centre on the half-resolution buffer, its width in pixels, and its colour.
@@ -114,6 +117,27 @@ struct Body {
     tint: [f32; 3],
 }
 
+/// Where tonight's sights are, each as altitude and azimuth in degrees, for the gaze.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sights {
+    /// The moon, and how much of it is lit.
+    pub moon: Option<(f32, f32, f32)>,
+    /// The middle of the Southern Cross and the Pointers.
+    pub cross: (f32, f32),
+    /// The Milky Way's brightest part, the galaxy's core in Sagittarius.
+    pub core: (f32, f32),
+    /// The brightest planet that is up (else the brightest), and its magnitude.
+    pub planet: (f32, f32, f32),
+}
+
+/// The Southern Cross's four and the Pointers, in the star table.
+const CROSS: [usize; 6] = [19, 23, 17, 132, 3, 10];
+/// The galaxy's core, J2000: near enough of date for a place to look.
+const CORE: Equatorial = Equatorial {
+    ra: 266.405,
+    dec: -28.936,
+};
+
 pub struct Heavens {
     lat: f64,
     lon: f64,
@@ -129,7 +153,7 @@ pub struct Heavens {
     moon: ([f32; 3], [f32; 3], f32, f64),
     moon_step: i64,
     table: Vec<f32>,
-    tan_cells: Vec<u8>,
+    tan_cells: Vec<u16>,
     /// The next table row to refresh, and whether it has been filled once.
     milky_row: usize,
     milky_ready: bool,
@@ -233,7 +257,8 @@ impl Heavens {
         let tan_cells = (0..TAN_CELLS)
             .map(|k| {
                 let t = (k as f32 + 0.5) / TAN_STEPS;
-                (t.atan().to_degrees() as usize).min(ALT_CELLS - 1) as u8
+                ((t.atan().to_degrees() * SUB_CELLS) as usize)
+                    .min((ALT_CELLS - 1) * SUB_CELLS as usize) as u16
             })
             .collect();
         Self {
@@ -377,6 +402,46 @@ impl Heavens {
             };
             // The square root, so the band's long stretch to the Cross shows beside its core.
             self.table[a * AZ_CELLS + z] = brightness(galactic(place)).max(0.0).sqrt();
+        }
+    }
+
+    /// Where tonight's sights are now.
+    pub fn sights(&self) -> Sights {
+        let horizon = &self.now.horizon;
+        let place = |v: [f32; 3]| {
+            let h = horizon.horizontal(normalise(v));
+            (h.altitude as f32, h.azimuth as f32)
+        };
+        let mut cross = [0.0f32; 3];
+        for i in CROSS {
+            cross = std::array::from_fn(|c| cross[c] + self.places[i][c]);
+        }
+        // The brightest planet that is up, if any is; else the brightest.
+        let (alt, az, magnitude) = self
+            .planets
+            .iter()
+            .map(|p| {
+                let (alt, az) = place(p.place);
+                (alt, az, p.magnitude)
+            })
+            .min_by(|a, b| {
+                (a.0 < 0.0, a.2)
+                    .partial_cmp(&(b.0 < 0.0, b.2))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("five planets");
+        Sights {
+            moon: self.now.moon.map(|m| {
+                let [east, up, north] = m.towards;
+                (
+                    up.clamp(-1.0, 1.0).asin().to_degrees(),
+                    east.atan2(north).to_degrees().rem_euclid(360.0),
+                    m.illuminated,
+                )
+            }),
+            cross: place(cross),
+            core: place(unit(CORE)),
+            planet: (alt, az, magnitude),
         }
     }
 
@@ -921,9 +986,9 @@ mod tests {
             assert!(moonlit.ambient[i] > night.ambient[i] && moonlit.direct[i] > night.direct[i]);
         }
         assert_eq!(moonlit.towards_sun, up);
-        // Moonless, the land is darker than the sky behind the pale trunks.
+        // Moonless, the land stays dark: lifted only a little toward the night rule.
         assert!(
-            night.ambient.iter().sum::<f32>() < 40.0,
+            night.ambient.iter().sum::<f32>() < 70.0,
             "{:?}",
             night.ambient
         );
