@@ -231,19 +231,19 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
   1.45 ms on the i5-2400S: four layers' worth of texture lookups hurt more there than the
   development box suggests. An empty-block table (exact) and lookups at every other column
   took the deck from 2.3 to 1.3 ms on one thread.
-- Known defect, open: since 99e3bd8, `band_cuts_never_change_a_frame` fails in debug builds in
-  about one run in three (release passed 6 of 6). The failure seen: one half-resolution pixel
-  (canvas rows 373-374, columns 792-793, turned view, tick 520) a level off. Release and
-  debug sweeps forcing random band cuts and level orders every frame (`cut_sweep_probe`)
-  never reproduce it; 2c43cc6, 13e3f57 and 804cc41 passed 4 of 4 debug runs each. The
-  first-frame clouds also differ from later interlaced ones near the horizon
-  (`repeat_probe`), an older, separate effect.
-- Faces pack into the terrain buffer at a scale chosen from the mood's brightest colour, so
-  any tint that lightens land (snow) needs headroom in `face_scale`, or it clips flat.
-- Ridged mountains on a 64 m grid are steeper than real snow-holding slopes; the snow's slope
-  limit was set by the rendered peaks (up to about 1.4 rise per metre), not by the textbook.
-- Spray blocks were held at the object cap as near-white blue; measuring the luma of only the
-  pixels they change (drawn against not drawn, the same frame) gave a number to aim at.
+- The band-cut flake (`band_cuts_never_change_a_frame` failing in debug about one run in
+  three, since 99e3bd8's cliffs) was real. The terrain fill's occlusion takes a nearer face's
+  top as covering everything below it in its column, which the unfilled open sea can make
+  untrue. Each band started its occlusion fresh at its own first row, so one half pixel
+  (turned view, tick 520, row 200) came out by where its band began. Random cut sweeps never
+  hit it; placing a band boundary on each row near the pixel did (`boundary_sweep_probe`),
+  and comparing the frame's buffers (`buffer_cut_probe`) put it in the terrain colour. Fixed
+  by each band replaying the faces above it for occlusion only (no colour, no writes), as one
+  band does: the fill costs about a quarter more, frames 3-7% (development box). An exact
+  occlusion (cover grows only from runs that reach it) doubled the fill. A test forces the
+  cut that failed.
+- The allocation test failed once under load: the test harness's own thread allocates when it
+  prints "has been running for over 60 seconds". It now counts only the measuring thread.
 
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 

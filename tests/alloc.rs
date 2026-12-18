@@ -1,8 +1,13 @@
 //! Steady-state skyfall frames allocate nothing on one thread. With more threads, only the
 //! scope's thread spawns allocate, a constant per frame.
+//!
+//! Only the measuring thread's allocations count (spawns are allocated on the spawning
+//! thread): the test harness's own thread allocates when it prints its "has been running for
+//! over 60 seconds" warning, which a loaded machine reached, and that is not the scene's.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -12,9 +17,22 @@ struct CountingAllocator;
 
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Whether this thread's allocations are being counted.
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Counts an allocation if this thread is the one measuring. A const thread-local with no
+/// destructor allocates nothing to read; during thread teardown it reads as not counting.
+fn count() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         unsafe { System.alloc(layout) }
     }
 
@@ -23,7 +41,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         unsafe { System.realloc(pointer, layout, new_size) }
     }
 }
@@ -63,12 +81,14 @@ fn allocations_per_frame(threads: usize, meteors: bool) -> f64 {
         30
     };
     let before = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
     for _ in 0..frames {
         scene.step(1.0 / 60.0);
         scene
             .render(&mut canvas, width as i32, height as i32, 1)
             .unwrap();
     }
+    COUNTING.with(|c| c.set(false));
     (ALLOCATIONS.load(Ordering::Relaxed) - before) as f64 / f64::from(frames)
 }
 

@@ -1264,19 +1264,41 @@ pub struct FillBand<'a> {
 pub fn fill(levels: &[&LevelData], band: &mut FillBand) {
     band.depth.fill(SKY);
     band.colour.fill(0);
-    let mut occlusion = Occlusion::new(band.width, band.first_row + band.rows);
-    // Inner levels first: a ray from the eye leaves each square for good.
-    for data in levels {
-        let rows = (
-            band.first_row as f32 * 2.0,
-            (band.first_row + band.rows) as f32 * 2.0,
-        );
-        data.front_to_back(rows, |r, c| cell(data, r, c, band, &mut occlusion));
+    // Occlusion runs over fixed strips of rows, each from its own top, whatever the bands: it
+    // takes a nearer face's top as covering everything below in its column, which the unfilled
+    // sea can make untrue, so a pixel came out by where its band began, and frames changed
+    // with the cuts. A band fills each strip it touches from the strip's top, rows above its
+    // own occluding but not written.
+    let end = band.first_row + band.rows;
+    let mut strip = band.first_row / FILL_STRIP * FILL_STRIP;
+    while strip < end {
+        let rows = (strip, strip + FILL_STRIP);
+        let mut occlusion = Occlusion::new(band.width, rows.1);
+        // Inner levels first: a ray from the eye leaves each square for good.
+        for data in levels {
+            let canvas_rows = (rows.0 as f32 * 2.0, rows.1 as f32 * 2.0);
+            data.front_to_back(canvas_rows, |r, c| {
+                cell(data, r, c, band, &mut occlusion, rows);
+            });
+        }
+        strip = rows.1;
     }
 }
 
+/// The terrain fill's strips of half-resolution rows: see [`fill`]. One strip from the frame's
+/// top: every band replays the faces above it, as one band does. Strips of 64 to 256 rows
+/// were as deterministic and cost the same (the fill about a quarter more, measured).
+const FILL_STRIP: usize = 1 << 15;
+
 /// Fills one cell's two triangles, then lets it hide what lies beyond it.
-fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &mut Occlusion) {
+fn cell(
+    data: &LevelData,
+    r: usize,
+    c: usize,
+    band: &mut FillBand,
+    occlusion: &mut Occlusion,
+    strip: (usize, usize),
+) {
     let q = [
         data.vertex(r, c),
         data.vertex(r, c + 1),
@@ -1292,7 +1314,10 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
     if q.iter().all(|v| v.land == 0.0 && !v.ringed) {
         return;
     }
-    let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
+    let (top, bottom) = (
+        strip.0 as f32,
+        strip.1.min(band.first_row + band.rows) as f32,
+    );
     let ys = q.map(|v| v.sy * 0.5);
     let (ymin, ymax) = ys
         .iter()
@@ -1308,6 +1333,14 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
         return;
     }
     if occlusion.hides(xmin, xmax, ymin) {
+        return;
+    }
+    let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
+    // Wholly above the band, a cell only occludes: no colour or depth to work out.
+    if ymax < band.first_row as f32 {
+        face(band, occlusion, [p[0], p[1], p[2]], 0, 0, false, strip);
+        face(band, occlusion, [p[0], p[2], p[3]], 0, 0, false, strip);
+        occlusion.commit();
         return;
     }
     let avg = |f: fn(&Vertex) -> f32| q.iter().map(|v| f(v)).sum::<f32>() / 4.0;
@@ -1327,10 +1360,25 @@ fn cell(data: &LevelData, r: usize, c: usize, band: &mut FillBand, occlusion: &m
         mood.face_scale(),
     );
     let code = depth_code(avg(|v| v.depth));
-    let p = [0, 1, 2, 3].map(|i| (xs[i], ys[i]));
     let edges = !data.crest_only || q.iter().any(|v| v.crest);
-    face(band, occlusion, [p[0], p[1], p[2]], code, colour, edges);
-    face(band, occlusion, [p[0], p[2], p[3]], code, colour, edges);
+    face(
+        band,
+        occlusion,
+        [p[0], p[1], p[2]],
+        code,
+        colour,
+        edges,
+        strip,
+    );
+    face(
+        band,
+        occlusion,
+        [p[0], p[2], p[3]],
+        code,
+        colour,
+        edges,
+        strip,
+    );
     occlusion.commit();
 }
 
@@ -1435,7 +1483,8 @@ fn span_at(p: &[(f32, f32); 3], y: f32, width: i64) -> (i64, i64) {
 #[cfg(test)]
 fn triangle(band: &mut FillBand, p: [(f32, f32); 3], depth: u16, colour: u32) {
     let mut occlusion = Occlusion::new(band.width, band.first_row + band.rows);
-    face(band, &mut occlusion, p, depth, colour, true);
+    let rows = (band.first_row, band.first_row + band.rows);
+    face(band, &mut occlusion, p, depth, colour, true, rows);
 }
 
 /// A triangle's edges with their slopes worked out once: for crossing rows, each edge's end
@@ -1506,7 +1555,9 @@ impl Edges {
 /// meets the triangle at or above the row's top is solid; one whose column meets it within
 /// the row takes the covered share of the row, so silhouettes move by fractions of a pixel.
 /// Bottom edges count as full: a nearer face, drawn before, already covers them. Without
-/// `edges`, only pixels whose top the triangle covers are drawn.
+/// `edges`, only pixels whose top the triangle covers are drawn. Rows of `strip` above the
+/// band's own occlude without being written.
+#[allow(clippy::too_many_arguments)]
 fn face(
     band: &mut FillBand,
     occlusion: &mut Occlusion,
@@ -1514,11 +1565,13 @@ fn face(
     depth: u16,
     colour: u32,
     edges: bool,
+    strip: (usize, usize),
 ) {
     let ymin = p.iter().map(|v| v.1).fold(f32::MAX, f32::min);
     let ymax = p.iter().map(|v| v.1).fold(f32::MIN, f32::max);
-    let first = floor(ymin).max(band.first_row as i64);
-    let last = floor(ymax).min((band.first_row + band.rows) as i64 - 1);
+    let end = (band.first_row + band.rows).min(strip.1);
+    let first = floor(ymin).max(strip.0 as i64);
+    let last = floor(ymax).min(end as i64 - 1);
     if first > last {
         return;
     }
@@ -1540,6 +1593,19 @@ fn face(
         }
         let top = y as f32;
         let (s0, s1) = crossings.span(top, width);
+        // Above the band, in its strip: occluding only.
+        if (y as usize) < band.first_row {
+            if s1 > s0 {
+                let (lo, hi) = (s0 as usize, (s1 as usize).min(tracked));
+                for x in lo..hi {
+                    if yu < occlusion.covered[x] {
+                        occlusion.next[x] = occlusion.next[x].min(yu);
+                    }
+                }
+                occlusion.touch(s0 as usize, s1 as usize);
+            }
+            continue;
+        }
         let row = (y as usize - band.first_row) * band.width;
         if s1 > s0 {
             for x in s0 as usize..s1 as usize {
@@ -2509,6 +2575,7 @@ mod tests {
             100,
             0x11,
             true,
+            (0, rows),
         );
         face(
             &mut band,
@@ -2517,6 +2584,7 @@ mod tests {
             100,
             0x11,
             true,
+            (0, rows),
         );
         occlusion.commit();
         face(
@@ -2526,6 +2594,7 @@ mod tests {
             900,
             0x22,
             true,
+            (0, rows),
         );
         face(
             &mut band,
@@ -2534,6 +2603,7 @@ mod tests {
             900,
             0x22,
             true,
+            (0, rows),
         );
         occlusion.commit();
         for y in 0..rows {

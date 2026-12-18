@@ -1364,6 +1364,50 @@ mod tests {
     }
 
     #[test]
+    fn a_band_starting_just_above_a_cliff_draws_what_one_band_draws() {
+        // The cut that once changed a pixel: the turned view at tick 520, a band starting at
+        // half row 199, just above terrain a farther face showed through below a nearer one.
+        // Each band now replays the faces above it for occlusion, so it draws what one band
+        // does (it had the nearer face hide pixels in one cut and not in another).
+        let (width, height) = (960usize, 540usize);
+        let run = |threads: usize, cut: Option<usize>| {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(threads);
+            scene.roll_on = true;
+            scene.shower.scheduled = false;
+            let mut canvas = vec![0u8; width * height * 4];
+            for tick in 0..521 {
+                scene.step(1.0 / 120.0);
+                if tick >= 480 {
+                    for t in &mut scene.targets {
+                        let rows = t.row_cost.len();
+                        for (y, c) in t.row_cost.iter_mut().enumerate() {
+                            *c = match cut {
+                                Some(at) if tick == 520 && y < at => {
+                                    (rows - at) as f32 / (3.0 * at as f32)
+                                }
+                                _ => 1.0,
+                            };
+                        }
+                        t.turn_cost.fill(1.0);
+                    }
+                    scene
+                        .render(&mut canvas, width as i32, height as i32, 1)
+                        .unwrap();
+                }
+            }
+            canvas
+        };
+        let (one, four) = (run(1, None), run(4, Some(199)));
+        let differ = one
+            .chunks(4)
+            .zip(four.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(differ, 0, "{differ} pixels differ with the cut at 199");
+    }
+
+    #[test]
     fn band_cuts_never_change_a_frame() {
         // Four threads cut their bands by measured cost, which moves every frame; one thread
         // draws everything in one band. Rendered every tick over the mountains, the frames
@@ -1948,6 +1992,153 @@ mod tests {
                 "SWEEP rolled {rolled} pattern {pattern}: {} rows differ {:?}",
                 rows.len(),
                 &rows[..rows.len().min(10)]
+            );
+        }
+    }
+
+    /// `cargo test --release --lib boundary_sweep_probe -- --ignored --nocapture`: band
+    /// boundaries placed on each row near where a debug run once differed (turned view, tick
+    /// 520, canvas rows 373-374), the half-row cut and then the canvas cut, against one thread.
+    #[test]
+    #[ignore]
+    fn boundary_sweep_probe() {
+        let (width, height) = (960usize, 540usize);
+        // Costs that put the first boundary at row `at` of `rows`, the rest even.
+        let first_cut = |costs: &mut [f32], at: usize| {
+            let rows = costs.len();
+            let low = (rows - at) as f32 / (3.0 * at as f32);
+            for (y, c) in costs.iter_mut().enumerate() {
+                *c = if y < at { low } else { 1.0 };
+            }
+        };
+        let run = |threads: usize, cut: Option<(bool, usize)>| {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(threads);
+            scene.roll_on = true;
+            scene.shower.scheduled = false;
+            let mut canvas = vec![0u8; width * height * 4];
+            for tick in 0..521 {
+                scene.step(1.0 / 120.0);
+                if tick >= 480 {
+                    if tick == 520
+                        && let Some((half, at)) = cut
+                    {
+                        for t in &mut scene.targets {
+                            if half {
+                                first_cut(&mut t.row_cost, at);
+                            } else {
+                                first_cut(&mut t.turn_cost, at);
+                            }
+                        }
+                    }
+                    scene
+                        .render(&mut canvas, width as i32, height as i32, 1)
+                        .unwrap();
+                }
+            }
+            canvas
+        };
+        let one = run(1, None);
+        let mut bad = Vec::new();
+        for (half, range) in [(true, 160usize..220), (false, 330..420)] {
+            for at in range {
+                let four = run(4, Some((half, at)));
+                let rows: Vec<usize> = (0..height)
+                    .filter(|&y| {
+                        one[y * width * 4..(y + 1) * width * 4]
+                            != four[y * width * 4..(y + 1) * width * 4]
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    bad.push((half, at, rows));
+                }
+            }
+        }
+        eprintln!(
+            "BOUNDARY {} cuts differ: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn buffer_cut_probe() {
+        let (width, height) = (960usize, 540usize);
+        let run = |threads: usize, cut: Option<usize>| {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.set_threads(threads);
+            scene.roll_on = true;
+            scene.shower.scheduled = false;
+            let mut canvas = vec![0u8; width * height * 4];
+            for tick in 0..521 {
+                scene.step(1.0 / 120.0);
+                if tick >= 480 {
+                    for t in &mut scene.targets {
+                        let rows = t.row_cost.len();
+                        for (y, c) in t.row_cost.iter_mut().enumerate() {
+                            *c = match cut {
+                                Some(at) if tick == 520 && y < at => {
+                                    (rows - at) as f32 / (3.0 * at as f32)
+                                }
+                                _ => 1.0,
+                            };
+                        }
+                        for c in t.turn_cost.iter_mut() {
+                            *c = 1.0;
+                        }
+                    }
+                    scene
+                        .render(&mut canvas, width as i32, height as i32, 1)
+                        .unwrap();
+                }
+            }
+            let t = scene.targets.iter().max_by_key(|t| t.frames).unwrap();
+            (
+                t.terrain_colour.clone(),
+                t.terrain_depth.clone(),
+                t.fb.pixels.clone(),
+                t.quarter.clone(),
+                t.fb.width,
+                t.quarter_size.0,
+                canvas,
+            )
+        };
+        let a = run(1, None);
+        let b = run(4, Some(199));
+        let rows_u32 = |x: &[u32], y: &[u32], w: usize| -> Vec<(usize, usize)> {
+            (0..x.len())
+                .filter(|&i| x[i] != y[i])
+                .map(|i| (i % w, i / w))
+                .take(6)
+                .collect()
+        };
+        let depth: Vec<(usize, usize)> = (0..a.1.len())
+            .filter(|&i| a.1[i] != b.1[i])
+            .map(|i| (i % a.4, i / a.4))
+            .take(6)
+            .collect();
+        let quarter: Vec<(usize, usize)> = (0..a.3.len())
+            .filter(|&i| a.3[i] != b.3[i])
+            .map(|i| (i % a.5, i / a.5))
+            .take(6)
+            .collect();
+        let canvas: Vec<(usize, usize)> = (0..a.6.len() / 4)
+            .filter(|&i| a.6[i * 4..i * 4 + 4] != b.6[i * 4..i * 4 + 4])
+            .map(|i| (i % width, i / width))
+            .take(6)
+            .collect();
+        eprintln!(
+            "BUFCUT colour {:?} depth {depth:?} half {:?} quarter {quarter:?} canvas {canvas:?}",
+            rows_u32(&a.0, &b.0, a.4),
+            rows_u32(&a.2, &b.2, a.4)
+        );
+        if let Some(&(x, y)) = canvas.first() {
+            let i = (y * width + x) * 4;
+            eprintln!(
+                "BUFCUT canvas px one {:?} four {:?}",
+                &a.6[i..i + 4],
+                &b.6[i..i + 4]
             );
         }
     }
