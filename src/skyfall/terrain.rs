@@ -499,8 +499,41 @@ impl LevelData {
     /// camera's cell outward either way. A vertical plane through the eye crosses cells in
     /// that order, so the occlusion buffer stays exact. Lines whose vertices all lie outside
     /// canvas rows `rows.0..rows.1` are passed over whole.
-    fn front_to_back(&self, rows: (f32, f32), mut visit: impl FnMut(usize, usize)) {
+    /// The walk index of the last line of cells [`Self::front_to_back`] visits that reaches
+    /// canvas rows `rows.0..rows.1`, if any does.
+    fn last_reaching(&self, rows: (f32, f32)) -> Option<usize> {
         let misses = |a: (f32, f32), b: (f32, f32)| a.1.max(b.1) < rows.0 || a.0.min(b.0) >= rows.1;
+        let cells = self.side as i64 - 1;
+        let (lines, start) = if self.rows_major {
+            (
+                &self.row_y,
+                (self.camera.1.floor() as i64).clamp(0, cells - 1),
+            )
+        } else {
+            (
+                &self.col_y,
+                (self.camera.0.floor() as i64).clamp(0, cells - 1),
+            )
+        };
+        let (mut at, mut line, mut last) = (start, 0usize, None);
+        while (0..cells).contains(&at) {
+            if !misses(lines[at as usize], lines[at as usize + 1]) {
+                last = Some(line);
+            }
+            line += 1;
+            at += self.step;
+        }
+        last
+    }
+
+    fn front_to_back(
+        &self,
+        rows: (f32, f32),
+        until: Option<usize>,
+        mut visit: impl FnMut(usize, usize),
+    ) {
+        let misses = |a: (f32, f32), b: (f32, f32)| a.1.max(b.1) < rows.0 || a.0.min(b.0) >= rows.1;
+        let mut line = 0usize;
         let cells = self.side as i64 - 1;
         let camera_col = (self.camera.0.floor() as i64).clamp(0, cells - 1);
         let camera_row = (self.camera.1.floor() as i64).clamp(0, cells - 1);
@@ -512,7 +545,8 @@ impl LevelData {
         };
         if self.rows_major {
             let mut row = camera_row;
-            while (0..cells).contains(&row) {
+            while (0..cells).contains(&row) && until.is_none_or(|u| line <= u) {
+                line += 1;
                 let r = row as usize;
                 if misses(self.row_y[r], self.row_y[r + 1]) {
                     row += self.step;
@@ -530,7 +564,8 @@ impl LevelData {
             }
         } else {
             let mut col = camera_col;
-            while (0..cells).contains(&col) {
+            while (0..cells).contains(&col) && until.is_none_or(|u| line <= u) {
+                line += 1;
                 if misses(self.col_y[col as usize], self.col_y[col as usize + 1]) {
                     col += self.step;
                     continue;
@@ -1274,10 +1309,21 @@ pub fn fill(levels: &[&LevelData], band: &mut FillBand) {
     while strip < end {
         let rows = (strip, strip + FILL_STRIP);
         let mut occlusion = Occlusion::new(band.width, rows.1);
+        // Past the last line of cells reaching the band's own rows, cells can neither draw in
+        // it nor hide anything that does: the walk stops there.
+        let own = (band.first_row as f32 * 2.0, rows.1.min(end) as f32 * 2.0);
+        let Some(last) = levels.iter().rposition(|d| d.last_reaching(own).is_some()) else {
+            break;
+        };
         // Inner levels first: a ray from the eye leaves each square for good.
-        for data in levels {
+        for (l, data) in levels[..=last].iter().enumerate() {
             let canvas_rows = (rows.0 as f32 * 2.0, rows.1 as f32 * 2.0);
-            data.front_to_back(canvas_rows, |r, c| {
+            let until = if l == last {
+                data.last_reaching(own)
+            } else {
+                None
+            };
+            data.front_to_back(canvas_rows, until, |r, c| {
                 cell(data, r, c, band, &mut occlusion, rows);
             });
         }
@@ -2212,7 +2258,7 @@ mod tests {
     fn painted(levels: &[&LevelData], width: usize, height: usize) -> Vec<u16> {
         let mut faces = Vec::new();
         for data in levels {
-            data.front_to_back((f32::MIN, f32::MAX), |r, c| {
+            data.front_to_back((f32::MIN, f32::MAX), None, |r, c| {
                 let q = [
                     *data.vertex(r, c),
                     *data.vertex(r, c + 1),
