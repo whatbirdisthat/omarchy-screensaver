@@ -333,21 +333,18 @@ impl Garden {
         );
         mark(Stage::TerrainFills, &mut sample);
         self.clouds.set(self.weather.current.oktas, &light);
-        if self.clouds.showing() {
-            let half = (self.buffers.fb.width, self.buffers.fb.height);
-            self.clouds.draw(
-                &view,
-                &light,
-                self.time,
-                half,
-                self.buffers.sky_extent(),
-                self.threads,
-            );
-        }
-        mark(Stage::Clouds, &mut sample);
-        let clouds = self.clouds.showing().then_some(&self.clouds);
-        render::sky(&mut self.buffers, &view, &light, clouds, self.threads);
+        let half = (self.buffers.fb.width, self.buffers.fb.height);
+        let sky_rows = self.buffers.sky_extent();
+        let clouds = self
+            .clouds
+            .showing()
+            .then(|| self.clouds.work(&view, &light, self.time, half, sky_rows));
+        // One set of threads draws the clouds, then the sky: the time until the clouds were
+        // drawn is theirs, the rest the sky's.
+        let clouds_ms = render::sky(&mut self.buffers, &view, &light, clouds, self.threads);
         mark(Stage::Gradient, &mut sample);
+        sample[stage_index(Stage::Gradient)] -= clouds_ms;
+        sample[stage_index(Stage::Clouds)] += clouds_ms;
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
         render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
         let wind = Wind::new(&self.weather.current, self.time);
