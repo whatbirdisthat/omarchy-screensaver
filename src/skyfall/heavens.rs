@@ -10,8 +10,11 @@ use std::f32::consts::{PI, TAU};
 
 use crate::celestial::{
     Equatorial, Observer,
+    coords::Horizontal,
     coords::to_horizontal,
     galaxy::{brightness, galactic},
+    moon::{moon, topocentric},
+    planets::{PLANETS, planet},
     stars::{Horizon, STAR_COUNT, places, star, tint, unit},
     sun::sun,
     time::{julian_day, local_sidereal, parse_iso8601},
@@ -56,6 +59,65 @@ pub fn sky_for(location: Option<Observer>, headless: bool) -> Option<(Observer, 
     Some((observer, start))
 }
 
+/// The moon as the scene draws it: where it stands, how much of it is lit, and which way its
+/// bright limb faces on the sky, as a unit vector (right, up) about its centre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoonSky {
+    /// Compass bearing in radians, -pi to pi, as the stars'.
+    pub azimuth: f32,
+    pub tan_el: f32,
+    /// The illuminated fraction, 0 (new) to 1 (full).
+    pub illuminated: f32,
+    pub limb: [f32; 2],
+}
+
+/// The moon from `observer` at `unix` seconds, if its centre is up (or less than a degree
+/// down, so its disc sets whole). Its bright limb faces the sun: the sun's direction, taken
+/// along the sky at the moon and laid on the local right and up there.
+pub fn moon_sky(observer: Observer, unix: f64) -> Option<MoonSky> {
+    let jd = julian_day(unix);
+    let lst = local_sidereal(jd, observer.longitude);
+    let the_sun = sun(jd);
+    let the_moon = moon(jd, &the_sun);
+    let seen = topocentric(
+        to_horizontal(the_moon.place, lst, observer.latitude),
+        the_moon.distance,
+    );
+    if !(-1.0..80.0).contains(&seen.altitude) {
+        return None;
+    }
+    let towards = |h: Horizontal| {
+        let (alt, az) = (h.altitude.to_radians(), h.azimuth.to_radians());
+        [alt.cos() * az.sin(), alt.cos() * az.cos(), alt.sin()]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let m = towards(seen);
+    let s = towards(to_horizontal(the_sun.place, lst, observer.latitude));
+    let along = dot(s, m);
+    let t = [
+        s[0] - along * m[0],
+        s[1] - along * m[1],
+        s[2] - along * m[2],
+    ];
+    let (alt, az) = (seen.altitude.to_radians(), seen.azimuth.to_radians());
+    let right = [az.cos(), -az.sin(), 0.0];
+    let up = [-alt.sin() * az.sin(), -alt.sin() * az.cos(), alt.cos()];
+    let (x, y) = (dot(t, right), dot(t, up));
+    let n = x.hypot(y);
+    let limb = if n > 1e-9 {
+        [(x / n) as f32, (y / n) as f32]
+    } else {
+        [0.0, 1.0]
+    };
+    Some(MoonSky {
+        azimuth: ((az + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI) as f32,
+        tan_el: alt.tan() as f32,
+        illuminated: the_moon.illuminated as f32,
+        limb,
+    })
+}
+
 /// Unix seconds now.
 fn now() -> f64 {
     std::time::SystemTime::now()
@@ -65,6 +127,9 @@ fn now() -> f64 {
 
 /// Fainter stars than the catalogue's, scattered over the sphere, thickest along the band.
 const FAINT: usize = 19_000;
+/// How often the moon is worked out again, in scene seconds: it crosses its own width
+/// in about an hour.
+const MOON_REFRESH: f64 = 2.0;
 /// How often the stars' places are worked out again, in scene seconds: they turn a
 /// tenth of a pixel a second.
 const REFRESH: f64 = 0.5;
@@ -92,6 +157,23 @@ const HUE: f32 = 0.45;
 const TWINKLE_PERIOD: (f32, f32) = (4.0, 11.0);
 const TWINKLE_DEPTH: (f32, f32) = (0.10, 0.40);
 
+/// A star's (or planet's) sRGB value at full twinkle, and whether it is drawn as a cross or a
+/// soft point, by its magnitude.
+fn by_magnitude(magnitude: f32) -> (f32, bool, bool) {
+    if magnitude < GLOW_MAGNITUDE {
+        let up = ((GLOW_MAGNITUDE - magnitude) / 3.0).clamp(0.0, 1.0);
+        (
+            GLOW_VALUE.0 + (GLOW_VALUE.1 - GLOW_VALUE.0) * up,
+            false,
+            true,
+        )
+    } else {
+        let bright = ((5.5 - magnitude) / 7.0).clamp(0.0, 1.0).powf(1.1);
+        let value = VALUE.0 + (VALUE.1 - VALUE.0) * bright;
+        (value, magnitude < CROSS_MAGNITUDE, false)
+    }
+}
+
 /// One star's look, fixed for the run.
 #[derive(Clone, Copy, Debug)]
 struct Look {
@@ -113,6 +195,11 @@ pub struct Heavens {
     faint: Box<[Equatorial]>,
     looks: Box<[Look]>,
     places_jd: f64,
+    /// When the planets' places were last worked out, as a Julian day.
+    planets_jd: f64,
+    moon: Option<MoonSky>,
+    /// The scene time the moon was last worked out at.
+    moon_time: f64,
     refreshed: Option<f64>,
     /// Every star, one per place: those not up have a negative `tan_el`.
     pub stars: Vec<Star>,
@@ -138,20 +225,13 @@ impl Heavens {
         };
         for i in 0..STAR_COUNT {
             let s = star(i);
-            let bright = ((5.5 - s.magnitude) / 7.0).clamp(0.0, 1.0).powf(1.1);
-            let glow = s.magnitude < GLOW_MAGNITUDE;
-            let value = if glow {
-                let up = ((GLOW_MAGNITUDE - s.magnitude) / 3.0).clamp(0.0, 1.0);
-                GLOW_VALUE.0 + (GLOW_VALUE.1 - GLOW_VALUE.0) * up
-            } else {
-                VALUE.0 + (VALUE.1 - VALUE.0) * bright
-            };
+            let (value, cross, glow) = by_magnitude(s.magnitude);
             let hue = tint(s.colour).map(|c| 1.0 - HUE + HUE * c);
             let top = hue.iter().fold(0.0f32, |a, &b| a.max(b));
             let (period, phase, depth) = twinkle(&mut rng);
             looks.push(Look {
                 colour: hue.map(|c| c / top * value),
-                cross: !glow && s.magnitude < CROSS_MAGNITUDE,
+                cross,
                 glow,
                 period,
                 phase,
@@ -184,17 +264,34 @@ impl Heavens {
             });
             faint.push(place);
         }
+        // The planets, after the faint stars: tinted, and steady, as planets shine. Their
+        // brightness is the start's: it changes over weeks.
+        let jd = julian_day(start);
+        for p in PLANETS {
+            let (value, cross, glow) = by_magnitude(planet(p, jd).magnitude as f32);
+            looks.push(Look {
+                colour: p.tint().map(|c| c * value),
+                cross,
+                glow,
+                period: TWINKLE_PERIOD.0,
+                phase: 0.0,
+                depth: 0.0,
+            });
+        }
         let mut heavens = Self {
             observer,
             start,
-            places: vec![[0.0; 3]; STAR_COUNT + FAINT].into_boxed_slice(),
+            places: vec![[0.0; 3]; STAR_COUNT + FAINT + PLANETS.len()].into_boxed_slice(),
             faint: faint.into_boxed_slice(),
             looks: looks.into_boxed_slice(),
             places_jd: f64::NAN,
+            planets_jd: f64::NAN,
+            moon: None,
+            moon_time: f64::NAN,
             refreshed: None,
             stars: Vec::new(),
             cursor: 0,
-            order: vec![0; STAR_COUNT + FAINT].into_boxed_slice(),
+            order: vec![0; STAR_COUNT + FAINT + PLANETS.len()].into_boxed_slice(),
             starts: [0; SECTORS + 1],
             since_sort: 0,
         };
@@ -225,12 +322,17 @@ impl Heavens {
         Self::new(seed, REFERENCE.0, start)
     }
 
-    /// The most stars ever above the horizon at once.
     /// The catalogue's stars, in its order: the figures' lines join these.
     pub fn catalogue(&self) -> &[Star] {
         &self.stars[..STAR_COUNT]
     }
 
+    /// The moon, if it is up, as last worked out.
+    pub fn moon(&self) -> Option<MoonSky> {
+        self.moon
+    }
+
+    /// The most stars ever above the horizon at once.
     pub fn capacity(&self) -> usize {
         self.places.len()
     }
@@ -248,6 +350,10 @@ impl Heavens {
     /// [`REFRESH`] seconds, a share of them each call in proportion to the time passed, so
     /// no frame pays for them all. Allocates nothing.
     pub fn update(&mut self, time: f64) {
+        if self.moon_time.is_nan() || (time - self.moon_time).abs() >= MOON_REFRESH {
+            self.moon = moon_sky(self.observer, self.start + time);
+            self.moon_time = time;
+        }
         let n = self.places.len();
         let due = match self.refreshed {
             None => n,
@@ -271,6 +377,14 @@ impl Heavens {
                 *v = unit(crate::celestial::coords::precess(place, angles));
             }
             self.places_jd = jd;
+        }
+        // The planets move up to a degree and a half a day: worked out again each hour.
+        if self.planets_jd.is_nan() || (self.planets_jd - jd).abs() >= 1.0 / 24.0 {
+            let base = STAR_COUNT + FAINT;
+            for (k, &p) in PLANETS.iter().enumerate() {
+                self.places[base + k] = unit(planet(p, jd).place);
+            }
+            self.planets_jd = jd;
         }
         let horizon = Horizon::new(
             local_sidereal(jd, self.observer.longitude),
@@ -459,6 +573,104 @@ mod tests {
     }
 
     #[test]
+    fn the_planets_stand_where_the_ephemeris_puts_them_and_hold_steady() {
+        // Every ninth night for a year from the reference midnight, at 20:30, midnight and
+        // 04:30, so each planet, the fast ones and the evening and morning ones too, is checked
+        // up in several places.
+        let mut heavens = Heavens::reference(1);
+        let mut seen = [0usize; PLANETS.len()];
+        let times = (0..365).step_by(9).flat_map(|night| {
+            [-3.5f64, 0.0, 4.5].map(|hours| f64::from(night) * 86_400.0 + hours * 3600.0)
+        });
+        for time in times {
+            heavens.update(time);
+            let jd = julian_day(heavens.start + time);
+            let lst = local_sidereal(jd, heavens.observer.longitude);
+            for (k, &p) in PLANETS.iter().enumerate() {
+                let i = STAR_COUNT + FAINT + k;
+                let (s, look) = (heavens.stars[i], heavens.looks[i]);
+                assert_eq!(look.depth, 0.0, "{p:?} twinkles");
+                // The spherical formulae, apart from the drawing's turn of unit vectors.
+                let h = to_horizontal(planet(p, jd).place, lst, heavens.observer.latitude);
+                if !(0.5..70.0).contains(&h.altitude) {
+                    assert!(h.altitude > -0.5 || s.tan_el < 0.0, "{p:?} below but drawn");
+                    continue;
+                }
+                seen[k] += 1;
+                let alt = f64::from(s.tan_el.atan().to_degrees());
+                let az = f64::from(s.azimuth.to_degrees());
+                assert!(
+                    (alt - h.altitude).abs() < 0.05,
+                    "{p:?}: {alt} up, not {}",
+                    h.altitude
+                );
+                let off = (az - h.azimuth + 540.0).rem_euclid(360.0) - 180.0;
+                assert!(off.abs() < 0.1, "{p:?}: bearing {az}, not {}", h.azimuth);
+            }
+        }
+        assert!(seen.iter().all(|&n| n >= 3), "planets seen up: {seen:?}");
+    }
+
+    /// `cargo test --release --lib moon_probe -- --ignored --nocapture`: where the moon
+    /// stands from the reference place, evenings for a month from the reference.
+    #[test]
+    #[ignore]
+    fn moon_probe() {
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        for night in 0..30 {
+            for hours in [-3.0f64, -1.0, 0.0] {
+                let unix = start + f64::from(night) * 86_400.0 + hours * 3600.0;
+                if let Some(m) = moon_sky(REFERENCE.0, unix) {
+                    eprintln!(
+                        "MOON night {night} {hours:+} h: alt {:.1} az {:.1} lit {:.2} limb {:?}",
+                        m.tan_el.atan().to_degrees(),
+                        m.azimuth.to_degrees().rem_euclid(360.0),
+                        m.illuminated,
+                        m.limb
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_moons_bright_limb_faces_where_meeus_puts_it() {
+        // Meeus: the bright limb's position angle chi (48.5) is from north through east; less
+        // the parallactic angle q (14.1), it is from the zenith. Facing the moon with the
+        // zenith up, east is to the left, so the limb points (right, up) = (-sin, cos).
+        let observer = REFERENCE.0;
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        let mut checked = 0;
+        for hour in (0..24 * 30).step_by(7) {
+            let unix = start + f64::from(hour) * 3600.0;
+            let Some(seen) = moon_sky(observer, unix) else {
+                continue;
+            };
+            if seen.tan_el < 0.1 || !(0.03..0.97).contains(&seen.illuminated) {
+                continue;
+            }
+            let jd = julian_day(unix);
+            let the_moon = moon(jd, &sun(jd));
+            let lst = local_sidereal(jd, observer.longitude);
+            let h = (lst - the_moon.place.ra).to_radians();
+            let (phi, dec) = (
+                observer.latitude.to_radians(),
+                the_moon.place.dec.to_radians(),
+            );
+            let q = h.sin().atan2(phi.tan() * dec.cos() - dec.sin() * h.cos());
+            let a = the_moon.bright_limb.to_radians() - q;
+            let want = [-a.sin() as f32, a.cos() as f32];
+            let got = seen.limb;
+            let off = (got[0] * want[1] - got[1] * want[0])
+                .atan2(got[0] * want[0] + got[1] * want[1])
+                .to_degrees();
+            assert!(off.abs() < 3.0, "{hour} h: limb {got:?}, Meeus {want:?}");
+            checked += 1;
+        }
+        assert!(checked > 20, "only {checked} moons checked");
+    }
+
+    #[test]
     fn the_reference_sky_puts_the_southern_cross_where_it_stands() {
         // Worked out apart from this code (a Python script with Meeus 12.4 and 13.5, from J2000
         // places, without precession): at the reference instant Acrux stands 20.4 degrees up at
@@ -481,9 +693,16 @@ mod tests {
         assert!(find(4730).glow && !find(4730).cross);
         assert!(find(4763).cross && !find(4763).glow);
         // About twenty stars glow, all of them catalogue stars.
-        let glowing = heavens.looks.iter().filter(|l| l.glow).count();
+        let glowing = heavens.looks[..STAR_COUNT]
+            .iter()
+            .filter(|l| l.glow)
+            .count();
         assert!((18..=24).contains(&glowing), "{glowing}");
-        assert!(heavens.looks[STAR_COUNT..].iter().all(|l| !l.glow));
+        assert!(
+            heavens.looks[STAR_COUNT..STAR_COUNT + FAINT]
+                .iter()
+                .all(|l| !l.glow)
+        );
     }
 
     #[test]

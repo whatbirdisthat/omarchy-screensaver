@@ -48,7 +48,7 @@ use self::{
     palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
     ship::{Gaze, Ship},
-    sky::{STAR_LAYERS, Star, Sun, gradient, halo_at, twinkle},
+    sky::{STAR_LAYERS, Star, Sun, gradient, halo_at, smoothstep, twinkle},
     terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
 };
@@ -67,6 +67,18 @@ const PIXELS_PER_STAR: usize = 9;
 const CROSS_ARM: f32 = 0.45;
 const GLOW_ARM: f32 = 0.6;
 const GLOW_CORNER: f32 = 0.28;
+/// The moon's angular radius as drawn: two and a half times the real one, as the sun is
+/// drawn large, so its phase reads.
+const MOON_RADIUS: f32 = 0.012;
+/// The sRGB values the lit moon adds at its centre: about 33% luma over the night sky,
+/// under the night's cap.
+const MOON_VALUE: [f32; 3] = [74.0, 76.0, 80.0];
+/// The dark side's share of the light, from the earth.
+const EARTHSHINE: f32 = 0.07;
+const MOON_LIMB_DARK: f32 = 0.2;
+/// The halo's reach in moon radii, and the sRGB value it adds at the limb at full moon.
+const MOON_HALO: f32 = 3.0;
+const MOON_GLOW: f32 = 9.0;
 /// Room for the constellation figures' pixels, past the stars'.
 const FIGURE_PIXELS: usize = 1 << 15;
 /// The sRGB values a figure's line adds at full strength: about 7% luma.
@@ -161,6 +173,65 @@ struct StarPixel {
     x: u32,
     y: u32,
     colour: [f32; 3],
+}
+
+/// The moon on one frame, in half-resolution pixels: off every frame, or at zero strength,
+/// when it is down.
+#[derive(Clone, Copy)]
+struct MoonSpot {
+    x: f32,
+    y: f32,
+    radius: f32,
+    /// The bright limb's direction on the frame: right and down.
+    limb: [f32; 2],
+    /// Where the terminator crosses the limb's axis, as a share of the half-chord: 1 - 2k
+    /// for an illuminated fraction k (-1 full, 1 new).
+    terminator: f32,
+    /// The halo's strength, by how much of the moon is lit.
+    lit: f32,
+    strength: f32,
+}
+
+impl MoonSpot {
+    const DOWN: Self = Self {
+        x: SUN_AWAY,
+        y: SUN_AWAY,
+        radius: 1.0,
+        limb: [0.0, -1.0],
+        terminator: 1.0,
+        lit: 0.0,
+        strength: 0.0,
+    };
+}
+
+fn moon_spot(projector: &Projector, moon: Option<heavens::MoonSky>, mood: &Mood) -> MoonSpot {
+    let Some(moon) = moon.filter(|_| mood.moon > 0.0) else {
+        return MoonSpot::DOWN;
+    };
+    let Some((x, y)) = projector.project(moon.azimuth, moon.tan_el) else {
+        return MoonSpot::DOWN;
+    };
+    MoonSpot {
+        x,
+        y,
+        radius: projector.focal * MOON_RADIUS.tan(),
+        limb: [moon.limb[0], -moon.limb[1]],
+        terminator: 1.0 - 2.0 * moon.illuminated,
+        lit: moon.illuminated,
+        strength: mood.moon,
+    }
+}
+
+/// How lit the moon's face is at (u, v), in radii from its centre on the frame: 1 on its
+/// bright side of the terminator, `EARTHSHINE` on the dark side, softened over about a pixel
+/// at `radius` pixels. The terminator is an ellipse across the limb's axis: at distance
+/// `across` from the axis it sits `terminator` of the half-chord along it.
+fn moon_light(u: f32, v: f32, spot: &MoonSpot) -> f32 {
+    let along = u * spot.limb[0] + v * spot.limb[1];
+    let across = v * spot.limb[0] - u * spot.limb[1];
+    let half = (1.0 - across * across).max(0.0).sqrt();
+    let lit = smoothstep(-0.5, 0.5, (along - spot.terminator * half) * spot.radius);
+    EARTHSHINE + (1.0 - EARTHSHINE) * lit
 }
 
 /// The sun on one frame, in half-resolution pixels.
@@ -464,6 +535,7 @@ impl Scene {
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
         let projector = full.scaled(2.0);
         let sun = sun_spot(&projector, &real_sun);
+        let moon = moon_spot(&projector, heavens.moon(), mood);
 
         let started = Instant::now();
         sky_rows(&mut target.rows, projector.horizon, projector.focal, mood);
@@ -543,6 +615,7 @@ impl Scene {
             star_row_start,
             halo,
             sun,
+            moon,
             horizon: projector.horizon,
             focal: projector.focal,
             gain,
@@ -1288,6 +1361,7 @@ struct Compose<'a> {
     star_row_start: &'a [u32],
     halo: &'a [[f32; 3]],
     sun: SunSpot,
+    moon: MoonSpot,
     horizon: f32,
     /// The scenery's focal length, for the sea's distance at each row.
     focal: f32,
@@ -1317,6 +1391,8 @@ impl Compose<'_> {
             &self.star_rows[self.star_row_start[y] as usize..self.star_row_start[y + 1] as usize];
         let sun_dy = yc - self.sun.y;
         let sun_row = sun_dy.abs() < self.sun.radius * sky::HALO_REACH;
+        let moon_dy = yc - self.moon.y;
+        let moon_row = self.moon.strength > 0.0 && moon_dy.abs() < self.moon.radius * MOON_HALO;
         let clouds_row = QuarterRow::new(|q| clouds.row(q), self.quarter_height, y);
         let mut segment = [[0.0f32; 3]; SEGMENT];
         let mut cloud = [[0.0f32; 4]; SEGMENT];
@@ -1361,6 +1437,9 @@ impl Compose<'_> {
                         *c += s;
                     }
                 }
+            }
+            if moon_row {
+                self.add_moon(colours, start, moon_dy, base);
             }
             let cloud = &mut cloud[..end - start];
             clouds_row.fill(start, cloud);
@@ -1446,6 +1525,37 @@ impl Compose<'_> {
                 let (disc, cover) = self.mood.sun_disc(r, self.sun.radius);
                 for (c, d) in c.iter_mut().zip(disc) {
                     *c += (d - *c) * cover;
+                }
+            }
+        }
+    }
+
+    /// Lays the moon over `colours`, the row segment starting at column `start`, on a row `dy`
+    /// pixels below its centre: a faint halo, then the disc, which hides the stars behind it
+    /// (the sky's own colour, `base`, and the moon's light over it).
+    fn add_moon(&self, colours: &mut [[f32; 3]], start: usize, dy: f32, base: [f32; 3]) {
+        let moon = &self.moon;
+        let reach = moon.radius * MOON_HALO;
+        let end = start + colours.len();
+        let x0 = ((moon.x - reach).floor().max(start as f32) as usize).min(end);
+        let x1 = ((moon.x + reach).ceil().max(0.0) as usize).clamp(x0, end);
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - moon.x;
+            let r = (dx * dx + dy * dy).sqrt() / moon.radius;
+            let c = &mut colours[x - start];
+            let fall = 1.0 - smoothstep(1.0, MOON_HALO, r);
+            let glow = MOON_GLOW * moon.lit * moon.strength * fall * fall;
+            for c in c.iter_mut() {
+                *c += glow;
+            }
+            let cover = ((1.0 - r) * moon.radius + 0.5).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                let light = moon_light(dx / moon.radius, dy / moon.radius, moon);
+                // A little darker toward the limb.
+                let limb = 1.0 - MOON_LIMB_DARK * (1.0 - (1.0 - r * r).max(0.0).sqrt());
+                let shade = light * limb * moon.strength;
+                for ((c, m), b) in c.iter_mut().zip(MOON_VALUE).zip(base) {
+                    *c += (b + glow + m * shade - *c) * cover;
                 }
             }
         }
@@ -1785,6 +1895,42 @@ mod tests {
         );
         assert!(target.star_pixels.is_empty(), "figures with figures 0");
         assert_eq!((mood::DAWN.figures, mood::GLOAMING.figures), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_moon_is_lit_on_its_bright_limbs_side_by_its_phase() {
+        let spot = |k: f32| MoonSpot {
+            x: 0.0,
+            y: 0.0,
+            radius: 8.0,
+            limb: [1.0, 0.0],
+            terminator: 1.0 - 2.0 * k,
+            lit: k,
+            strength: 1.0,
+        };
+        let dark = EARTHSHINE + 0.01;
+        // Full, all lit; new, earthshine only.
+        for (u, v) in [(0.0, 0.0), (0.6, 0.3), (-0.6, -0.3), (0.0, 0.9)] {
+            assert!(moon_light(u, v, &spot(1.0)) > 0.99, "full at {u} {v}");
+            let new = moon_light(u, v, &spot(0.0));
+            assert!((new - EARTHSHINE).abs() < 0.01, "new at {u} {v}: {new}");
+        }
+        // Half: lit toward the limb only. A crescent: only near the limb. Gibbous: past the
+        // centre.
+        let half = spot(0.5);
+        assert!(moon_light(0.5, 0.0, &half) > 0.99 && moon_light(-0.5, 0.0, &half) < dark);
+        let crescent = spot(0.15);
+        assert!(moon_light(0.9, 0.0, &crescent) > 0.99);
+        assert!(moon_light(0.4, 0.0, &crescent) < dark);
+        let gibbous = spot(0.85);
+        assert!(moon_light(-0.4, 0.0, &gibbous) > 0.99);
+        assert!(moon_light(-0.9, 0.0, &gibbous) < dark);
+        // The limb straight up the frame (y grows down).
+        let up = MoonSpot {
+            limb: [0.0, -1.0],
+            ..half
+        };
+        assert!(moon_light(0.0, -0.5, &up) > 0.99 && moon_light(0.0, 0.5, &up) < dark);
     }
 
     #[test]
