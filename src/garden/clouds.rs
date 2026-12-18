@@ -5,54 +5,121 @@ use super::{render::View, sky::Light};
 use crate::skyfall::{
     camera::Projector,
     clouds::{CloudFrame, Clouds, MAX_LIGHTS},
-    fb::{MAX_BANDS, costed_starts},
     mood::{DAWN, GLOAMING, Mood, NIGHT},
 };
 
 /// After a size's first frame each frame redraws one cloud row in this many.
 const PHASES: usize = 8;
 
-/// The share of the sky skyfall's field covers at no cover shift, and how fast the share
-/// grows with the shift below and above it: measured by `cover_calibration` (0.21 at a shift
-/// of -0.5, 0.498 at 0, 0.829 at +0.5).
-const COVER_MID: f32 = 0.498;
-const COVER_SLOPE_DOWN: f32 = 0.576;
-const COVER_SLOPE_UP: f32 = 0.662;
-/// The least share the field covers, at the largest shift down: less cloud than this fades.
-const COVER_LEAST: f32 = COVER_MID - 0.5 * COVER_SLOPE_DOWN;
+/// The share of the sky skyfall's field covers at each cover shift, measured by
+/// `cover_calibration` (a quarter pixel under cloud where it lets less than half the sky
+/// through); rising with the shift.
+const COVER: [(f32, f32); 15] = [
+    (-0.5, 0.210),
+    (-0.4, 0.259),
+    (-0.3, 0.319),
+    (-0.2, 0.380),
+    (-0.1, 0.440),
+    (0.0, 0.498),
+    (0.1, 0.565),
+    (0.2, 0.644),
+    (0.3, 0.713),
+    (0.4, 0.774),
+    (0.5, 0.829),
+    (0.6, 0.885),
+    (0.7, 0.950),
+    (1.0, 0.970),
+    // Past here the share barely grows (0.981 at 2.0): the field's own gaps.
+    (1.5, 0.980),
+];
+
+/// The share of the sky `oktas` (0 to 8) should cover: the oktas' own up to half, then
+/// rising faster so that seven and eight read as an overcast.
+pub fn share_for(oktas: f32) -> f32 {
+    let oktas = oktas.clamp(0.0, 8.0);
+    if oktas <= 4.0 {
+        oktas / 8.0
+    } else {
+        (0.5 + (oktas - 4.0) / 6.0).min(1.0)
+    }
+}
 
 /// The cover shift for `oktas` (0 to 8) and how much of the clouds show: the whole field at
 /// the share of the sky the oktas say, fading out below the least it can cover.
 pub fn cover_for(oktas: f32) -> (f32, f32) {
-    let share = (oktas / 8.0).clamp(0.0, 1.0);
-    if share < COVER_LEAST {
-        return (-0.5, share / COVER_LEAST);
+    let share = share_for(oktas);
+    let (least, most) = (COVER[0], COVER[COVER.len() - 1]);
+    if share < least.1 {
+        return (least.0, share / least.1);
     }
-    let shift = if share < COVER_MID {
-        (share - COVER_MID) / COVER_SLOPE_DOWN
-    } else {
-        (share - COVER_MID) / COVER_SLOPE_UP
-    };
-    (shift.clamp(-0.5, 0.5), 1.0)
+    if share >= most.1 {
+        return (most.0, 1.0);
+    }
+    let upper = COVER
+        .iter()
+        .position(|c| c.1 > share)
+        .unwrap_or(COVER.len() - 1);
+    let (a, b) = (COVER[upper - 1], COVER[upper]);
+    (a.0 + (b.0 - a.0) * (share - a.1) / (b.1 - a.1), 1.0)
 }
 
-/// Which two moods' cloud colours the sky is between, and how far from the first: night
-/// after dark, dawn's while the sun climbs, the gloaming's as it falls, blended through
-/// twilight and across midday.
+/// Moonlit cloud for the garden's night: cool blue-grey, as dim as skyfall's night clouds
+/// (each stop at about the luma of the night ramp's).
+pub static MOONLIT: Mood = Mood {
+    name: "moonlit",
+    cloud_dark: &[
+        (0.0, 0x020306),
+        (0.45, 0x05060b),
+        (0.8, 0x08090f),
+        (1.0, 0x0a0c12),
+    ],
+    cloud_lit: &[(0.0, 0x171a22), (0.45, 0x1f222c), (1.0, 0x33384a)],
+    ..NIGHT
+};
+
+/// Daylight cloud for the garden: soft grey-white, no brighter than the gloaming's (each
+/// stop at about the luma of the gloaming ramp's).
+pub static GREY_DAY: Mood = Mood {
+    name: "grey day",
+    cloud_dark: &[
+        (0.0, 0x1c1e24),
+        (0.45, 0x24262c),
+        (0.8, 0x2c2e34),
+        (1.0, 0x32343a),
+    ],
+    cloud_lit: &[(0.0, 0x3c3f45), (0.45, 0x5d6064), (1.0, 0x858688)],
+    ..GLOAMING
+};
+
+/// The garden's cloud moods, in the order `set` keys them.
+const MOODS: [&Mood; 4] = [&MOONLIT, &DAWN, &GLOAMING, &GREY_DAY];
+
+/// The sun's height by which the day's clouds are wholly grey-white, and from which they
+/// start to turn: under it, dawn's colours in the morning and the gloaming's in the evening.
+pub const GREY_FROM: f32 = 4.0;
+pub const GREY_BY: f32 = 24.0;
+
+/// Which two moods' cloud colours the sky is between, and how far from the first: moonlit
+/// after dark, dawn's while the sun is low in the morning and the gloaming's in the evening,
+/// grey-white once it is high, blended through twilight and as it climbs.
 pub fn mood_for(altitude: f32, azimuth: f32) -> (&'static Mood, &'static Mood, f32) {
     let smooth = |a: f32, b: f32, x: f32| {
         let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    // East of the meridian it is morning: the sun in the eastern half of the sky. Out of the
-    // tropics the sun rises and sets well east or west (55 to 125 degrees, 235 to 305 at the
-    // Dandenongs), past this blend, so the twilight's single day mood meets the day's blend.
-    let morning = smooth(-0.35, 0.35, azimuth.to_radians().sin());
+    // East of the meridian it is morning. The low sun's mood switches only where nothing
+    // shows it: at the meridian, where the noon sun is higher than GREY_BY all year at the
+    // Dandenongs (28.7 degrees at midwinter), and on the southern side, where the sun is
+    // far below the horizon at midnight.
+    let low = if azimuth.to_radians().sin() > 0.0 {
+        &DAWN
+    } else {
+        &GLOAMING
+    };
     if altitude < 0.0 {
-        let day = if morning > 0.5 { &DAWN } else { &GLOAMING };
-        return (&NIGHT, day, smooth(-8.0, 0.0, altitude));
+        return (&MOONLIT, low, smooth(-8.0, 0.0, altitude));
     }
-    (&GLOAMING, &DAWN, morning)
+    (low, &GREY_DAY, smooth(GREY_FROM, GREY_BY, altitude))
 }
 
 pub struct Sky {
@@ -99,12 +166,7 @@ impl Sky {
         }
         (self.cover, self.showing) = (cover, showing);
         let (a, b, t) = mood_for(light.altitude, light.azimuth);
-        let index = |m: &Mood| {
-            [&NIGHT, &DAWN, &GLOAMING]
-                .iter()
-                .position(|n| std::ptr::eq(*n, m))
-                .unwrap_or(0)
-        };
+        let index = |m: &Mood| MOODS.iter().position(|n| std::ptr::eq(*n, m)).unwrap_or(0);
         let key = (index(a), index(b), t);
         let (ka, kb, kt) = self.moods;
         if (ka, kb) != (key.0, key.1) || (kt - t).abs() > 0.01 {
@@ -129,8 +191,8 @@ impl Sky {
         &self.quarter[q * w..(q + 1) * w]
     }
 
-    /// Draws the clouds a frame redraws for a `half` sized buffer whose sky shows only above
-    /// half-resolution row `sky_rows`.
+    /// Draws the clouds a frame redraws, on this thread: for tests and calibration.
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         view: &View,
@@ -138,8 +200,23 @@ impl Sky {
         time: f64,
         half: (usize, usize),
         sky_rows: usize,
-        threads: usize,
     ) {
+        let work = self.work(view, light, time, half, sky_rows);
+        work.clouds
+            .render_rows(work.quarter, work.width, 0, work.height, &work.frame);
+    }
+
+    /// The clouds a frame redraws for a `half` sized buffer whose sky shows only above
+    /// half-resolution row `sky_rows`: for the sky pass to draw, in its own threads, before
+    /// it blends them.
+    pub fn work(
+        &mut self,
+        view: &View,
+        light: &Light,
+        time: f64,
+        half: (usize, usize),
+        sky_rows: usize,
+    ) -> Work<'_> {
         let (qw, qh) = (half.0.div_ceil(2), half.1.div_ceil(2));
         if self.size != (qw, qh) {
             self.quarter = vec![[0.0, 0.0, 0.0, 1.0]; qw * qh];
@@ -196,27 +273,28 @@ impl Sky {
         self.frames += 1;
         // Quarter rows down to the lowest sky, and one for the bilinear sample under it.
         let rows = (sky_rows.div_ceil(2) + 1).min(qh);
-        let band = &mut self.quarter[..rows * qw];
-        let clouds = &self.clouds;
-        if threads <= 1 {
-            clouds.render_rows(band, qw, 0, qh, &frame);
-            return;
+        Work {
+            clouds: &self.clouds,
+            quarter: &mut self.quarter[..rows * qw],
+            width: qw,
+            height: qh,
+            frame,
+            showing: self.showing,
         }
-        let starts = costed_starts(rows, threads, |y| frame.row_cost(y, qh));
-        let frame = &frame;
-        std::thread::scope(|scope| {
-            let mut rest = band;
-            for b in 0..MAX_BANDS {
-                let (first, end) = (starts[b], starts[b + 1]);
-                if end <= first {
-                    continue;
-                }
-                let (these, after) = std::mem::take(&mut rest).split_at_mut((end - first) * qw);
-                rest = after;
-                scope.spawn(move || clouds.render_rows(these, qw, first, qh, frame));
-            }
-        });
     }
+}
+
+/// One frame's clouds to draw: the field, the quarter rows to draw it into (from the top,
+/// as many as the sky needs), the quarter buffer's size and the frame. The rows past
+/// `quarter` are never read.
+pub struct Work<'a> {
+    pub clouds: &'a Clouds,
+    pub quarter: &'a mut [[f32; 4]],
+    pub width: usize,
+    pub height: usize,
+    pub frame: CloudFrame,
+    /// How much of the clouds show, from the oktas.
+    pub showing: f32,
 }
 
 #[cfg(test)]
@@ -227,9 +305,14 @@ mod tests {
     #[test]
     fn oktas_set_the_cover_and_a_clear_sky_draws_none() {
         assert_eq!(cover_for(0.0).1, 0.0);
-        assert_eq!(cover_for(8.0), (0.5, 1.0));
         let (mid, showing) = cover_for(4.0);
         assert!(mid.abs() < 0.01 && showing == 1.0, "{mid}");
+        // Seven and eight oktas are an overcast: the most cover the field has.
+        let most = COVER[COVER.len() - 1];
+        assert!(most.1 > 0.97, "the field covers at most {}", most.1);
+        assert_eq!(cover_for(8.0), (most.0, 1.0));
+        assert_eq!(cover_for(7.0), (most.0, 1.0));
+        assert!(cover_for(6.0).0 < most.0);
         let mut last = (-1.0, 0.0);
         for k in 0..=80 {
             let now = cover_for(k as f32 / 10.0);
@@ -241,37 +324,89 @@ mod tests {
         }
     }
 
+    /// As a weight on each of the garden's moods.
+    fn weights(alt: f32, az: f32) -> [f32; 4] {
+        let (a, b, t) = mood_for(alt, az);
+        let mut w = [0.0f32; 4];
+        let i = |m: &Mood| MOODS.iter().position(|n| std::ptr::eq(*n, m)).unwrap();
+        w[i(a)] += 1.0 - t;
+        w[i(b)] += t;
+        w
+    }
+
     #[test]
     fn cloud_colours_follow_the_sun_without_a_jump() {
-        let key = |alt: f32, az: f32| {
-            let (a, b, t) = mood_for(alt, az);
-            // As a weight on each of night, dawn and the gloaming.
-            let mut w = [0.0f32; 3];
-            let i = |m: &Mood| {
-                [&NIGHT, &DAWN, &GLOAMING]
-                    .iter()
-                    .position(|n| std::ptr::eq(*n, m))
-                    .unwrap()
-            };
-            w[i(a)] += 1.0 - t;
-            w[i(b)] += t;
-            w
+        assert_eq!(weights(-20.0, 180.0), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(weights(2.0, 80.0), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(weights(2.0, 280.0), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(weights(40.0, 10.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(weights(40.0, 350.0), [0.0, 0.0, 0.0, 1.0]);
+        // The real sun at Ferny Creek a minute at a time, every fifth day of a year: each
+        // step moves the colours only a little, and dawn's and the gloaming's trade places
+        // only when neither shows.
+        use crate::celestial::time::unix_from_civil;
+        use crate::garden::sky::sun_position;
+        let (lat, lon) = (-37.8748, 145.3497);
+        let start = unix_from_civil(2026, 1, 1, 0, 0, 0.0);
+        let at = |minute: i64| {
+            let sun = sun_position(start + minute as f64 * 60.0, lat, lon);
+            (sun.altitude as f32, sun.azimuth as f32)
         };
-        assert_eq!(key(-20.0, 180.0), [1.0, 0.0, 0.0]);
-        assert_eq!(key(20.0, 80.0), [0.0, 1.0, 0.0]);
-        assert_eq!(key(20.0, 280.0), [0.0, 0.0, 1.0]);
-        // A day's sun, from before dawn in the east round to after dusk in the west: each
-        // small step moves the colours only a little.
-        let mut last = key(-20.0, 100.0);
-        for k in 0..=2880 {
-            let f = k as f32 / 2880.0;
-            // Rising in the east-north-east, round through the north, setting west-north-west.
-            let az = 100.0 - 200.0 * f;
-            let alt = -20.0 + 160.0 * f * (1.0 - f) * 4.0 * 0.5;
-            let now = key(alt, az.rem_euclid(360.0));
-            let step: f32 = (0..3).map(|i| (now[i] - last[i]).abs()).sum();
-            assert!(step < 0.05, "alt {alt} az {az}: {now:?} after {last:?}");
-            last = now;
+        let mut steps = 0;
+        for day in (0..365).step_by(5) {
+            let first = day * 1440;
+            let (alt, az) = at(first);
+            let mut last = (weights(alt, az), az.to_radians().sin());
+            for minute in first + 1..=first + 1440 {
+                let (alt, az) = at(minute);
+                let now = (weights(alt, az), az.to_radians().sin());
+                let step: f32 = (0..4).map(|i| (now.0[i] - last.0[i]).abs()).sum();
+                assert!(
+                    step < 0.1,
+                    "day {day} alt {alt} az {az}: {:?} after {:?}",
+                    now.0,
+                    last.0
+                );
+                if (now.1 > 0.0) != (last.1 > 0.0) {
+                    assert!(
+                        now.0[1] + now.0[2] == 0.0,
+                        "day {day}: the low sun's mood switched in view at alt {alt} az {az}"
+                    );
+                    steps += 1;
+                }
+                last = now;
+            }
+        }
+        // The sun crossed the meridian twice a day, so the switch was seen.
+        assert!(steps >= 140, "{steps} meridian crossings");
+    }
+
+    #[test]
+    fn night_and_day_clouds_are_grey_and_no_brighter_than_their_rules() {
+        use crate::skyfall::sky::gradient;
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        for (ours, theirs) in [(&MOONLIT, &NIGHT), (&GREY_DAY, &GLOAMING)] {
+            for (a, b) in [
+                (ours.cloud_dark, theirs.cloud_dark),
+                (ours.cloud_lit, theirs.cloud_lit),
+            ] {
+                for k in 0..=20 {
+                    let at = k as f32 / 20.0;
+                    let (c, rule) = (gradient(a, at), gradient(b, at));
+                    // As bright as the ramp it stands for, near enough, and never brighter.
+                    assert!(
+                        luma(c) <= luma(rule) + 1.5 && luma(c) >= luma(rule) - 6.0,
+                        "{} at {at}: {c:?} against {rule:?}",
+                        ours.name
+                    );
+                    // Grey or cool: blue at least red, and red and green near each other.
+                    assert!(
+                        c[2] >= c[0] && (c[0] - c[1]).abs() <= 8.0,
+                        "{} at {at}: {c:?} is not a cool grey",
+                        ours.name
+                    );
+                }
+            }
         }
     }
 
@@ -282,8 +417,8 @@ mod tests {
         let light = light(30.0, 300.0);
         let (w, h) = (480, 270);
         let mut sky = Sky::new(3);
-        for k in 0..=20 {
-            let shift = -0.5 + k as f32 * 0.05;
+        for k in 0..=25 {
+            let shift = -0.5 + k as f32 * 0.1;
             sky.cover = shift;
             let (mut cloudy, mut total) = (0usize, 0usize);
             for (i, yaw) in [0.0f32, 1.3, 2.6, 3.9, 5.2].iter().enumerate() {
@@ -296,7 +431,7 @@ mod tests {
                 };
                 let view = View::new(&pose, w, h);
                 sky.frames = 0;
-                sky.draw(&view, &light, 100.0 + i as f64 * 900.0, (w, h), h, 1);
+                sky.draw(&view, &light, 100.0 + i as f64 * 900.0, (w, h), h);
                 let rows = (view.horizon / 2.0) as usize;
                 for q in 0..rows.min(sky.size.1) {
                     for p in sky.row(q) {
