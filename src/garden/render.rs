@@ -331,6 +331,10 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
                 row[1] + light.glow[1] * g,
                 row[2] + light.glow[2] * g,
             ];
+            if g > 0.01 {
+                // The glow by a low sun stays under the light's peak, as the disc does.
+                rgb = cap_luma(rgb, light.peak);
+            }
             if let Some((sx, sy, r)) = disc {
                 let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
                 let d2 = (dx * dx + dy * dy) / (r * r);
@@ -801,6 +805,36 @@ pub fn lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_low_sun_glows_no_brighter_than_the_light_peak() {
+        use super::super::{camera::Pose, sky::light};
+        use crate::skyfall::palette::luma_stats;
+        // An open horizon, looking at the sun: nothing in the way of its glow.
+        for altitude in [0.5f32, 3.0, 7.0, 15.0, 40.0] {
+            let light = light(altitude, 290.0);
+            let pose = Pose {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                yaw: 290f32.to_radians(),
+                pitch: 0.0,
+            };
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+            sky(&mut buffers, &view, &light);
+            let mut canvas = vec![0u8; 640 * 360 * 4];
+            buffers.fb.upscale_into(&mut canvas, 640, 360, 1);
+            let max = luma_stats(&canvas).max as f32;
+            // The dither may round a pixel up a step.
+            assert!(
+                max <= light.peak + 0.015,
+                "sun at {altitude}: max luma {max} over the peak {}",
+                light.peak
+            );
+        }
+    }
 
     #[test]
     fn the_land_is_the_same_on_any_number_of_threads() {
