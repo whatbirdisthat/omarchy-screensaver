@@ -169,6 +169,8 @@ pub struct Config {
     pub cloud_station: &'static Station,
     /// `None` is `"off"`.
     pub clock: Option<Clock>,
+    /// Whether the night sky shows the constellation figures.
+    pub constellations: bool,
 }
 
 impl Default for Config {
@@ -177,6 +179,7 @@ impl Default for Config {
             station: &STATIONS[DEFAULT_STATION],
             cloud_station: &CLOUD_STATIONS[DEFAULT_CLOUD_STATION],
             clock: Some(Clock::default()),
+            constellations: true,
         }
     }
 }
@@ -187,6 +190,7 @@ pub struct Flags {
     pub station: Option<String>,
     pub cloud_station: Option<String>,
     pub clock: Option<String>,
+    pub constellations: Option<String>,
 }
 
 /// The settings from `~/.config/omarchy/shell.json` and `flags`, warning on stderr about any
@@ -240,6 +244,15 @@ pub fn resolve(shell_json: Option<&str>, flags: &Flags, warn: &mut dyn FnMut(Str
     if let Some(value) = setting("clock") {
         config.clock = clock_from_json(value, warn);
     }
+    if let Some(value) = setting("constellations") {
+        match value {
+            Value::Bool(on) => config.constellations = *on,
+            other => warn(format!(
+                "constellations {} should be true or false; using true",
+                other.describe()
+            )),
+        }
+    }
 
     if let Some(name) = &flags.station {
         set_station(
@@ -261,6 +274,16 @@ pub fn resolve(shell_json: Option<&str>, flags: &Flags, warn: &mut dyn FnMut(Str
     }
     if let Some(spec) = &flags.clock {
         config.clock = clock_from_flag(spec, warn);
+    }
+    if let Some(word) = &flags.constellations {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" => config.constellations = true,
+            "off" | "false" => config.constellations = false,
+            _ => warn(format!(
+                "--constellations {word:?} is not on or off; using {}",
+                if config.constellations { "on" } else { "off" }
+            )),
+        }
     }
     config
 }
@@ -436,7 +459,7 @@ impl fmt::Display for Config {
         writeln!(f, "station        {}", self.station)?;
         writeln!(f, "cloud_station  {}", self.cloud_station)?;
         match &self.clock {
-            None => writeln!(f, "clock          off"),
+            None => writeln!(f, "clock          off")?,
             Some(clock) => {
                 let style = match clock.style {
                     ClockStyle::Digital => "digital (24-hour)",
@@ -454,9 +477,11 @@ impl fmt::Display for Config {
                     ClockSize::Large => "large".to_owned(),
                     ClockSize::Pixels(px) => format!("{px} px"),
                 };
-                writeln!(f, "clock          {style}, {position}, {size}")
+                writeln!(f, "clock          {style}, {position}, {size}")?;
             }
         }
+        let figures = if self.constellations { "on" } else { "off" };
+        writeln!(f, "constellations {figures}")
     }
 }
 
@@ -616,12 +641,47 @@ mod tests {
     }
 
     #[test]
+    fn constellations_default_on_and_the_file_and_flag_can_turn_them_off() {
+        assert!(Config::default().constellations);
+        let file = |v: &str| {
+            from_json(&format!(
+                r#"{{"screensaver": {{"walled_garden": {{"constellations": {v}}}}}}}"#
+            ))
+        };
+        let (config, warnings) = file("false");
+        assert!(
+            !config.constellations && warnings.is_empty(),
+            "{warnings:?}"
+        );
+        assert!(file("true").0.constellations);
+        let (config, warnings) = file("\"no\"");
+        assert!(config.constellations && warnings.len() == 1, "{warnings:?}");
+        let flag = |word: &str, text: Option<&str>| {
+            let flags = Flags {
+                constellations: Some(word.into()),
+                ..Flags::default()
+            };
+            resolved(text, &flags)
+        };
+        let off = r#"{"screensaver": {"walled_garden": {"constellations": false}}}"#;
+        assert!(!flag("off", None).0.constellations);
+        assert!(flag("ON", Some(off)).0.constellations);
+        let (config, warnings) = flag("dim", Some(off));
+        assert!(
+            !config.constellations && warnings.len() == 1,
+            "{warnings:?}"
+        );
+        assert!(config.to_string().contains("constellations off"));
+    }
+
+    #[test]
     fn flags_override_the_file() {
         let text = r#"{"screensaver": {"walled_garden": {"station": "Viewbank", "clock": "off"}}}"#;
         let flags = Flags {
             station: Some("99827".into()),
             cloud_station: Some("essendon".into()),
             clock: Some("analog, bottom-right, 64".into()),
+            constellations: None,
         };
         let (config, warnings) = resolved(Some(text), &flags);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -649,6 +709,7 @@ mod tests {
             station: Some("Atlantis".into()),
             cloud_station: None,
             clock: Some("analog,sideways".into()),
+            constellations: None,
         };
         let (config, warnings) = resolved(Some(text), &flags);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
