@@ -172,15 +172,23 @@ const OUTLINE_LIFT: f32 = 1.18;
 
 /// `rgb` with its luma eased above SKY_KNEE so that it never reaches SKY_CEILING, and is
 /// unchanged below: smooth, so a gradient stays a gradient rather than a flat plateau.
+#[cfg(test)]
 fn soften_sky(rgb: [f32; 3]) -> [f32; 3] {
-    let y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0;
-    if y <= SKY_KNEE {
-        return rgb;
-    }
-    let over = y - SKY_KNEE;
-    let eased = SKY_KNEE + over / (1.0 + over / (SKY_CEILING - SKY_KNEE));
-    let k = eased / y;
+    let k = sky_ease(luma(rgb));
     rgb.map(|c| c * k)
+}
+
+/// Luma (0..1) of an sRGB colour in 0..255.
+fn luma(rgb: [f32; 3]) -> f32 {
+    (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+}
+
+/// What [`soften_sky`] scales a colour of luma `y` by: 1 up to the knee. Branchless, so the
+/// sky's loop can vectorise.
+fn sky_ease(y: f32) -> f32 {
+    let over = (y - SKY_KNEE).max(0.0);
+    let eased = SKY_KNEE + over / (1.0 + over * (1.0 / (SKY_CEILING - SKY_KNEE)));
+    (eased / y.max(1e-6)).min(1.0)
 }
 
 /// The frame's buffers, sized to the canvas.
@@ -347,18 +355,27 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
         let row = buffers.sky_rows[y];
         let glow_row = buffers.glow_rows[y];
         let base = y * w;
+        // The row's brightest is its colour with the whole glow: if even that is under the
+        // knee, nothing on the row needs easing.
+        // Luma is linear in the glow: the row's own, and the glow's at full strength.
+        let (row_luma, glow_luma) = (luma(row), luma(light.glow));
+        let eases = row_luma + glow_luma * glow_row > SKY_KNEE;
         for x in 0..w {
             if y >= buffers.open[x] {
                 continue;
             }
             let g = glow_row * buffers.glow_columns[x];
-            let mut rgb = [
-                row[0] + light.glow[0] * g,
-                row[1] + light.glow[1] * g,
-                row[2] + light.glow[2] * g,
-            ];
             // The low sun's glow, and a golden horizon, stay under the sky's ceiling.
-            rgb = soften_sky(rgb);
+            let k = if eases {
+                sky_ease(row_luma + glow_luma * g)
+            } else {
+                1.0
+            };
+            let mut rgb = [
+                (row[0] + light.glow[0] * g) * k,
+                (row[1] + light.glow[1] * g) * k,
+                (row[2] + light.glow[2] * g) * k,
+            ];
             if let Some((sx, sy, r)) = disc {
                 let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
                 let d2 = (dx * dx + dy * dy) / (r * r);
