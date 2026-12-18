@@ -2258,10 +2258,18 @@ mod tests {
         let terrain = Terrain::new(6);
         let f = frame(222.2);
         terrain.warm(f.time);
-        let (mut stopped_short, mut checked) = (0, 0);
-        for l in 0..terrain.levels.len() {
+        let (mut stopped_short, mut checked, mut columns) = (0, 0, 0);
+        // The grid lies at 45 degrees: looking north, the walk runs along rows; looking
+        // south-east, along columns.
+        let east = TerrainFrame {
+            sin_yaw: FRAC_1_SQRT_2 as f32,
+            cos_yaw: -FRAC_1_SQRT_2 as f32,
+            ..f
+        };
+        for (l, f) in (0..terrain.levels.len()).flat_map(|l| [(l, f), (l, east)]) {
             terrain.prepare(l, &f);
             let data = terrain.levels[l].read().unwrap();
+            columns += usize::from(!data.rows_major);
             let reaches = |rows: (f32, f32), r: usize, c: usize| {
                 let ys = [(r, c), (r, c + 1), (r + 1, c + 1), (r + 1, c)]
                     .map(|(r, c)| data.vertex(r, c).sy);
@@ -2303,6 +2311,7 @@ mod tests {
         // Positive controls: cells were compared, and some walks did stop early.
         assert!(checked > 1000, "{checked}");
         assert!(stopped_short > 0);
+        assert!(columns > 0, "no walk ran along columns");
     }
 
     /// Fills the faces far to near, each overwriting the pixel centres it covers: the painter's
