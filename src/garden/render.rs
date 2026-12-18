@@ -4,7 +4,11 @@
 //! against the land, and the clock on top. Buffers are made at a new size; a frame allocates
 //! nothing.
 
-use std::f32::consts::TAU;
+use std::{
+    f32::consts::TAU,
+    sync::{Barrier, RwLock},
+    time::Instant,
+};
 
 use super::{
     camera::{Drift, Pose},
@@ -15,7 +19,7 @@ use super::{
 };
 use crate::skyfall::{
     clouds::QuarterRow,
-    fb::{Fb, MAX_BANDS, costed_starts},
+    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     vector::{Band, End, line},
 };
@@ -322,14 +326,16 @@ pub(super) fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
 }
 
 /// The sky over the whole half-resolution buffer: a dithered gradient from the horizon's colour
-/// to the zenith's, the sun's glow on its side, and its disc when it is up.
+/// to the zenith's, the sun's glow on its side, its disc when it is up, and the clouds over
+/// them. One set of threads draws the clouds' rows and then, once all are drawn, the sky's.
+/// Gives the milliseconds until the clouds were drawn.
 pub fn sky(
     buffers: &mut Buffers,
     view: &View,
     light: &Light,
-    clouds: Option<&clouds::Sky>,
+    clouds: Option<clouds::Work>,
     threads: usize,
-) {
+) -> f32 {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     let sun_elevation = light.altitude.to_radians();
     for y in 0..h {
@@ -380,6 +386,8 @@ pub fn sky(
         sky_cost,
         ..
     } = buffers;
+    let started = Instant::now();
+    let showing = clouds.as_ref().map(|c| c.showing);
     let pass = SkyPass {
         width: w,
         sky_rows,
@@ -389,12 +397,23 @@ pub fn sky(
         glow: light.glow,
         disc,
         disc_colour,
-        clouds,
         fog: light.fog,
     };
-    if threads <= 1 {
-        pass.band(&mut fb.pixels[..w * h], &mut depth[..w * h], 0);
-        return;
+    let bands = threads.clamp(1, MAX_BANDS);
+    if bands == 1 {
+        let rows = clouds.map(|c| {
+            c.clouds
+                .render_rows(c.quarter, c.width, 0, c.height, &c.frame);
+            CloudRows::whole(c.quarter, c.width, c.height)
+        });
+        let drawn = ms(started);
+        pass.band(
+            &mut fb.pixels[..w * h],
+            &mut depth[..w * h],
+            0,
+            rows.as_ref().zip(showing),
+        );
+        return drawn;
     }
     // A row costs its open pixels: columns whose land starts below it.
     sky_cost.fill(0.0);
@@ -407,22 +426,113 @@ pub fn sky(
         *cost = (w as f32 - closed) + 8.0;
     }
     let sky_cost = &sky_cost[..h];
-    let starts = costed_starts(h, threads, |y| sky_cost[y]);
-    let pass = &pass;
+    let starts = costed_starts(h, bands, |y| sky_cost[y]);
+    // Each band draws its share of the cloud rows, cut by their cost, into its own band of
+    // the quarter buffer; once every band is done, each blends its share of the sky's rows,
+    // reading any cloud band.
+    let (field, frame, quarter, qw, qh): (_, _, &mut [[f32; 4]], _, _) = match clouds {
+        Some(clouds::Work {
+            clouds,
+            quarter,
+            width,
+            height,
+            frame,
+            ..
+        }) => (Some(clouds), Some(frame), quarter, width, height),
+        None => (None, None, &mut [], 0, 0),
+    };
+    let frame = frame.as_ref();
+    let cloud_starts = match frame {
+        Some(f) => costed_starts(quarter.len() / qw.max(1), bands, |y| f.row_cost(y, qh)),
+        None => [0; MAX_BANDS + 1],
+    };
+    let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
+    let pixel_bands = split_bands(&mut fb.pixels[..w * h], w, &starts);
+    let depth_bands = split_bands(&mut depth[..w * h], w, &starts);
+    let barrier = Barrier::new(bands);
+    let drawn = std::sync::atomic::AtomicU64::new(0);
+    let (pass, cloud_bands, cloud_starts, barrier) = (&pass, &cloud_bands, &cloud_starts, &barrier);
+    let drawn_ref = &drawn;
+    let work = move |b: usize, pixels: &mut [u32], depths: &mut [f32]| {
+        if let (Some(field), Some(frame)) = (field, frame) {
+            let mut band = cloud_bands[b].write().expect("cloud band lock");
+            field.render_rows(&mut band, qw, cloud_starts[b], qh, frame);
+        }
+        barrier.wait();
+        if b == 0 {
+            drawn_ref.store(
+                started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let guards: [_; MAX_BANDS] =
+            std::array::from_fn(|k| cloud_bands[k].read().expect("cloud band lock"));
+        let rows = CloudRows {
+            bands: std::array::from_fn(|k| &**guards[k]),
+            starts: *cloud_starts,
+            width: qw,
+            height: qh,
+        };
+        pass.band(pixels, depths, starts[b], showing.map(|s| (&rows, s)));
+    };
+    let work = &work;
     std::thread::scope(|scope| {
-        let (mut pixels, mut depths) = (&mut fb.pixels[..w * h], &mut depth[..w * h]);
-        for b in 0..MAX_BANDS {
-            let (first, end) = (starts[b], starts[b + 1]);
-            if end <= first {
-                continue;
+        let mut first = None;
+        for (b, (pixels, depths)) in pixel_bands.into_iter().zip(depth_bands).enumerate() {
+            if b >= bands {
+                break;
             }
-            let (these, rest) = std::mem::take(&mut pixels).split_at_mut((end - first) * w);
-            let (these_depths, rest_depths) =
-                std::mem::take(&mut depths).split_at_mut((end - first) * w);
-            (pixels, depths) = (rest, rest_depths);
-            scope.spawn(move || pass.band(these, these_depths, first));
+            if b == 0 {
+                first = Some((pixels, depths));
+            } else {
+                scope.spawn(move || work(b, pixels, depths));
+            }
+        }
+        // This thread draws the first band.
+        if let Some((pixels, depths)) = first {
+            work(0, pixels, depths);
         }
     });
+    drawn.into_inner() as f32 / 1.0e6
+}
+
+fn ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
+}
+
+/// The cloud buffer's quarter rows, in the bands their threads drew them in.
+struct CloudRows<'a> {
+    bands: [&'a [[f32; 4]]; MAX_BANDS],
+    starts: Starts,
+    width: usize,
+    /// Rows in the whole quarter buffer.
+    height: usize,
+}
+
+impl<'a> CloudRows<'a> {
+    fn whole(rows: &'a [[f32; 4]], width: usize, height: usize) -> Self {
+        let drawn = rows.len() / width.max(1);
+        let mut starts = [drawn; MAX_BANDS + 1];
+        starts[0] = 0;
+        Self {
+            bands: std::array::from_fn(|b| if b == 0 { rows } else { &[] }),
+            starts,
+            width,
+            height,
+        }
+    }
+
+    /// Quarter row `q`; past the rows drawn, the last of them.
+    fn row(&self, q: usize) -> &'a [[f32; 4]] {
+        let q = q.min(self.starts[MAX_BANDS].saturating_sub(1));
+        let band = (1..MAX_BANDS)
+            .take_while(|&b| self.starts[b] <= q)
+            .last()
+            .unwrap_or(0);
+        // The last band starting at or before the row: an empty band starts where the next does.
+        let offset = (q - self.starts[band]) * self.width;
+        &self.bands[band][offset..offset + self.width]
+    }
 }
 
 /// What the sky's rows share in one frame.
@@ -436,20 +546,26 @@ struct SkyPass<'a> {
     /// The sun's disc on the buffer, centre and radius, if it is in view.
     disc: Option<(f32, f32, f32)>,
     disc_colour: [f32; 3],
-    clouds: Option<&'a clouds::Sky>,
     fog: f32,
 }
 
 impl SkyPass<'_> {
-    /// Fills the open pixels of `pixels` and `depths`, whole rows from `first_row`.
-    fn band(&self, pixels: &mut [u32], depths: &mut [f32], first_row: usize) {
+    /// Fills the open pixels of `pixels` and `depths`, whole rows from `first_row`, under
+    /// `clouds` and how much of them show.
+    fn band(
+        &self,
+        pixels: &mut [u32],
+        depths: &mut [f32],
+        first_row: usize,
+        clouds: Option<(&CloudRows, f32)>,
+    ) {
         let w = self.width;
         let rows = pixels.len() / w.max(1);
         let (glow, disc, disc_colour) = (self.glow, self.disc, self.disc_colour);
         // Luma is linear in the glow: the row's own, and the glow's at full strength.
         let glow_luma = luma(glow);
         // Fog veils the clouds, and a nearly clear sky shows only some of them.
-        let clear = (1.0 - self.fog.powf(0.6)) * self.clouds.map_or(1.0, |c| c.showing);
+        let clear = (1.0 - self.fog.powf(0.6)) * clouds.map_or(1.0, |c| c.1);
         for offset in 0..rows {
             let y = first_row + offset;
             let row = self.sky_rows[y];
@@ -459,9 +575,7 @@ impl SkyPass<'_> {
             // The row's brightest is its colour with the whole glow: if even that is under
             // the knee, nothing on the row needs easing.
             let eases = row_luma + glow_luma * glow_row > SKY_KNEE;
-            let cloud_row = self
-                .clouds
-                .map(|c| QuarterRow::new(|q| c.row(q), c.size().1, y));
+            let cloud_row = clouds.map(|(c, _)| QuarterRow::new(|q| c.row(q), c.height, y));
             // The clouds along the row, sampled a chunk at a time as the open pixels reach it.
             let mut cloud = [[0.0f32, 0.0, 0.0, 1.0]; CLOUD_CHUNK];
             let (mut chunk_start, mut chunk_end) = (0, 0);
@@ -1114,8 +1228,8 @@ mod tests {
             let view = View::new(&pose, w, h);
             let mut clouds = Sky::new(2);
             clouds.set(oktas, &light);
-            clouds.draw(&view, &light, 30.0, (w, h), h, 1);
-            sky(&mut buffers, &view, &light, Some(&clouds), 1);
+            let work = clouds.work(&view, &light, 30.0, (w, h), h);
+            sky(&mut buffers, &view, &light, Some(work), 1);
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let peak = luma_stats(&canvas).peak as f32;
@@ -1143,7 +1257,7 @@ mod tests {
         let view = View::new(&pose, w, h);
         let mut clouds = Sky::new(5);
         // Sky down to row 60 only: the clouds draw quarter rows to 31 and leave the rest.
-        clouds.draw(&view, &light, 40.0, (w, h), 60, 1);
+        clouds.draw(&view, &light, 40.0, (w, h), 60);
         let (qw, qh) = clouds.size();
         assert_eq!((qw, qh), (w / 2, h / 2));
         let untouched = |q: usize| clouds.row(q).iter().all(|&p| p == [0.0, 0.0, 0.0, 1.0]);
@@ -1157,7 +1271,8 @@ mod tests {
         let mut clear = Buffers::new();
         clear.fit(640, 360);
         sky(&mut clear, &view, &light, None, 1);
-        sky(&mut buffers, &view, &light, Some(&clouds), 1);
+        let work = clouds.work(&view, &light, 40.0, (w, h), 60);
+        sky(&mut buffers, &view, &light, Some(work), 1);
         let differs = (0..w * 50)
             .filter(|&i| clear.fb.pixels[i] != buffers.fb.pixels[i])
             .count();
@@ -1166,7 +1281,7 @@ mod tests {
 
     #[test]
     fn the_sky_is_the_same_on_any_number_of_threads() {
-        use super::super::{camera::Pose, sky::light};
+        use super::super::{camera::Pose, clouds::Sky, sky::light};
         // Golden hour into the sun, over a ragged skyline, so the bands are uneven.
         let light = light(4.0, 290.0);
         let pose = Pose {
@@ -1176,7 +1291,7 @@ mod tests {
             yaw: 290f32.to_radians(),
             pitch: 0.05,
         };
-        let frame = |threads: usize| {
+        let frame = |threads: usize, cloudy: bool| {
             let mut buffers = Buffers::new();
             buffers.fit(640, 360);
             let (w, h) = (buffers.fb.width, buffers.fb.height);
@@ -1185,14 +1300,30 @@ mod tests {
             }
             buffers.fb.pixels.fill(7);
             let view = View::new(&pose, w, h);
-            sky(&mut buffers, &view, &light, None, threads);
+            let mut clouds = Sky::new(5);
+            clouds.set(5.0, &light);
+            let sky_rows = buffers.sky_extent();
+            let work = cloudy.then(|| clouds.work(&view, &light, 40.0, (w, h), sky_rows));
+            sky(&mut buffers, &view, &light, work, threads);
             (buffers.fb.pixels.clone(), buffers.depth.clone())
         };
-        let one = frame(1);
+        let one = frame(1, false);
         let drew = one.0.iter().filter(|&&p| p != 7).count();
         assert!(drew > 20_000, "the sky drew {drew} pixels");
-        for threads in [2, 3, 4] {
-            assert!(frame(threads) == one, "{threads} threads drew another sky");
+        let cloudy = frame(1, true);
+        let differ = (0..one.0.len())
+            .filter(|&i| cloudy.0[i] != one.0[i])
+            .count();
+        assert!(differ > 5_000, "clouds changed {differ} pixels");
+        for threads in [2, 3, 4, 8] {
+            assert!(
+                frame(threads, false) == one,
+                "{threads} threads drew another sky"
+            );
+            assert!(
+                frame(threads, true) == cloudy,
+                "{threads} threads drew other clouds"
+            );
         }
     }
 
