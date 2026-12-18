@@ -36,17 +36,25 @@ pub struct Drift {
 }
 
 impl Drift {
+    /// A loop for `seed`, turned at random.
     pub fn new(seed: u64) -> Self {
+        let turn = f64::from(Rng::new(seed ^ 0x51ed_270b).range(0.0, TAU as f32));
+        Self::along(seed, turn)
+    }
+
+    /// A loop for `seed`, long along the bearing `turn` (radians from east, anticlockwise):
+    /// along the slope's contour, it traverses the hillside.
+    pub fn along(seed: u64, turn: f64) -> Self {
         let mut rng = Rng::new(seed ^ 0xd21f_7a3c);
         let mut r = |lo: f64, hi: f64| f64::from(rng.range(lo as f32, hi as f32));
         let mut drift = Self {
-            rx: r(19.0, 24.0),
-            rz: r(13.0, 17.0),
+            rx: r(21.0, 24.0),
+            rz: r(11.0, 13.0),
             wobble: [
-                (r(2.0, 4.0), 2.0, r(0.0, TAU)),
-                (r(1.5, 3.0), 3.0, r(0.0, TAU)),
+                (r(1.5, 3.0), 2.0, r(0.0, TAU)),
+                (r(1.0, 2.0), 3.0, r(0.0, TAU)),
             ],
-            turn: r(0.0, TAU),
+            turn,
             lengths: Vec::with_capacity(SAMPLES + 1),
             phases: [r(0.0, TAU), r(0.0, TAU), r(0.0, TAU)],
         };
@@ -60,6 +68,11 @@ impl Drift {
             last = p;
         }
         drift
+    }
+
+    /// The loop's half-width across its long axis, metres, before its wobbles.
+    pub fn across(&self) -> f64 {
+        self.rz
     }
 
     /// The loop's length in metres.
