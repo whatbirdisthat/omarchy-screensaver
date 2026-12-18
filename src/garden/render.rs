@@ -156,6 +156,11 @@ fn next_sample(z: f32) -> f32 {
 
 /// The view's horizontal field, radians.
 pub const FIELD: f32 = 1.31; // 75 degrees
+/// A 4x4 ordered dither in sixteenths, for the sky pass's lookups between table cells.
+const DITHER16: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+/// The most the view tilts, up or down: 58 degrees, so a raised frame's top stays short of
+/// the zenith.
+pub const MOST_PITCH: f32 = 1.012;
 /// Nothing nearer the eye than this is drawn, metres.
 pub(super) const NEAR: f32 = 0.15;
 /// How far the land is marched, metres.
@@ -275,6 +280,11 @@ impl Default for Buffers {
 
 /// The camera, set up for one frame at half resolution.
 #[derive(Clone, Copy)]
+///
+/// The pitch turns the view truly about its centre column, but every column stays one bearing,
+/// a vertical plane, so the land's columns, the trunks' uprights and the sky's tables all hold
+/// at any pitch; the columns close in by the pitch's cosine, so the middle of a raised view is
+/// as wide as it is tall. Level, it is the plain pinhole.
 pub struct View {
     pub eye: [f32; 3],
     pub forward: [f32; 3],
@@ -282,24 +292,65 @@ pub struct View {
     /// Focal length in half-resolution pixels.
     pub focal: f32,
     pub centre_x: f32,
+    /// The row a level view's horizon would sit on: the frame's middle.
+    pub centre_y: f32,
     /// The horizon's row, moved by the pitch.
     pub horizon: f32,
     pub yaw: f32,
+    pub pitch: f32,
+    /// The pitch's tangent and cosine.
+    tan_pitch: f32,
+    cos_pitch: f32,
 }
 
 impl View {
     pub fn new(pose: &Pose, half_width: usize, half_height: usize) -> Self {
         let focal = half_width as f32 / (2.0 * (FIELD / 2.0).tan());
         let (s, c) = pose.yaw.sin_cos();
+        let pitch = pose.pitch.clamp(-MOST_PITCH, MOST_PITCH);
+        let centre_y = half_height as f32 / 2.0;
         Self {
             eye: [pose.x, pose.y, pose.z],
             forward: [s, 0.0, c],
             right: [c, 0.0, -s],
             focal,
             centre_x: half_width as f32 / 2.0,
-            horizon: half_height as f32 / 2.0 + focal * pose.pitch.tan(),
+            centre_y,
+            horizon: centre_y + focal * pitch.tan(),
             yaw: pose.yaw,
+            pitch,
+            tan_pitch: pitch.tan(),
+            cos_pitch: pitch.cos(),
         }
+    }
+
+    /// The row of a ray `rise` up per unit along the view, level: the tangent of its
+    /// elevation in its column's plane.
+    pub fn row_of(&self, rise: f32) -> f32 {
+        let along = (1.0 + rise * self.tan_pitch).max(1.0e-3);
+        self.centre_y - self.focal * (rise - self.tan_pitch) / along
+    }
+
+    /// The rise of the ray through half-resolution row position `row`: `row_of`'s inverse.
+    pub fn rise(&self, row: f32) -> f32 {
+        let s = (self.centre_y - row) / self.focal;
+        (s + self.tan_pitch) / (1.0 - s * self.tan_pitch).max(1.0e-3)
+    }
+
+    /// The tangent of the bearing off the view's of column position `column`.
+    pub fn across(&self, column: f32) -> f32 {
+        (column - self.centre_x) / (self.focal * self.cos_pitch)
+    }
+
+    /// The tangent of the widest bearing off the view's that the frame shows.
+    pub fn half_field(&self) -> f32 {
+        (FIELD / 2.0).tan() / self.cos_pitch
+    }
+
+    /// Half-resolution pixels per metre across, at camera-frame point `c`: by its depth along
+    /// the pitched view.
+    pub fn scale(&self, c: [f32; 3]) -> f32 {
+        self.focal / (c[2] * self.cos_pitch + c[1] * self.cos_pitch * self.tan_pitch).max(NEAR)
     }
 
     /// A world point in the camera's frame: across (right), up, and along the view.
@@ -315,8 +366,8 @@ impl View {
     /// A camera-frame point on the half-resolution buffer: column, row. `c[2]` must be > 0.
     pub fn screen(&self, c: [f32; 3]) -> (f32, f32) {
         (
-            self.centre_x + self.focal * c[0] / c[2],
-            self.horizon - self.focal * c[1] / c[2],
+            self.centre_x + self.focal * self.cos_pitch * c[0] / c[2],
+            self.row_of(c[1] / c[2]),
         )
     }
 }
@@ -349,7 +400,7 @@ pub fn sky(
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     let sun_elevation = light.altitude.to_radians();
     for y in 0..h {
-        let elevation = ((view.horizon - (y as f32 + 0.5)) / view.focal).atan();
+        let elevation = view.rise(y as f32 + 0.5).atan();
         let t = (elevation / 0.9).clamp(0.0, 1.0);
         let t = t.sqrt();
         buffers.sky_rows[y] = mix(light.horizon, light.zenith, t);
@@ -360,10 +411,11 @@ pub fn sky(
     }
     let sun_azimuth = light.azimuth.to_radians();
     for x in 0..w {
-        let across = (x as f32 + 0.5 - view.centre_x) / view.focal;
+        let across = view.across(x as f32 + 0.5);
         let azimuth = view.yaw + across.atan();
         buffers.sky_azimuth[x] =
-            (azimuth.to_degrees().rem_euclid(360.0) as usize % heavens::AZ_CELLS) as u16;
+            ((azimuth.to_degrees().rem_euclid(360.0) * heavens::SUB_CELLS) as usize
+                % (heavens::AZ_CELLS * heavens::SUB_CELLS as usize)) as u16;
         buffers.sky_slant[x] = 1.0 / (1.0 + across * across).sqrt();
         let mut d = (azimuth - sun_azimuth).rem_euclid(std::f32::consts::TAU);
         if d > std::f32::consts::PI {
@@ -379,10 +431,7 @@ pub fn sky(
         dot(towards, view.forward),
     ];
     let disc = (c[2] > 0.05 && light.altitude > -1.5).then(|| {
-        let (sx, sy) = (
-            view.centre_x + view.focal * c[0] / c[2],
-            view.horizon - view.focal * c[1] / c[2],
-        );
+        let (sx, sy) = view.screen(c);
         // The disc is half a degree across; its halo several.
         (sx, sy, (view.focal * 0.0046).max(1.2))
     });
@@ -418,8 +467,7 @@ pub fn sky(
             glow: g,
             azimuth: sky_azimuth,
             slant: sky_slant,
-            horizon: view.horizon,
-            focal: view.focal,
+            view,
             milky: g.milky.iter().any(|&c| c > 0.0),
         }),
     };
@@ -580,8 +628,7 @@ struct Stars<'a> {
     glow: &'a SkyGlow<'a>,
     azimuth: &'a [u16],
     slant: &'a [f32],
-    horizon: f32,
-    focal: f32,
+    view: &'a View,
     /// Whether the band shows at all.
     milky: bool,
 }
@@ -618,7 +665,7 @@ impl SkyPass<'_> {
             let rise = self
                 .stars
                 .as_ref()
-                .map_or(0.0, |s| (s.horizon - (y as f32 + 0.5)) / s.focal);
+                .map_or(0.0, |s| s.view.rise(y as f32 + 0.5));
             let (mut chunk_start, mut chunk_end) = (0, 0);
             for x in 0..w {
                 if y >= self.open[x] {
@@ -642,8 +689,18 @@ impl SkyPass<'_> {
                 {
                     let step = ((rise * s.slant[x] * heavens::TAN_STEPS) as usize)
                         .min(heavens::TAN_CELLS - 1);
-                    let cell = usize::from(s.glow.tan_cells[step]) * heavens::AZ_CELLS
-                        + usize::from(s.azimuth[x]);
+                    // Dithered between cells, in sixteenths.
+                    let (da, db) = (
+                        usize::from(DITHER16[y & 3][x & 3]),
+                        usize::from(DITHER16[(x + 1) & 3][(y + 2) & 3]),
+                    );
+                    let altitude = ((usize::from(s.glow.tan_cells[step]) + db) >> 4)
+                        .min(heavens::ALT_CELLS - 1);
+                    let mut azimuth = (usize::from(s.azimuth[x]) + da) >> 4;
+                    if azimuth >= heavens::AZ_CELLS {
+                        azimuth -= heavens::AZ_CELLS;
+                    }
+                    let cell = altitude * heavens::AZ_CELLS + azimuth;
                     let b = s.glow.table[cell];
                     let m = s.glow.milky;
                     rgb = [rgb[0] + m[0] * b, rgb[1] + m[1] * b, rgb[2] + m[2] * b];
@@ -721,7 +778,7 @@ impl March<'_> {
         let (view, light, ground, h) = (self.view, self.light, self.ground, self.h);
         let clearing = [70.0f32, 80.0, 52.0].map(|c| c / 128.0);
         let bush = [40.0f32, 58.0, 48.0].map(|c| c / 128.0);
-        let u = (x as f32 + 0.5 - view.centre_x) / view.focal;
+        let u = view.across(x as f32 + 0.5);
         let dir = [
             view.forward[0] + view.right[0] * u,
             view.forward[2] + view.right[2] * u,
@@ -738,13 +795,13 @@ impl March<'_> {
                 // Further samples are further off, so the highest surface beyond here
                 // shows no higher than it would here.
                 let rise = (skyline.above(table, bearing, z * stretch) - view.eye[1]).max(0.0);
-                if view.horizon - view.focal * rise / z >= open {
+                if view.row_of(rise / z) >= open {
                     break;
                 }
             }
             let (wx, wz) = (view.eye[0] + dir[0] * z, view.eye[2] + dir[1] * z);
             let height = ground.surface(wx, wz);
-            let row = view.horizon - view.focal * (height - view.eye[1]) / z;
+            let row = view.row_of((height - view.eye[1]) / z);
             if row < open {
                 let (normal, b, tone) = ground.texel(wx, wz);
                 let albedo = mix(clearing, bush, b).map(|c| c * (1.0 + 0.2 * tone));
@@ -805,8 +862,9 @@ pub fn land_threaded(
     // Nearer than `start` nothing within NEAR_GROUND of the eye can rise above the bottom row:
     // the march begins there rather than at the eye's feet.
     let below = view.eye[1] - ground.highest_within(view.eye[0], view.eye[2], NEAR_GROUND);
-    let start = if below > 0.0 && h as f32 > view.horizon {
-        view.focal * below / (h as f32 - view.horizon)
+    let lowest = view.rise(h as f32);
+    let start = if below > 0.0 && lowest < 0.0 {
+        below / -lowest
     } else {
         0.0
     };
@@ -1348,6 +1406,61 @@ mod tests {
     }
 
     #[test]
+    fn a_raised_view_turns_truly_on_its_middle_and_keeps_its_columns_upright() {
+        use super::super::camera::Pose;
+        let pose = |pitch: f32| Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.4,
+            pitch,
+        };
+        let (w, h) = (960usize, 540usize);
+        // Level, it is the plain pinhole.
+        let level = View::new(&pose(0.0), w, h);
+        let c = [3.0, 2.0, 10.0];
+        let (x, y) = level.screen(c);
+        assert!((x - (level.centre_x + level.focal * 0.3)).abs() < 1e-3);
+        assert!((y - (level.horizon - level.focal * 0.2)).abs() < 1e-3);
+        for pitch in [-0.3f32, 0.2, 0.7, 1.0] {
+            let view = View::new(&pose(pitch), w, h);
+            // Rows and rises are each other's inverse.
+            for row in [0.0f32, 100.0, 270.0, 539.0] {
+                assert!(
+                    (view.row_of(view.rise(row)) - row).abs() < 1e-2,
+                    "{pitch} {row}"
+                );
+            }
+            // The middle of the frame is the pitch's direction, and up the middle column the
+            // angle grows as a true turn: a tenth of a radian above the middle is pitch + 0.1
+            // up.
+            let middle = view.rise(view.centre_y).atan();
+            assert!((middle - pitch).abs() < 1e-4, "{pitch}: {middle}");
+            let above = view.rise(view.centre_y - view.focal * 0.1f32.tan()).atan();
+            assert!((above - pitch - 0.1).abs() < 1e-4, "{pitch}: {above}");
+            // A column's bearing is the one the screen put there.
+            let (sx, _) = view.screen([4.0, 1.0, 10.0]);
+            assert!((view.across(sx) - 0.4).abs() < 1e-4, "{pitch}");
+            // A vertical line stays one column.
+            let (a, _) = view.screen([2.0, -5.0, 10.0]);
+            let (b, _) = view.screen([2.0, 30.0, 10.0]);
+            assert!((a - b).abs() < 1e-3);
+            // Across the middle, as many pixels a radian as up it.
+            let tiny = 1e-3f32;
+            let (sx, _) = view.screen([tiny, pitch.tan(), 1.0]);
+            let across = (sx - view.centre_x) / (tiny * pitch.cos());
+            assert!(
+                (across / view.focal - 1.0).abs() < 1e-2,
+                "{pitch}: {across}"
+            );
+        }
+        // It never tilts past the zenith.
+        let steep = View::new(&pose(1.5), w, h);
+        assert!(steep.rise(0.0).is_finite() && steep.rise(0.0) > 0.0);
+        assert!(steep.pitch <= MOST_PITCH);
+    }
+
+    #[test]
     fn the_milky_way_and_the_moons_halo_glow_faintly_in_the_night_sky() {
         use super::super::{camera::Pose, heavens::Heavens, sky::light};
         use crate::celestial::time::unix_from_civil;
@@ -1609,14 +1722,14 @@ mod tests {
                     if before < 0.4 {
                         continue;
                     }
-                    let u = (x as f32 + 0.5 - view.centre_x) / view.focal;
+                    let u = view.across(x as f32 + 0.5);
                     let (dx, dz) = (
                         view.forward[0] + view.right[0] * u,
                         view.forward[2] + view.right[2] * u,
                     );
                     let height =
                         ground.surface(view.eye[0] + dx * before, view.eye[2] + dz * before);
-                    let row = view.horizon - view.focal * (height - view.eye[1]) / before;
+                    let row = view.row_of((height - view.eye[1]) / before);
                     assert!(
                         row >= 179.0,
                         "seed {seed} pose {k} column {x}: ground {before} m off on row {row}"
