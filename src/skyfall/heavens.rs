@@ -226,6 +226,11 @@ impl Heavens {
     }
 
     /// The most stars ever above the horizon at once.
+    /// The catalogue's stars, in its order: the figures' lines join these.
+    pub fn catalogue(&self) -> &[Star] {
+        &self.stars[..STAR_COUNT]
+    }
+
     pub fn capacity(&self) -> usize {
         self.places.len()
     }

@@ -37,6 +37,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use anyhow::{Result, bail};
 
+use crate::celestial::stars::LINES;
+
 use self::{
     camera::{Projector, Roll, View},
     clouds::{CloudFrame, Clouds, QuarterRow, Rows},
@@ -65,6 +67,12 @@ const PIXELS_PER_STAR: usize = 9;
 const CROSS_ARM: f32 = 0.45;
 const GLOW_ARM: f32 = 0.6;
 const GLOW_CORNER: f32 = 0.28;
+/// Room for the constellation figures' pixels, past the stars'.
+const FIGURE_PIXELS: usize = 1 << 15;
+/// The sRGB values a figure's line adds at full strength: about 7% luma.
+const FIGURE_VALUE: [f32; 3] = [15.0, 17.0, 22.0];
+/// Lines stop this many half-resolution pixels short of their stars.
+const FIGURE_GAP: f32 = 3.0;
 /// After a size's first frame each frame redraws one cloud row in this many.
 const CLOUD_PHASES: usize = 4;
 /// While the view turns faster than this, in quarter-resolution pixels a frame, cloud rows
@@ -468,6 +476,7 @@ impl Scene {
         let reach = azimuth_reach(&star_projector, (target.fb.width, target.fb.height));
         target.collect_stars(
             heavens.visible(view.yaw, reach),
+            Some(heavens.catalogue()),
             &view,
             projector.horizon,
             time,
@@ -925,8 +934,8 @@ impl Target {
             rows: vec![[0.0; 3]; fb.height],
             quarter: vec![[0.0, 0.0, 0.0, 1.0]; quarter_size.0 * quarter_size.1],
             quarter_size,
-            star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR),
-            star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR],
+            star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR + FIGURE_PIXELS),
+            star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR + FIGURE_PIXELS],
             star_row_start: vec![0; fb.height + 1],
             row_cost: vec![1.0; fb.height],
             turn_cost: vec![1.0; height],
@@ -943,6 +952,7 @@ impl Target {
     fn collect_stars<'a>(
         &mut self,
         stars: impl IntoIterator<Item = &'a Star>,
+        figures: Option<&[Star]>,
         view: &View,
         horizon: f32,
         time: f64,
@@ -994,6 +1004,9 @@ impl Target {
                 light(x + 1, y + 1, GLOW_CORNER);
             }
         }
+        if let Some(catalogue) = figures.filter(|_| mood.figures > 0.0) {
+            self.collect_figures(catalogue, &layers[1], horizon, mood);
+        }
         // Counting sort by row.
         self.star_row_start.fill(0);
         for pixel in &self.star_pixels {
@@ -1012,6 +1025,71 @@ impl Target {
             self.star_row_start[y] = self.star_row_start[y - 1];
         }
         self.star_row_start[0] = 0;
+    }
+
+    /// The constellation figures among the catalogue's `stars`: faint antialiased lines
+    /// (Wu's), stopping a few pixels short of each star, faded down the sky as the stars are.
+    /// They add no more than the room left after the stars, so a frame never allocates.
+    fn collect_figures(&mut self, stars: &[Star], view: &StarView, horizon: f32, mood: &Mood) {
+        let (width, height) = (self.fb.width as f32, self.fb.height as f32);
+        let room = self.star_pixels.capacity();
+        for &(a, b) in LINES.iter() {
+            let (a, b) = (&stars[a as usize], &stars[b as usize]);
+            if a.tan_el < 0.0 || b.tan_el < 0.0 {
+                continue;
+            }
+            let (Some(p), Some(q)) = (view.project_any(a), view.project_any(b)) else {
+                continue;
+            };
+            // Both ends past one edge of the frame: none of the line shows.
+            if (p.0 < 0.0 && q.0 < 0.0)
+                || (p.0 >= width && q.0 >= width)
+                || (p.1 < 0.0 && q.1 < 0.0)
+                || (p.1 >= height && q.1 >= height)
+            {
+                continue;
+            }
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let length = dx.hypot(dy);
+            if length <= 2.0 * FIGURE_GAP || length > 2.0 * (width + height) {
+                continue;
+            }
+            let steps = dx.abs().max(dy.abs());
+            let (sx, sy) = (dx / steps, dy / steps);
+            let gap = (FIGURE_GAP * steps / length).ceil() as usize;
+            let rows_major = dx.abs() < dy.abs();
+            for s in gap..=(steps as usize).saturating_sub(gap) {
+                let (x, y) = (p.0 + sx * s as f32, p.1 + sy * s as f32);
+                // Each step split between the two pixels whose centres straddle the line.
+                let across = if rows_major { x } else { y } - 0.5;
+                let base = across.floor();
+                let frac = across - base;
+                for (offset, share) in [(0.0, 1.0 - frac), (1.0, frac)] {
+                    let (px, py) = if rows_major {
+                        (base + offset, y.floor())
+                    } else {
+                        (x.floor(), base + offset)
+                    };
+                    if share <= 0.0
+                        || !(px >= 1.0 && py >= 1.0 && px < width - 1.0 && py < height - 1.0)
+                    {
+                        continue;
+                    }
+                    let visible = mood.figures * mood.star_visibility((py + 0.5) / horizon);
+                    if visible <= 0.0 {
+                        continue;
+                    }
+                    if self.star_pixels.len() == room {
+                        return;
+                    }
+                    self.star_pixels.push(StarPixel {
+                        x: px as u32,
+                        y: py as u32,
+                        colour: FIGURE_VALUE.map(|c| c * visible * share),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1088,6 +1166,12 @@ impl StarView {
         if depth <= 0.0 || depth * depth < self.reach * (1.0 + star.tan_el * star.tan_el) {
             return None;
         }
+        self.project_any(star)
+    }
+
+    /// Where a star lands if it is in front of the camera, on the frame or off it.
+    fn project_any(&self, star: &Star) -> Option<(f32, f32)> {
+        let cos_a = star.cos_az * self.cos_yaw + star.sin_az * self.sin_yaw;
         let sin_a = star.sin_az * self.cos_yaw - star.cos_az * self.sin_yaw;
         self.projector
             .project_local(sin_a, star.tan_el, cos_a)
@@ -1631,6 +1715,77 @@ mod tests {
     }
 
     #[test]
+    fn the_figures_join_the_southern_cross_faintly_and_only_at_night() {
+        let scene = Scene::new(5);
+        let catalogue = scene.heavens.catalogue();
+        let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
+        // Toward the Cross: about 20 degrees up at bearing 154 in the reference sky.
+        let view = View {
+            yaw: 155f32.to_radians(),
+            pitch: 12f32.to_radians(),
+            ..View::provisional(0.0)
+        };
+        let horizon = Projector::new(&view, 960, 540).horizon;
+        let star_view = StarView::new(&view, 1.0, (1920, 1080), (0, 0), (960, 540));
+        let at = |hr: u16| {
+            let i = (0..catalogue.len())
+                .find(|&i| crate::celestial::stars::star(i).hr == hr)
+                .expect("in the table");
+            star_view.project_any(&catalogue[i]).expect("in front")
+        };
+        let (acrux, gacrux) = (at(4730), at(4763));
+        target.collect_stars(
+            std::iter::empty(),
+            Some(catalogue),
+            &view,
+            horizon,
+            0.0,
+            &NIGHT,
+        );
+        let pixels = &target.star_pixels;
+        assert!(!pixels.is_empty());
+        let near = |p: (f32, f32), d: f32| {
+            pixels
+                .iter()
+                .any(|q| (q.x as f32 + 0.5 - p.0).abs() <= d && (q.y as f32 + 0.5 - p.1).abs() <= d)
+        };
+        let mid = ((acrux.0 + gacrux.0) / 2.0, (acrux.1 + gacrux.1) / 2.0);
+        assert!(
+            near(mid, 1.0),
+            "no line between Acrux {acrux:?} and Gacrux {gacrux:?}"
+        );
+        assert!(!near(acrux, FIGURE_GAP - 1.5), "the line runs into Acrux");
+        // Faint: about 7% luma at most, and never more than the line's full value.
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        assert!((0.06..=0.08).contains(&(luma(FIGURE_VALUE) / 255.0)));
+        for p in pixels {
+            assert!(
+                p.colour
+                    .iter()
+                    .zip(FIGURE_VALUE)
+                    .all(|(&c, f)| c <= f + 1e-3)
+            );
+        }
+        // Rows sorted and complete, figures and all.
+        assert_eq!(target.star_row_start[540] as usize, pixels.len());
+        // A mood without figures draws none, though its stars show; dawn and gloaming have none.
+        let dark = Mood {
+            figures: 0.0,
+            ..NIGHT
+        };
+        target.collect_stars(
+            std::iter::empty(),
+            Some(catalogue),
+            &view,
+            horizon,
+            0.0,
+            &dark,
+        );
+        assert!(target.star_pixels.is_empty(), "figures with figures 0");
+        assert_eq!((mood::DAWN.figures, mood::GLOAMING.figures), (0.0, 0.0));
+    }
+
+    #[test]
     fn no_star_sits_below_the_horizon_fade() {
         let scene = Scene::new(5);
         let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
@@ -1639,7 +1794,7 @@ mod tests {
             let time = f64::from(i) * 1.7;
             let view = View::provisional(time);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.heavens.stars, &view, horizon, time, &NIGHT);
+            target.collect_stars(&scene.heavens.stars, None, &view, horizon, time, &NIGHT);
             for pixel in &target.star_pixels {
                 assert!(
                     (pixel.y as f32 + 0.5) / horizon < NIGHT.star_fade.1 + 0.01,
@@ -1738,7 +1893,7 @@ mod tests {
             let mut target = Target::new(1920, 1080, stars.len(), (0, 0));
             let started = Instant::now();
             for _ in 0..200 {
-                target.collect_stars(stars, &view, horizon, 12.0, &NIGHT);
+                target.collect_stars(stars, None, &view, horizon, 12.0, &NIGHT);
             }
             let ms = started.elapsed().as_secs_f64() * 1e3 / 200.0;
             println!(
@@ -1814,7 +1969,7 @@ mod tests {
             let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
             let view = View::provisional(12.0);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.heavens.stars, &view, horizon, 12.0, &NIGHT);
+            target.collect_stars(&scene.heavens.stars, None, &view, horizon, 12.0, &NIGHT);
             target.star_pixels.clone()
         };
         assert_eq!(collect(9), collect(9));

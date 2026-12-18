@@ -25,6 +25,8 @@ pub struct Mood {
     /// 1 horizon).
     pub star_strength: f32,
     pub star_fade: (f32, f32),
+    /// How strongly the constellation figures show, as stars fade down the sky.
+    pub figures: f32,
     /// Clouds: the dark ramp by sky position and density, the lit ramp by light.
     pub cloud_dark: &'static [(f32, u32)],
     pub cloud_lit: &'static [(f32, u32)],
@@ -84,6 +86,7 @@ pub static NIGHT: Mood = Mood {
     halo: 0x5a2410,
     star_strength: 1.0,
     star_fade: (0.48, 0.74),
+    figures: 1.0,
     cloud_dark: &[
         (0.0, 0x030205),
         (0.45, 0x08040c),
@@ -143,6 +146,7 @@ pub static DAWN: Mood = Mood {
     halo: 0x7a5220,
     star_strength: 0.12,
     star_fade: (0.0, 0.2),
+    figures: 0.0,
     cloud_dark: &[
         (0.0, 0x3b485b),
         (0.45, 0x4b5565),
@@ -203,6 +207,7 @@ pub static GLOAMING: Mood = Mood {
     halo: 0x4a2a3a,
     star_strength: 0.45,
     star_fade: (0.22, 0.48),
+    figures: 0.0,
     cloud_dark: &[
         (0.0, 0x1a1e30),
         (0.45, 0x242638),
