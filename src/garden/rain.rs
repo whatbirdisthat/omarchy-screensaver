@@ -173,7 +173,9 @@ mod tests {
             (2_000..640 * 360 * 15 / 100).contains(&drawn),
             "{drawn} pixels"
         );
-        assert!((luma_stats(&heavy).max as f32) <= CEILING + 0.01);
+        // Dim: under a quarter of full brightness, whatever the constant says.
+        let max = luma_stats(&heavy).max as f32;
+        assert!(max <= 0.23, "rain max luma {max}");
         // Behind a near wall, nothing.
         let walled = frame(10.0, 0.0, 5.0, true);
         assert!(lit(&walled).iter().all(|&i| i % 640 >= 320 - 1));
