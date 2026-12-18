@@ -8,6 +8,7 @@ pub mod clock;
 pub mod clouds;
 pub mod config;
 pub mod flora;
+pub mod heavens;
 pub mod json;
 pub mod rain;
 pub mod render;
@@ -60,6 +61,7 @@ pub struct Garden {
     wall: Wall,
     flora: Flora,
     clouds: clouds::Sky,
+    heavens: heavens::Heavens,
     /// Threads for the land march, 1..=4.
     threads: usize,
     contours: Vec<[[f32; 3]; 2]>,
@@ -82,6 +84,7 @@ pub fn flags(options: &Options) -> Flags {
         station: options.station.clone(),
         cloud_station: options.cloud_station.clone(),
         clock: options.clock.clone(),
+        constellations: options.constellations.clone(),
     }
 }
 
@@ -173,9 +176,19 @@ impl Garden {
         let wall = Wall::new(seed, &ground, &drift);
         let flora = Flora::new(seed, &ground, &drift, &wall);
         let contours = scene::contours(&ground, CONTOUR_RADIUS);
+        let heavens =
+            heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
         let real = system_time();
         let forced = sky::forced_time_from_env();
-        let start = forced.map_or(real, |(h, m)| sky::today_at(real, h, m));
+        let date = sky::forced_date_from_env();
+        let start = match (date, forced) {
+            (Some(date), _) => {
+                let (h, m) = forced.unwrap_or_else(|| sky::local_hh_mm(real));
+                sky::local_at(date, h, m)
+            }
+            (None, Some((h, m))) => sky::today_at(real, h, m),
+            (None, None) => real,
+        };
         Self {
             seed,
             time: 0.0,
@@ -192,6 +205,7 @@ impl Garden {
             wall,
             flora,
             clouds: clouds::Sky::new(seed),
+            heavens,
             // Spawning the scoped threads allocates a bounded amount per frame; one thread
             // allocates nothing.
             threads: std::thread::available_parallelism()
@@ -200,7 +214,7 @@ impl Garden {
             contours,
             buffers: Buffers::new(),
             start,
-            from_start: forced.is_some() || options.headless,
+            from_start: forced.is_some() || date.is_some() || options.headless,
             utc_offset: sky::utc_offset(start),
             camera_offset: camera_offset_from_env(),
             forced_weather,
@@ -248,10 +262,23 @@ impl Garden {
         }
     }
 
-    /// The light now: the real sun at the observation's station.
+    /// The light now: the real sun at the observation's station, and the moon's light as
+    /// the heavens last worked it out.
     pub fn light(&self) -> sky::Light {
         let sun = sky::sun_position(self.unix(), self.observation.lat, self.observation.lon);
-        sky::light(sun.altitude as f32, sun.azimuth as f32).fogged(self.weather.current.fog)
+        let tonight = &self.heavens.now;
+        let moon = tonight.moon.map_or([0.0, 1.0, 0.0], |m| m.towards);
+        sky::light(sun.altitude as f32, sun.azimuth as f32)
+            .moonlit(moon, tonight.moonlight)
+            .fogged(self.weather.current.fog)
+    }
+
+    /// Works out the night sky for the instant shown now.
+    fn update_heavens(&mut self) {
+        let unix = self.unix();
+        let sun = sky::sun_position(unix, self.observation.lat, self.observation.lon);
+        self.heavens
+            .update(unix, sun.altitude as f32, self.weather.current.fog);
     }
 
     /// The camera's pose now.
@@ -319,6 +346,7 @@ impl Garden {
             lap = Instant::now();
         };
         self.buffers.fit(width, height);
+        self.update_heavens();
         let light = self.light();
         let pose = self.pose();
         let view = View::new(&pose, self.buffers.fb.width, self.buffers.fb.height);
@@ -335,13 +363,25 @@ impl Garden {
         self.clouds.set(self.weather.current.oktas, &light);
         let half = (self.buffers.fb.width, self.buffers.fb.height);
         let sky_rows = self.buffers.sky_extent();
+        // Mist and thin cloud widen the moon's halo.
+        let haze = (light.fog.powf(0.6))
+            .max(0.7 * clouds::share_for(self.weather.current.oktas))
+            .min(1.0);
+        let stars = self.heavens.glow(&view, haze);
         let clouds = self
             .clouds
             .showing()
             .then(|| self.clouds.work(&view, &light, self.time, half, sky_rows));
         // One set of threads draws the clouds, then the sky: the time until the clouds were
         // drawn is theirs, the rest the sky's.
-        let clouds_ms = render::sky(&mut self.buffers, &view, &light, clouds, self.threads);
+        let clouds_ms = render::sky(
+            &mut self.buffers,
+            &view,
+            &light,
+            clouds,
+            stars,
+            self.threads,
+        );
         mark(Stage::Gradient, &mut sample);
         sample[stage_index(Stage::Gradient)] -= clouds_ms;
         sample[stage_index(Stage::Clouds)] += clouds_ms;
@@ -362,6 +402,18 @@ impl Garden {
         mark(Stage::Objects, &mut sample);
         self.buffers.fb.upscale_into(canvas, width, height, 1);
         mark(Stage::Compose, &mut sample);
+        // The stars, the planets, the figures and the moon, where the sky shows.
+        let clear = (1.0 - light.fog.powf(0.6)) * self.clouds.showing;
+        let cover = self.clouds.showing().then_some((&self.clouds, clear));
+        self.heavens.draw(
+            canvas,
+            (width, height),
+            &self.buffers,
+            &view,
+            cover,
+            self.time,
+        );
+        mark(Stage::Sun, &mut sample);
         render::lines(
             canvas,
             (width, height),
@@ -421,6 +473,7 @@ fn stage_index(stage: Stage) -> usize {
         Stage::Stars => 1,
         Stage::Clouds => 2,
         Stage::Compose => 4,
+        Stage::Sun => 10,
         Stage::Frame => 6,
         Stage::TerrainFills => 12,
         Stage::TerrainLines => 13,
@@ -585,6 +638,81 @@ mod tests {
             ..Options::default()
         };
         Garden::new(&options)
+    }
+
+    /// Prints the moon, the planets, Crux and the camera's heading for candidate nights, to
+    /// choose the sheets' dates and views.
+    #[test]
+    #[ignore = "probe"]
+    fn probe_the_night() {
+        let mut garden = Garden::new(&Options {
+            headless: true,
+            ..Options::default()
+        });
+        let nights: Vec<((i64, u32, u32), u32, u32)> = std::env::var("PROBE_NIGHTS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|n| {
+                let (d, t) = n.split_once(' ')?;
+                Some((sky::parse_date(d)?, sky::parse_hh_mm(t)?))
+            })
+            .map(|(d, (h, m))| (d, h, m))
+            .collect();
+        for (date, h, m) in nights {
+            garden.pin_time(sky::local_at(date, h, m));
+            garden.update_heavens();
+            let now = garden.heavens.now;
+            let sun = sky::sun_position(
+                garden.unix(),
+                garden.observation.lat,
+                garden.observation.lon,
+            );
+            let moon = now.moon.map(|m| {
+                (
+                    m.towards[1].asin().to_degrees(),
+                    m.towards[0]
+                        .atan2(m.towards[2])
+                        .to_degrees()
+                        .rem_euclid(360.0),
+                    m.illuminated,
+                )
+            });
+            eprintln!(
+                "NIGHT {date:?} {h:02}:{m:02} sun {:.1} limit {:.2} milky {:.2} moonlight {:.2} moon {moon:?}",
+                sun.altitude, now.limit, now.milky, now.moonlight
+            );
+            eprintln!(
+                "  acrux {:?} gacrux {:?} alpha-cen {:?}",
+                garden.heavens.star_now(19),
+                garden.heavens.star_now(23),
+                garden.heavens.star_now(3)
+            );
+            eprintln!("  planets {:?}", garden.heavens.planets_now());
+            if let Some(at) = std::env::var("PROBE_AT").ok().and_then(|a| a.parse().ok()) {
+                garden.camera_offset = at;
+                let view = View::new(&garden.pose(), 960, 540);
+                for i in [19, 23, 17, 132, 3, 10] {
+                    eprintln!(
+                        "  star {i} on screen {:?}",
+                        garden.heavens.star_on(i, &view)
+                    );
+                }
+            }
+            let row = garden.heavens.milky_row(15);
+            eprintln!(
+                "  milky at 15 deg by az/15: {:?}",
+                row.map(|b| (b * 100.0).round() as i32)
+            );
+        }
+        for at in (0..900).step_by(30) {
+            garden.camera_offset = at as f64;
+            let pose = garden.pose();
+            eprintln!(
+                "AT {at} yaw {:.0} pitch {:.2}",
+                pose.yaw.to_degrees().rem_euclid(360.0),
+                pose.pitch
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::{
     camera::{Drift, Pose},
     clouds,
     flora::Segment,
+    heavens::{self, SkyGlow},
     scene::{Ground, Stone, Wall},
     sky::Light,
 };
@@ -210,6 +211,10 @@ pub struct Buffers {
     open: Vec<usize>,
     /// Per half-resolution row, about what the sky costs to fill: its open pixels and a little.
     sky_cost: Vec<f32>,
+    /// Per half-resolution column, its azimuth's degree, and how a row's tangent of
+    /// elevation shrinks off the middle: for looking up the Milky Way.
+    sky_azimuth: Vec<u16>,
+    sky_slant: Vec<f32>,
     /// Column-major scratch for the threaded land march: pixels and depths.
     columns: Vec<u32>,
     column_depth: Vec<f32>,
@@ -226,6 +231,8 @@ impl Buffers {
             glow_columns: Vec::new(),
             open: Vec::new(),
             sky_cost: Vec::new(),
+            sky_azimuth: Vec::new(),
+            sky_slant: Vec::new(),
             columns: Vec::new(),
             column_depth: Vec::new(),
             size: (0, 0),
@@ -245,6 +252,8 @@ impl Buffers {
         self.glow_columns = vec![0.0; w];
         self.open = vec![h; w];
         self.sky_cost = vec![0.0; h + 1];
+        self.sky_azimuth = vec![0; w];
+        self.sky_slant = vec![1.0; w];
         self.columns = vec![0; w * h];
         self.column_depth = vec![f32::INFINITY; w * h];
         self.size = (width, height);
@@ -334,6 +343,7 @@ pub fn sky(
     view: &View,
     light: &Light,
     clouds: Option<clouds::Work>,
+    stars: Option<SkyGlow>,
     threads: usize,
 ) -> f32 {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
@@ -350,7 +360,11 @@ pub fn sky(
     }
     let sun_azimuth = light.azimuth.to_radians();
     for x in 0..w {
-        let azimuth = view.yaw + ((x as f32 + 0.5 - view.centre_x) / view.focal).atan();
+        let across = (x as f32 + 0.5 - view.centre_x) / view.focal;
+        let azimuth = view.yaw + across.atan();
+        buffers.sky_azimuth[x] =
+            (azimuth.to_degrees().rem_euclid(360.0) as usize % heavens::AZ_CELLS) as u16;
+        buffers.sky_slant[x] = 1.0 / (1.0 + across * across).sqrt();
         let mut d = (azimuth - sun_azimuth).rem_euclid(std::f32::consts::TAU);
         if d > std::f32::consts::PI {
             d = std::f32::consts::TAU - d;
@@ -384,6 +398,8 @@ pub fn sky(
         glow_columns,
         open,
         sky_cost,
+        sky_azimuth,
+        sky_slant,
         ..
     } = buffers;
     let started = Instant::now();
@@ -398,6 +414,14 @@ pub fn sky(
         disc,
         disc_colour,
         fog: light.fog,
+        stars: stars.as_ref().map(|g| Stars {
+            glow: g,
+            azimuth: sky_azimuth,
+            slant: sky_slant,
+            horizon: view.horizon,
+            focal: view.focal,
+            milky: g.milky.iter().any(|&c| c > 0.0),
+        }),
     };
     let bands = threads.clamp(1, MAX_BANDS);
     if bands == 1 {
@@ -547,6 +571,19 @@ struct SkyPass<'a> {
     disc: Option<(f32, f32, f32)>,
     disc_colour: [f32; 3],
     fog: f32,
+    /// The Milky Way and the moon's halo, at night.
+    stars: Option<Stars<'a>>,
+}
+
+/// The night's glow as the sky pass reads it.
+struct Stars<'a> {
+    glow: &'a SkyGlow<'a>,
+    azimuth: &'a [u16],
+    slant: &'a [f32],
+    horizon: f32,
+    focal: f32,
+    /// Whether the band shows at all.
+    milky: bool,
 }
 
 impl SkyPass<'_> {
@@ -578,6 +615,10 @@ impl SkyPass<'_> {
             let cloud_row = clouds.map(|(c, _)| QuarterRow::new(|q| c.row(q), c.height, y));
             // The clouds along the row, sampled a chunk at a time as the open pixels reach it.
             let mut cloud = [[0.0f32, 0.0, 0.0, 1.0]; CLOUD_CHUNK];
+            let rise = self
+                .stars
+                .as_ref()
+                .map_or(0.0, |s| (s.horizon - (y as f32 + 0.5)) / s.focal);
             let (mut chunk_start, mut chunk_end) = (0, 0);
             for x in 0..w {
                 if y >= self.open[x] {
@@ -595,6 +636,18 @@ impl SkyPass<'_> {
                     (row[1] + glow[1] * g) * k,
                     (row[2] + glow[2] * g) * k,
                 ];
+                if let Some(s) = &self.stars
+                    && s.milky
+                    && rise > 0.0
+                {
+                    let step = ((rise * s.slant[x] * heavens::TAN_STEPS) as usize)
+                        .min(heavens::TAN_CELLS - 1);
+                    let cell = usize::from(s.glow.tan_cells[step]) * heavens::AZ_CELLS
+                        + usize::from(s.azimuth[x]);
+                    let b = s.glow.table[cell];
+                    let m = s.glow.milky;
+                    rgb = [rgb[0] + m[0] * b, rgb[1] + m[1] * b, rgb[2] + m[2] * b];
+                }
                 let mut through = 1.0;
                 if let Some(row) = &cloud_row {
                     // Fog veils the clouds as it does the sky behind them.
@@ -618,6 +671,21 @@ impl SkyPass<'_> {
                         rgb = rgb.map(|c| c * k);
                     }
                     through = t;
+                }
+                if let Some(((hx, hy), width, colour)) =
+                    self.stars.as_ref().and_then(|s| s.glow.halo)
+                {
+                    let (dx, dy) = (x as f32 + 0.5 - hx, y as f32 + 0.5 - hy);
+                    let reach = 4.0 * width;
+                    if dx.abs() < reach && dy.abs() < reach {
+                        let f = 1.0 / (1.0 + (dx * dx + dy * dy) / (width * width));
+                        let f = f * f * (1.5 - 0.5 * through);
+                        rgb = [
+                            rgb[0] + colour[0] * f,
+                            rgb[1] + colour[1] * f,
+                            rgb[2] + colour[2] * f,
+                        ];
+                    }
                 }
                 if let Some((sx, sy, r)) = disc {
                     let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
@@ -1154,7 +1222,7 @@ mod tests {
             // sun's core is under its 0.01 %, the sky's wash is not.
             buffers.fit(1920, 1080);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-            sky(&mut buffers, &view, &light, None, 1);
+            sky(&mut buffers, &view, &light, None, None, 1);
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let stats = luma_stats(&canvas);
@@ -1229,7 +1297,7 @@ mod tests {
             let mut clouds = Sky::new(2);
             clouds.set(oktas, &light);
             let work = clouds.work(&view, &light, 30.0, (w, h), h);
-            sky(&mut buffers, &view, &light, Some(work), 1);
+            sky(&mut buffers, &view, &light, Some(work), None, 1);
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let peak = luma_stats(&canvas).peak as f32;
@@ -1270,13 +1338,67 @@ mod tests {
         // The sky they veil differs from a clear one.
         let mut clear = Buffers::new();
         clear.fit(640, 360);
-        sky(&mut clear, &view, &light, None, 1);
+        sky(&mut clear, &view, &light, None, None, 1);
         let work = clouds.work(&view, &light, 40.0, (w, h), 60);
-        sky(&mut buffers, &view, &light, Some(work), 1);
+        sky(&mut buffers, &view, &light, Some(work), None, 1);
         let differs = (0..w * 50)
             .filter(|&i| clear.fb.pixels[i] != buffers.fb.pixels[i])
             .count();
         assert!(differs > w * 5, "clouds changed {differs} sky pixels");
+    }
+
+    #[test]
+    fn the_milky_way_and_the_moons_halo_glow_faintly_in_the_night_sky() {
+        use super::super::{camera::Pose, heavens::Heavens, sky::light};
+        use crate::celestial::time::unix_from_civil;
+        use crate::skyfall::palette::luma;
+        // 2026-10-10 21:30 AEDT, moonless: the band runs low through the south-south-west.
+        let mut heavens = Heavens::new(-37.8748, 145.3497, true);
+        heavens.update(unix_from_civil(2026, 10, 10, 10, 30, 0.0), -22.9, 0.0);
+        let light = light(-22.9, 250.0);
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 200f32.to_radians(),
+            pitch: 0.1,
+        };
+        let frame = |glow: bool| {
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let (w, h) = (buffers.fb.width, buffers.fb.height);
+            let view = View::new(&pose, w, h);
+            let stars = glow.then(|| heavens.glow(&view, 0.0)).flatten();
+            assert_eq!(stars.is_some(), glow);
+            sky(&mut buffers, &view, &light, None, stars, 2);
+            buffers.fb.pixels.clone()
+        };
+        let (dark, banded) = (frame(false), frame(true));
+        let unpack = |p: u32| {
+            [
+                (p >> 16 & 255) as f32,
+                (p >> 8 & 255) as f32,
+                (p & 255) as f32,
+            ]
+        };
+        let lifted: Vec<f32> = dark
+            .iter()
+            .zip(&banded)
+            .map(|(&a, &b)| luma(unpack(b)) - luma(unpack(a)))
+            .collect();
+        let brighter = lifted.iter().filter(|&&d| d > 0.01).count();
+        assert!(
+            brighter > lifted.len() / 20,
+            "the band lifted {brighter} pixels"
+        );
+        // Faint: a few levels at most, under the night's own sky.
+        let most = lifted.iter().copied().fold(0.0f32, f32::max);
+        assert!(most < 0.06, "the band lifted a pixel by {most}");
+        // By day there is none.
+        let mut day = Heavens::new(-37.8748, 145.3497, true);
+        day.update(unix_from_civil(2026, 10, 10, 2, 0, 0.0), 50.0, 0.0);
+        let view = View::new(&pose, 320, 180);
+        assert!(day.glow(&view, 0.0).is_none());
     }
 
     #[test]
@@ -1304,7 +1426,7 @@ mod tests {
             clouds.set(5.0, &light);
             let sky_rows = buffers.sky_extent();
             let work = cloudy.then(|| clouds.work(&view, &light, 40.0, (w, h), sky_rows));
-            sky(&mut buffers, &view, &light, work, threads);
+            sky(&mut buffers, &view, &light, work, None, threads);
             (buffers.fb.pixels.clone(), buffers.depth.clone())
         };
         let one = frame(1, false);
