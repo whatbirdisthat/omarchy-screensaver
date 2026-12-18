@@ -15,6 +15,7 @@ pub mod coords;
 pub mod location;
 pub mod moon;
 pub mod planets;
+pub mod stars;
 pub mod sun;
 pub mod time;
 

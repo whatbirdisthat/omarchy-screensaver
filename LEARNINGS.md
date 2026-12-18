@@ -245,6 +245,20 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
 - The allocation test failed once under load: the test harness's own thread allocates when it
   prints "has been running for over 60 seconds". It now counts only the measuring thread.
 
+## celestial: the stars (M5.7)
+
+- The stars are the Yale Bright Star Catalogue (5th revised) as NASA HEASARC serves it, a US
+  Government Work; `src/celestial/data/NOTICE` has the address and the file's sha256. No HYG
+  and no Stellarium data: their licences or provenance would follow the table into the fork.
+- `data/gen_stars.py` packs the 2887 stars to V 5.5 into 8 bytes each (23 KB), brightest first,
+  so a drawing budget is a prefix. Quantisation is 0.0055 degrees in right ascension, well
+  under a pixel. Proper motion is left out.
+- The figures are our own chains of Bayer letters, resolved to table indices by the generator,
+  which aborts on a name it cannot find. The catalogue's names carry Flamsteed numbers
+  (`13Alp Ari`) and component digits (`Gam2Ari`): a letter without a digit takes the brightest.
+- Per frame there is no per-star trigonometry: `places` precesses to unit vectors (once a day
+  is plenty), and `Horizon` turns each with nine multiplications.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;
