@@ -161,6 +161,16 @@ impl Scene {
     }
 
     pub fn with_mood(seed: u64, mood: &'static Mood) -> Self {
+        let mut scene = Self::plain(seed, mood);
+        // A development hook: `SKYFALL_SHOWCASE=1` plays the reel of what the shower can do
+        // (meteors.rs), timed from the first frame, then the shower takes over.
+        if std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "1") {
+            scene.shower.showcase();
+        }
+        scene
+    }
+
+    fn plain(seed: u64, mood: &'static Mood) -> Self {
         let started = Instant::now();
         let clouds = Clouds::new(seed, mood);
         let stars = sky::stars(seed);
@@ -2432,6 +2442,74 @@ mod tests {
                 std::fs::write(format!("{dir}/drops-{}.ppm", after as u32), ppm).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn the_showcase_plays_its_reel_then_hands_over_to_the_shower() {
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.shower.showcase();
+        let dt = 1.0 / 30.0;
+        let (mut seen, mut struck) = (Vec::new(), Vec::new());
+        let mut before: Vec<meteors::Event> = Vec::new();
+        for _ in 0..(150 * 30) {
+            scene.step(dt);
+            let now = scene.time;
+            for event in scene.shower.events() {
+                if event.kind != Kind::BurnUp && !before.contains(event) {
+                    seen.push((event.kind, event.start, event.strike));
+                }
+            }
+            before = scene.shower.events().copied().collect();
+            for (kind, at) in scene.shower.strikes.into_iter().flatten() {
+                struck.push((kind, now, at));
+            }
+        }
+        eprintln!("SHOWCASE seen {seen:?}");
+        let near = |kind: Kind, strike: f64| {
+            seen.iter()
+                .any(|&(k, _, s)| k == kind && (s - strike).abs() < 0.6)
+        };
+        assert!(
+            seen.iter()
+                .any(|&(k, start, _)| k == Kind::LowGrazer && (start - 5.0).abs() < 0.5),
+            "{seen:?}"
+        );
+        for (kind, strike) in [
+            (Kind::Ocean, 20.0),
+            (Kind::Coast, 50.0),
+            (Kind::Mountain, 70.0),
+            (Kind::Ocean, 90.0),
+            (Kind::Ocean, 98.0),
+        ] {
+            assert!(near(kind, strike), "no {kind:?} at {strike}: {seen:?}");
+        }
+        // The coast strike breaks on the north cliffs.
+        let coast = struck
+            .iter()
+            .find(|s| s.0 == Kind::Coast)
+            .expect("the coast strike")
+            .2;
+        let bearing = world::azimuth(coast.x, coast.z).to_degrees();
+        assert!(
+            !(25.0..=330.0).contains(&bearing.rem_euclid(360.0)),
+            "coast at {bearing}"
+        );
+        // Nothing else notable during the reel; the shower's own after it.
+        let others = |range: std::ops::Range<f64>| {
+            seen.iter()
+                .filter(|&&(_, start, strike)| {
+                    range.contains(&start)
+                        && ![5.0 + 8.0, 20.0, 50.0, 70.0, 90.0, 98.0]
+                            .iter()
+                            .any(|&s| (strike - s).abs() < 0.6)
+                })
+                .count()
+        };
+        assert_eq!(others(0.0..100.0), 0, "{seen:?}");
+        assert!(
+            others(112.0..150.0) >= 1,
+            "the shower never took over: {seen:?}"
+        );
     }
 
     #[test]

@@ -119,6 +119,8 @@ const SHIP_FIRST: f32 = 150.0;
 const COAST_CAP: f64 = 150.0;
 const COAST_LINGER: f64 = 10.0;
 const COAST_REACH: f32 = 40.0;
+/// The showcase reel's end (s): the shower's notable events start after it.
+const SHOWCASE_END: f64 = 112.0;
 /// The eye follows notable events no more often than this, in seconds.
 const LOOK_GAP: f64 = 12.0;
 /// A flash rises over this long, then decays over the next, in seconds: never a strobe.
@@ -992,6 +994,26 @@ impl Shower {
             n += 1;
         }
         lights
+    }
+
+    /// The showcase reel (`SKYFALL_SHOWCASE=1`): a low grazer across the rest bearing from
+    /// 5 s, an ocean strike 450 m out at 20 s (its approach from 9 s), a coast strike at the
+    /// north cliffs at 50 s, a mountain hit at 70 s and a double ocean strike from 90 s. The
+    /// shower's own notable events wait until `SHOWCASE_END`; burn-ups go on throughout.
+    pub fn showcase(&mut self) {
+        let north = |strike: f64| -ship::rest_azimuth(strike - APPROACH);
+        let reel = [
+            (Kind::LowGrazer, Some((0.0, 6000.0)), 5.0 + LOW_GRAZER_TIME),
+            (Kind::Ocean, Some((0.0, 450.0)), 20.0),
+            (Kind::Coast, Some((north(50.0), 1.0)), 50.0),
+            (Kind::Mountain, Some((0.0, 0.0)), 70.0),
+            (Kind::Ocean, Some((0.25, 450.0)), 90.0),
+            (Kind::Ocean, Some((-0.3, 500.0)), 98.0),
+        ];
+        for (kind, place, strike) in reel {
+            self.queue(kind, place, strike);
+        }
+        self.next_notable = self.next_notable.max(SHOWCASE_END);
     }
 
     /// Asks for an event of `kind` that strikes at `strike` (place: azimuth off the eye's
