@@ -141,8 +141,30 @@ impl Profile {
         (avg, f64::from(p99))
     }
 
-    /// One line per stage: `profile stage=NAME avg_ms=… p99_ms=…`.
+    /// The recorded frames oldest first, as CSV with a header of stage names.
+    pub fn csv(&self) -> String {
+        let names = ORDER.map(|s| s.name().replace(',', ";"));
+        let mut out = names.join(",") + "\n";
+        let first = if self.filled < CAPACITY { 0 } else { self.next };
+        for k in 0..self.filled {
+            let sample = &self.ring[(first + k) % CAPACITY];
+            let row: Vec<String> = ORDER
+                .iter()
+                .map(|s| format!("{:.3}", sample[s.index()]))
+                .collect();
+            out += &(row.join(",") + "\n");
+        }
+        out
+    }
+
+    /// One line per stage: `profile stage=NAME avg_ms=… p99_ms=…`. With
+    /// `SKYFALL_PROFILE_CSV` naming a file, every recorded frame is written there too.
     pub fn report(&self) -> String {
+        if let Some(path) = std::env::var_os("SKYFALL_PROFILE_CSV")
+            && let Err(error) = std::fs::write(&path, self.csv())
+        {
+            eprintln!("skyfall: could not write the profile CSV: {error}");
+        }
         let mut out = format!("profile frames={}\n", self.filled);
         for stage in ORDER {
             let (avg, p99) = self.stage(stage);
@@ -238,6 +260,10 @@ mod tests {
         }
         assert_eq!(profile.frames(), CAPACITY);
         assert_eq!(profile.stage(Stage::Gradient), (1.0, 1.0));
+        let csv = profile.csv();
+        assert_eq!(csv.lines().count(), CAPACITY + 1);
+        assert!(csv.starts_with("gradient,stars,clouds,"));
+        assert!(csv.lines().nth(1).unwrap().starts_with("1.000,"));
     }
 
     #[test]

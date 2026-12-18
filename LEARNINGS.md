@@ -164,6 +164,30 @@ the two populations: ten calm minutes at most 2.2 m clear and 1.9 m/s back in, s
 ahead 4.6-6.7 m and 5.1-7.9 m/s; set at 3 m and 3 m/s. Calm is guarded by both together:
 lowering either alone left calm quiet.
 
+## skyfall: M6, profiled
+
+samply works on the development box once `kernel.perf_event_paranoid` is 1 or lower. Build an
+unstripped release with line tables (`CARGO_PROFILE_RELEASE_STRIP=false
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`), pin it to one CPU so the profile is total work,
+and resolve leaf addresses through `addr2line -i` to see inlined lines (`upstream/hotprof.sh`).
+
+- `f32::max` and `f32::min` must handle NaN in either operand, so on x86 each costs several
+  instructions more than one `maxss`. In the per-pixel dither they were about a tenth of a
+  sea-facing frame. `if v > floor { v } else { floor }` gives the same bytes, NaN still going to
+  black, and the single-thread frame took 7% less work. Look for the same pattern in other
+  per-pixel loops.
+- A row of open sea composes to eight values, one per dither lane.
+- Lines skip grid rows whose visible vertices all lie outside the band.
+- Together the frame took 12-15% less time on four threads, byte-identical (`upstream/identical.sh`
+  compares last frames; its control, m54 against m55, does differ).
+- The four-thread tail is not frame content: one pinned thread has p99 1.15 times its average,
+  four threads 1.7-1.8 times. Leaving a core free (three threads) did not shorten the tail. A
+  persistent pool woken by a condvar was benchmarked against a scope per frame (3 spawns, a
+  barrier, 2 ms of work): median overhead 0.17-0.23 ms against 0.27-0.43 ms, but p99 3.6-4.0
+  ms against 2.9-3.2 ms. Not worth its lifetime-erasing unsafe code.
+- `SKYFALL_PROFILE_CSV=file` writes every profiled frame, for finding what the slow frames
+  spend (`upstream/spikes.py`).
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

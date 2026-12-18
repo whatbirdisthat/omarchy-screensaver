@@ -613,6 +613,10 @@ impl Scene {
                                 },
                                 &visible,
                                 &|x, y| (x, y),
+                                (
+                                    (first * 2) as f32 - 3.0,
+                                    (first * 2 + canvas_rows) as f32 + 3.0,
+                                ),
                                 gain,
                             );
                         });
@@ -683,6 +687,23 @@ impl Scene {
                             terrain::line_shows(depth_rows[v][u], d)
                         };
                         let canvas_rows = canvas.len() / (width * 4).max(1);
+                        // The band's canvas rows, two over either end, turned back into the
+                        // frame: the turn is affine, so the corners bound it.
+                        let (top, bottom) = (
+                            canvas_starts[band] as f32 - 3.0,
+                            (canvas_starts[band] + canvas_rows) as f32 + 3.0,
+                        );
+                        let frame_rows = [
+                            (0.0, top),
+                            (0.0, bottom),
+                            (width as f32, top),
+                            (width as f32, bottom),
+                        ]
+                        .into_iter()
+                        .map(|(x, y)| roll.to_frame(x, y).1)
+                        .fold((f32::MAX, f32::MIN), |(lo, hi), y| {
+                            (lo.min(y - 1.0), hi.max(y + 1.0))
+                        });
                         terrain::draw_lines(
                             &levels,
                             &mut Band {
@@ -693,6 +714,7 @@ impl Scene {
                             },
                             &visible,
                             &|x, y| roll.to_canvas(x, y),
+                            frame_rows,
                             gain,
                         );
                     });
@@ -1266,12 +1288,21 @@ impl Compose<'_> {
                 std::array::from_fn(|i| (colour[i] + (ground[i] - colour[i]) * on) * self.gain);
             *pixel = dither_pixel(cap_luma(lit, luma_cap), threshold);
         };
+        // Open sea, with no face on it, is the row's colour: one value per dither lane.
+        let sea: [u32; 8] = std::array::from_fn(|lane| {
+            let lit = colour.map(|c| c * self.gain);
+            dither_pixel(cap_luma(lit, luma_cap), thresholds[lane])
+        });
         let whole = out.len() / 8 * 8;
         for ((pixels, depths), packs) in out[..whole]
             .chunks_exact_mut(8)
             .zip(terrain_depth[..whole].chunks_exact(8))
             .zip(terrain_colour[..whole].chunks_exact(8))
         {
+            if packs.iter().all(|&p| p >> 24 == 0) {
+                pixels.copy_from_slice(&sea);
+                continue;
+            }
             for lane in 0..8 {
                 finish(
                     &mut pixels[lane],

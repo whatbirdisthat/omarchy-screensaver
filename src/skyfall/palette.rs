@@ -65,8 +65,21 @@ pub fn cap_luma(srgb: [f32; 3], cap: f32) -> [f32; 3] {
     // Branchless, so the per-pixel loop that calls it can vectorise: under the cap the factor
     // is exactly 1. A NaN colour stays NaN, which the dither turns black.
     let y = weighted(srgb);
-    let k = (cap * 255.0 / y.max(1e-6)).min(1.0);
+    let k = below(cap * 255.0 / above(y, 1e-6), 1.0);
     srgb.map(|channel| channel * k)
+}
+
+/// `value`, or `floor` when it is not above it: NaN gives `floor`. One `maxss` on x86, where
+/// `f32::max` has to treat NaN in either operand and costs several instructions more.
+#[inline(always)]
+fn above(value: f32, floor: f32) -> f32 {
+    if value > floor { value } else { floor }
+}
+
+/// `value`, or `ceiling` when it is not below it: NaN gives `ceiling`. One `minss` on x86.
+#[inline(always)]
+fn below(value: f32, ceiling: f32) -> f32 {
+    if value < ceiling { value } else { ceiling }
 }
 
 /// A canvas's luma: the mean, the 99.99th percentile (`peak`) and the maximum, each in 0..=1.
@@ -143,14 +156,13 @@ pub fn bayer_threshold(x: usize, y: usize) -> f32 {
 
 /// One sRGB channel in 0..=255 rounded to a byte by ordered dither: the result is always the
 /// value's floor or ceiling, so it is never more than one step from the source.
-// Not clamp: max then min sends NaN to 0, where clamp would pass NaN through.
-#[allow(clippy::manual_clamp)]
 pub fn dither_channel(value: f32, threshold: f32) -> u8 {
     // Rounding y + 2^23 leaves round(y) in the low mantissa bits, and round(v + t - 0.5) is
     // floor(v + t) but for exact halves, which may round up: still the floor or the ceiling.
     // This avoids a libm floor on CPUs without SSE4.1 and the branches of a saturating cast.
-    // max before min sends NaN to 0: a broken value shows black, never white.
-    let y = (value.max(0.0).min(255.0) + threshold - 0.5).max(0.0);
+    // The floor first sends NaN to 0: a broken value shows black, never white. Not clamp,
+    // which would pass NaN through, nor f32::max, whose NaN handling was a tenth of a frame.
+    let y = above(below(above(value, 0.0), 255.0) + threshold - 0.5, 0.0);
     ((y + 8_388_608.0).to_bits() & 0xff) as u8
 }
 

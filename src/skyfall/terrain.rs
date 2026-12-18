@@ -1392,14 +1392,18 @@ pub fn coverage(packed: u32) -> f32 {
 
 /// Draws every level's wireframe into a band of canvas rows, faded in by `gain`. A line point
 /// shows where no nearer face covers it: `depth` is the band's half-resolution depth codes,
-/// `half_width` wide from half-resolution row `half_first`.
+/// `half_width` wide from half-resolution row `half_first`. `frame_rows` holds every unturned
+/// frame row whose points `place` can bring within two rows of the band: grid rows whose
+/// lines lie wholly outside it are passed over without looking at their vertices.
 pub fn draw_lines(
     levels: &[&LevelData],
     band: &mut Band,
     visible: &impl Fn(usize, usize, f32) -> bool,
     place: &impl Fn(f32, f32) -> (f32, f32),
+    frame_rows: (f32, f32),
     gain: f32,
 ) {
+    let misses = |range: (f32, f32)| range.1 < frame_rows.0 || range.0 > frame_rows.1;
     let top = band.first_row as f32 - 2.0;
     let bottom = (band.first_row + band.rows) as f32 + 2.0;
     let width = band.width as f32;
@@ -1438,6 +1442,13 @@ pub fn draw_lines(
         // Lines between the coarser level's rows fade out as their vertices morph.
         let between = |a: &Vertex, b: &Vertex| 1.0 - (a.morph + b.morph) / 2.0;
         for r in 0..data.side {
+            // A row's lines run along it and down to the next row: both rows' visible
+            // vertices bound them, and lines through hidden vertices are never drawn.
+            let below = data.row_y.get(r + 1).copied().unwrap_or(EMPTY_Y);
+            let here = data.row_y[r];
+            if misses((here.0.min(below.0), here.1.max(below.1))) {
+                continue;
+            }
             let (lo, hi) = data.spans[r];
             let odd_row = (data.origin.1 + r as i64) & 1 == 1;
             for c in lo as usize..hi as usize {
@@ -1862,6 +1873,7 @@ mod tests {
                     },
                     &|x: usize, y: usize, d: f32| line_shows(depth[(y / 2) * width + x / 2], d),
                     &|x, y| (x, y),
+                    (f32::MIN, f32::MAX),
                     1.0,
                 );
                 if rep >= 2 {
@@ -1876,6 +1888,68 @@ mod tests {
             fills / n * 1e3,
             lines / n * 1e3
         );
+    }
+
+    /// `cargo test --release --lib line_bench_by_level -- --ignored --nocapture`: per level and
+    /// view yaw, the single-band fill and line times and how many line pixels are tested.
+    #[test]
+    #[ignore]
+    fn line_bench_by_level() {
+        let (width, height) = (960usize, 540usize);
+        let mut depth = vec![SKY; width * height];
+        let mut colour = vec![0u32; width * height];
+        let mut canvas = vec![0u8; width * 2 * height * 2 * 4];
+        for yaw_deg in [0.0f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+            let (sin_yaw, cos_yaw) = yaw_deg.to_radians().sin_cos();
+            let f = TerrainFrame {
+                sin_yaw,
+                cos_yaw,
+                ..frame(400.0)
+            };
+            let terrain = prepared(1, &f);
+            let guards: Vec<_> = terrain.levels.iter().map(|l| l.read().unwrap()).collect();
+            let levels: Vec<&LevelData> = guards.iter().map(|g| &**g).collect();
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                fill(
+                    &levels,
+                    &mut FillBand {
+                        depth: &mut depth,
+                        colour: &mut colour,
+                        width,
+                        first_row: 0,
+                        rows: height,
+                    },
+                );
+            }
+            let fill_ms = started.elapsed().as_secs_f64() * 100.0;
+            let mut report = format!("yaw {yaw_deg:5.0}: fill {fill_ms:.3} ms; lines");
+            for l in 0..LEVELS {
+                let tested = std::cell::Cell::new(0usize);
+                let started = std::time::Instant::now();
+                for _ in 0..10 {
+                    draw_lines(
+                        &levels[l..=l],
+                        &mut Band {
+                            pixels: &mut canvas,
+                            width: width * 2,
+                            first_row: 0,
+                            rows: height * 2,
+                        },
+                        &|x: usize, y: usize, d: f32| {
+                            tested.set(tested.get() + 1);
+                            line_shows(depth[(y / 2) * width + x / 2], d)
+                        },
+                        &|x, y| (x, y),
+                        (f32::MIN, f32::MAX),
+                        1.0,
+                    );
+                }
+                let ms = started.elapsed().as_secs_f64() * 100.0;
+                report += &format!(" L{l} {ms:.3}ms/{}k", tested.get() / 10_000);
+            }
+            eprintln!("BENCH {report}");
+        }
     }
 
     /// `cargo test --release --lib parallax_rates -- --ignored --nocapture`: how fast
