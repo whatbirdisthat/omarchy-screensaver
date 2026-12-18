@@ -30,7 +30,12 @@ const LIMB_DRAW: f32 = 130.0;
 /// Pinnae on fronds within this.
 const PINNA_DRAW: f32 = 11.0;
 /// Most clusters in an ash crown, fronds on a tree fern, segments drawn per frond.
-const MAX_CLUSTERS: usize = 9;
+const MAX_CLUSTERS: usize = 5;
+/// Branchlets hanging from each crown cluster, drawn within LIMB_DRAW, and soft leaf masses
+/// (puffs) in each cluster near and far.
+const DROOPS: usize = 3;
+const PUFFS_NEAR: usize = 4;
+const PUFFS_FAR: usize = 2;
 const MAX_FRONDS: usize = 13;
 const FROND_SEGMENTS: usize = 4;
 const PINNAE: usize = 6;
@@ -153,7 +158,7 @@ impl Flora {
                     z,
                     height,
                     radius: height * rng.range(0.006, 0.009),
-                    clusters: rng.range(6.0, MAX_CLUSTERS as f32 + 0.99) as u8,
+                    clusters: rng.range(3.0, MAX_CLUSTERS as f32 + 0.99) as u8,
                     seed: rng.next_u64() as u32,
                     phase: rng.range(0.0, TAU),
                 });
@@ -220,7 +225,8 @@ impl Flora {
             }
             let height = rng.range(0.3, 0.75);
             let stone = Stone::new(
-                [x, ground.land(x, z) - 0.2 * height, z],
+                // Bedded in, some by half.
+                [x, ground.land(x, z) - rng.range(0.12, 0.5) * height, z],
                 rng.range(0.0, TAU),
                 rng.range(0.6, 1.5),
                 rng.range(0.5, 1.1),
@@ -267,7 +273,8 @@ impl Flora {
             }
         }
 
-        let most = ash.len() * MAX_CLUSTERS + ferns.len() * MAX_FRONDS * (FROND_SEGMENTS + PINNAE);
+        let most = ash.len() * MAX_CLUSTERS * (1 + DROOPS)
+            + ferns.len() * MAX_FRONDS * (FROND_SEGMENTS + PINNAE);
         Self {
             ash,
             ferns,
@@ -289,6 +296,7 @@ impl Flora {
         self.segments.clear();
         let frond_colour = lit([0.72, 1.0, 0.46], light, 0.9);
         let limb_colour = lit([0.62, 0.6, 0.55], light, 0.5);
+        let droop_colour = lit(LEAVES.map(|c| c * 0.8), light, 0.5);
         for tree in &self.ash {
             let Some(distance) = in_view(
                 view,
@@ -311,6 +319,36 @@ impl Flora {
                     colour: limb_colour,
                     range: LIMB_DRAW,
                 });
+                // Branchlets hang from under the cluster's leaves, swinging a little more
+                // than it does.
+                let size = crown_size(tree);
+                for j in 0..DROOPS {
+                    let h = hash(tree.seed ^ ((k * 7 + j) as u32 + 99).wrapping_mul(0x2545_f491));
+                    let (a, out) = (unit(h) * TAU, size * (0.2 + 0.7 * unit(hash(h))));
+                    let top = [
+                        centre[0] + out * a.cos(),
+                        centre[1] - size * 0.25,
+                        centre[2] + out * a.sin(),
+                    ];
+                    let drop = size * (0.7 + 0.9 * unit(hash(h ^ 0x68e3_1da4)));
+                    let [dx, dz] = wind.sway(
+                        tree.x,
+                        tree.z,
+                        0.15 * drop,
+                        0.16,
+                        tree.phase + (k * 3 + j) as f32,
+                    );
+                    self.segments.push(Segment {
+                        a: top,
+                        b: [
+                            top[0] + 0.25 * out * a.cos() + dx,
+                            top[1] - drop,
+                            top[2] + 0.25 * out * a.sin() + dz,
+                        ],
+                        colour: droop_colour,
+                        range: LIMB_DRAW,
+                    });
+                }
             }
         }
         for fern in &self.ferns {
@@ -408,8 +446,9 @@ fn trunk_top(tree: &Ash, wind: &Wind) -> [f32; 3] {
 fn cluster(tree: &Ash, k: usize, wind: &Wind) -> [f32; 3] {
     let h = hash(tree.seed ^ (k as u32 + 1).wrapping_mul(0x85eb_ca6b));
     let (a, out, up) = (unit(h) * TAU, unit(hash(h)), unit(hash(h ^ 0x27d4_eb2f)));
-    let height = tree.height * (0.68 + 0.29 * up);
-    let spread = tree.height * (0.04 + 0.12 * out);
+    let height = tree.height * (0.74 + 0.22 * up);
+    // Close in to the trunk, so each crown belongs to its own tree.
+    let spread = tree.height * (0.02 + 0.07 * out);
     let reach = 1.6 * (height / 75.0).powi(2);
     let [dx, dz] = wind.sway(
         tree.x,
@@ -449,6 +488,104 @@ fn frond_point(
         top[1] + rise,
         top[2] + dir[1] * length * t + dz,
     ]
+}
+
+/// Ash leaves' albedo.
+const LEAVES: [f32; 3] = [0.36, 0.44, 0.3];
+
+/// How big one of an ash's crown clusters is, metres.
+fn crown_size(tree: &Ash) -> f32 {
+    tree.height * 0.06
+}
+
+/// Smooth value noise in 0..1 on a unit lattice, seeded.
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor());
+    let (tx, ty) = (x - fx, y - fy);
+    let (tx, ty) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+    let (ix, iy) = (fx as i32 as u32, fy as i32 as u32);
+    let at = |i: u32, j: u32| {
+        unit(hash(
+            seed ^ i.wrapping_mul(0x8da6_b343) ^ j.wrapping_mul(0xd816_3841),
+        ))
+    };
+    let (nx, ny) = (ix.wrapping_add(1), iy.wrapping_add(1));
+    let top = at(ix, iy) + (at(nx, iy) - at(ix, iy)) * tx;
+    let bottom = at(ix, ny) + (at(nx, ny) - at(ix, ny)) * tx;
+    top + (bottom - top) * ty
+}
+
+/// A soft, open mass of leaves at half resolution: an ellipse `rx` by `ry` pixels round
+/// (`sx`, `sy`), `depth` away, thinning to its ragged edge and holed by noise that moves with
+/// it, so sky shows through. Ordered dither against the coverage gives soft edges and no
+/// hard squares. Lit on top, darker beneath.
+fn puff(
+    buffers: &mut Buffers,
+    (sx, sy, depth): (f32, f32, f32),
+    (rx, ry): (f32, f32),
+    (top, beneath): ([f32; 3], [f32; 3]),
+    seed: u32,
+) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    if rx < 0.75 {
+        // Smaller than a pixel: a single, half-covered one.
+        let (x, y) = (sx as i32, sy as i32);
+        if x >= 0
+            && y >= 0
+            && (x as usize) < w
+            && (y as usize) < h
+            && bayer_threshold(x as usize, y as usize) < 0.5
+        {
+            plot(buffers, x, y, depth, top, 1.0);
+        }
+        return;
+    }
+    let (x0, x1) = (
+        (sx - rx).floor().max(0.0) as usize,
+        ((sx + rx).ceil().max(0.0) as usize).min(w),
+    );
+    let (y0, y1) = (
+        (sy - ry).floor().max(0.0) as usize,
+        ((sy + ry).ceil().max(0.0) as usize).min(h),
+    );
+    // Noise about three blobs across, whatever the size on screen, offset per puff.
+    let (ox, oy) = (unit(seed) * 97.0, unit(hash(seed)) * 97.0);
+    let cells = 2.8;
+    for y in y0..y1 {
+        let v = (y as f32 + 0.5 - sy) / ry;
+        let v2 = v * v;
+        if v2 >= 1.0 {
+            continue;
+        }
+        let colour = mix3(top, beneath, (0.5 + 0.5 * v).clamp(0.0, 1.0));
+        let row = y * w;
+        for x in x0..x1 {
+            let u = (x as f32 + 0.5 - sx) / rx;
+            let d2 = u * u + v2;
+            if d2 >= 1.0 {
+                continue;
+            }
+            let t = bayer_threshold(x, y);
+            let fall = ((1.0 - d2) * 2.4).min(1.0);
+            // Coverage is never more than the falloff: skip the noise where it cannot reach
+            // the threshold.
+            if fall < t || depth > buffers.depth[row + x] + 0.05 {
+                continue;
+            }
+            let n = value_noise(u * cells + ox, v * cells * 1.6 + oy, seed);
+            // High contrast: mostly solid leaves, real gaps of sky, dither only between.
+            if fall * ((n - 0.3) * 4.0).clamp(0.0, 1.0) < t {
+                continue;
+            }
+            let i = row + x;
+            buffers.depth[i] = depth.min(buffers.depth[i]);
+            buffers.fb.pixels[i] = dither_pixel(colour, t);
+        }
+    }
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 /// One half-resolution pixel, if nearer than what is there (within `bias` for things that
@@ -553,7 +690,6 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
     let rows = buffers.fb.height as f32;
     let pale = [0.74f32, 0.72, 0.66];
     let stocking = [0.34f32, 0.29, 0.24];
-    let leaves = [0.36f32, 0.44, 0.3];
     for tree in &flora.ash {
         let Some(distance) = in_view(view, [tree.x, tree.y, tree.z], tree.height * 0.3, ASH_RANGE)
         else {
@@ -577,33 +713,42 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
             (top, tree.radius * 0.35),
             shade(pale),
         );
-        // The crown: clusters of small leaf chunks, fewer far off.
-        let chunks = if distance < 150.0 { 8 } else { 4 };
-        let colour = shade(leaves);
+        // The crown: a few soft, open masses of leaves round each cluster, flattened, lit
+        // on top and darker beneath, with sky through them; fewer far off.
+        let puffs = if distance < 150.0 {
+            PUFFS_NEAR
+        } else {
+            PUFFS_FAR
+        };
+        let (lit_top, under) = (shade(LEAVES), shade(LEAVES.map(|c| c * 0.62)));
+        let size = crown_size(tree);
         for k in 0..tree.clusters as usize {
             let centre = cluster(tree, k, wind);
-            let size = tree.height * 0.06;
-            if !on_screen(view, centre, size * 1.5, rows) {
+            if !on_screen(view, centre, size * 1.6, rows) {
                 continue;
             }
-            for m in 0..chunks {
+            for m in 0..puffs {
                 let h = hash(tree.seed ^ ((k * 31 + m) as u32).wrapping_mul(0xc2b2_ae35));
                 let p = [
-                    centre[0] + size * (unit(h) - 0.5) * 2.0,
-                    centre[1] + size * (unit(hash(h)) - 0.5) * 1.2,
-                    centre[2] + size * (unit(hash(h ^ 0x165_667b1)) - 0.5) * 2.0,
+                    centre[0] + size * (unit(h) - 0.5) * 1.4,
+                    centre[1] + size * (unit(hash(h)) - 0.5) * 0.6,
+                    centre[2] + size * (unit(hash(h ^ 0x165_667b1)) - 0.5) * 1.4,
                 ];
                 let c = view.camera(p);
                 if c[2] < NEAR {
                     continue;
                 }
                 let (sx, sy) = view.screen(c);
-                let px = (view.focal * 2.2 / c[2]).clamp(1.0, 6.0) as i32;
-                for dy in 0..px {
-                    for dx in 0..px {
-                        plot(buffers, sx as i32 + dx, sy as i32 + dy, c[2], colour, 1.0);
-                    }
-                }
+                let radius = size * (0.55 + 0.4 * unit(hash(h ^ 0x3c6e_f372)));
+                let rx = view.focal * radius / c[2];
+                let tone = 0.9 + 0.2 * unit(hash(h ^ 0x0a54_ff53));
+                puff(
+                    buffers,
+                    (sx, sy, c[2]),
+                    (rx, rx * 0.55),
+                    (lit_top.map(|v| v * tone), under.map(|v| v * tone)),
+                    h,
+                );
             }
         }
     }
@@ -671,6 +816,83 @@ mod tests {
         let wall = Wall::new(seed, &ground, &drift);
         let flora = Flora::new(seed, &ground, &drift, &wall);
         (ground, drift, wall, flora)
+    }
+
+    #[test]
+    fn every_crown_sits_close_on_its_own_trunk() {
+        let (_, _, _, flora) = place(4);
+        let wind = Wind::new(&super::super::weather::Reading::default(), 0.0);
+        assert!(flora.ash.len() > 20, "{}", flora.ash.len());
+        for tree in &flora.ash {
+            for k in 0..tree.clusters as usize {
+                let c = cluster(tree, k, &wind);
+                let off = (c[0] - tree.x).hypot(c[2] - tree.z);
+                assert!(
+                    off <= 0.1 * tree.height,
+                    "a cluster {off} m off a {} m trunk",
+                    tree.height
+                );
+                assert!(
+                    c[1] - tree.y >= 0.7 * tree.height,
+                    "a cluster low on its trunk"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_crown_is_open_in_clumps_not_stippled() {
+        // A big puff on its own: count leaf and sky in its middle, and how many of its gaps of
+        // sky are more than a pixel wide.
+        let (mut inner, mut leaf, mut holes, mut wide, mut edge, mut edge_leaf) =
+            (0, 0, 0, 0, 0, 0);
+        for seed in 0..8u32 {
+            let mut buffers = Buffers::new();
+            buffers.fit(400, 400);
+            let seed = hash(seed + 1);
+            puff(
+                &mut buffers,
+                (100.0, 100.0, 50.0),
+                (80.0, 44.0),
+                ([90.0, 110.0, 80.0], [50.0, 60.0, 40.0]),
+                seed,
+            );
+            let w = buffers.fb.width;
+            let covered = |x: usize, y: usize| buffers.depth[y * w + x].is_finite();
+            for y in 57..143 {
+                for x in 21..179 {
+                    let (u, v) = (
+                        (x as f32 + 0.5 - 100.0) / 80.0,
+                        (y as f32 + 0.5 - 100.0) / 44.0,
+                    );
+                    let d2 = u * u + v * v;
+                    if d2 < 0.4 {
+                        inner += 1;
+                        if covered(x, y) {
+                            leaf += 1;
+                        } else {
+                            holes += 1;
+                            if !covered(x - 1, y) || !covered(x + 1, y) {
+                                wide += 1;
+                            }
+                        }
+                    } else if (0.85..1.0).contains(&d2) {
+                        edge += 1;
+                        if covered(x, y) {
+                            edge_leaf += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let solid = leaf as f32 / inner as f32;
+        let rim = edge_leaf as f32 / edge as f32;
+        // Mostly leaves, with sky through.
+        assert!((0.5..0.95).contains(&solid), "{solid}");
+        // Gaps are clumps of sky, not a dither's single pixels.
+        assert!(wide as f32 >= 0.7 * holes as f32, "{wide} of {holes}");
+        // Softer at the edge than in the middle.
+        assert!(rim < 0.6 * solid, "edge {rim}, middle {solid}");
     }
 
     #[test]
