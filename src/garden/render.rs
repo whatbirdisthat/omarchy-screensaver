@@ -603,39 +603,15 @@ fn stone_lit(stone: &Stone, normal: [f32; 3], light: &Light) -> [f32; 3] {
 }
 
 /// A stone face's outward normal, and whether the eye sees its front.
-fn face_normal(stone: &Stone, face: &[usize; 4], eye: [f32; 3]) -> ([f32; 3], bool) {
-    let c = stone.corners;
-    let [a, b, d] = [c[face[0]], c[face[1]], c[face[3]]];
-    let (u, v) = (
-        [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
-        [d[0] - a[0], d[1] - a[1], d[2] - a[2]],
-    );
-    let mut n = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ];
-    let len = dot(n, n).sqrt().max(1e-9);
-    n = n.map(|x| x / len);
-    // Outward: away from the stone's middle.
-    let centre: [f32; 3] =
-        std::array::from_fn(|i| c.iter().map(|p| p[i]).sum::<f32>() / Stone::CORNERS as f32);
-    let face_mid: [f32; 3] =
-        std::array::from_fn(|i| face.iter().map(|&k| c[k][i]).sum::<f32>() / 4.0);
-    let out = [
-        face_mid[0] - centre[0],
-        face_mid[1] - centre[1],
-        face_mid[2] - centre[2],
-    ];
-    if dot(n, out) < 0.0 {
-        n = n.map(|x| -x);
-    }
-    let to_eye = [
-        eye[0] - face_mid[0],
-        eye[1] - face_mid[1],
-        eye[2] - face_mid[2],
-    ];
+fn face_normal(stone: &Stone, face: usize, eye: [f32; 3]) -> ([f32; 3], bool) {
+    let (n, mid) = (stone.normals[face], stone.mids[face]);
+    let to_eye = [eye[0] - mid[0], eye[1] - mid[1], eye[2] - mid[2]];
     (n, dot(n, to_eye) > 0.0)
+}
+
+/// Whether any of a stone could be in front of the eye.
+fn ahead(view: &View, stone: &Stone) -> bool {
+    view.camera(stone.centre)[2] > NEAR - stone.reach
 }
 
 /// The wall's stones: each face the eye sees, filled at half resolution with its depth tested
@@ -643,8 +619,11 @@ fn face_normal(stone: &Stone, face: &[usize; 4], eye: [f32; 3]) -> ([f32; 3], bo
 pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone]) {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     for stone in stones {
-        for face in &Stone::FACES {
-            let (normal, front) = face_normal(stone, face, view.eye);
+        if !ahead(view, stone) {
+            continue;
+        }
+        for (f, face) in Stone::FACES.iter().enumerate() {
+            let (normal, front) = face_normal(stone, f, view.eye);
             if !front {
                 continue;
             }
@@ -808,10 +787,13 @@ pub fn lines(
     const R: usize = Stone::RING;
     let rim_moss = [0.58f32, 0.7, 0.52];
     for stone in wall.stones.iter().chain(rocks) {
+        if !ahead(view, stone) {
+            continue;
+        }
         let mut front = [false; Stone::FACES.len()];
         let mut normals = [[0.0f32; 3]; Stone::FACES.len()];
-        for (f, face) in Stone::FACES.iter().enumerate() {
-            (normals[f], front[f]) = face_normal(stone, face, view.eye);
+        for f in 0..Stone::FACES.len() {
+            (normals[f], front[f]) = face_normal(stone, f, view.eye);
         }
         let c = &stone.corners;
         let mut edge = |a: usize, b: usize, face: usize, rim: bool| {

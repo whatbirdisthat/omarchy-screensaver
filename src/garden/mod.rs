@@ -334,6 +334,14 @@ impl Garden {
         render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
+        flora::crowns(
+            &mut self.buffers,
+            &view,
+            &light,
+            &wind,
+            &mut self.flora,
+            self.threads,
+        );
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);

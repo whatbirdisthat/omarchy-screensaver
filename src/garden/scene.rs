@@ -297,6 +297,12 @@ impl Ground {
 #[derive(Clone, Copy, Debug)]
 pub struct Stone {
     pub corners: [[f32; 3]; Stone::CORNERS],
+    /// Each face's outward normal and its middle, made once: a stone never moves.
+    pub normals: [[f32; 3]; Stone::FACE_COUNT],
+    pub mids: [[f32; 3]; Stone::FACE_COUNT],
+    /// The middle of all its corners, and how far the furthest is from it.
+    pub centre: [f32; 3],
+    pub reach: f32,
     /// Moss and weathering: 0 bare grey stone, 1 green.
     pub moss: f32,
     /// A small per-stone lightness change.
@@ -325,7 +331,7 @@ impl Stone {
     /// Corners in each ring, and in all.
     pub const RING: usize = 8;
     pub const CORNERS: usize = 3 * Self::RING;
-    const FACE_COUNT: usize = 2 * Self::RING + 3;
+    pub const FACE_COUNT: usize = 2 * Self::RING + 3;
     /// The faces, each four corner indices round its edge: face `k` and `RING + k` are the
     /// lower and upper sides below the top's edge `k`; the last three are the top.
     pub const FACES: [[usize; 4]; Self::FACE_COUNT] = stone_faces();
@@ -399,8 +405,54 @@ impl Stone {
                 ];
             }
         }
+        Self::with_faces(corners, moss, tone)
+    }
+
+    /// A stone of these corners, its faces' normals and middles worked out.
+    fn with_faces(corners: [[f32; 3]; Self::CORNERS], moss: f32, tone: f32) -> Self {
+        let n = Self::CORNERS as f32;
+        let centre: [f32; 3] =
+            std::array::from_fn(|i| corners.iter().map(|p| p[i]).sum::<f32>() / n);
+        let reach = corners
+            .iter()
+            .map(|p| {
+                ((p[0] - centre[0]).powi(2)
+                    + (p[1] - centre[1]).powi(2)
+                    + (p[2] - centre[2]).powi(2))
+                .sqrt()
+            })
+            .fold(0.0, f32::max);
+        let mut normals = [[0.0; 3]; Self::FACE_COUNT];
+        let mut mids = [[0.0; 3]; Self::FACE_COUNT];
+        for (f, face) in Self::FACES.iter().enumerate() {
+            let [a, b, d] = [corners[face[0]], corners[face[1]], corners[face[3]]];
+            let (u, v) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [d[0] - a[0], d[1] - a[1], d[2] - a[2]],
+            );
+            let mut normal = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let len = normal.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+            normal = normal.map(|x| x / len);
+            let mid: [f32; 3] =
+                std::array::from_fn(|i| face.iter().map(|&k| corners[k][i]).sum::<f32>() / 4.0);
+            // Outward: away from the stone's middle.
+            let out: f32 = (0..3).map(|i| normal[i] * (mid[i] - centre[i])).sum();
+            if out < 0.0 {
+                normal = normal.map(|x| -x);
+            }
+            normals[f] = normal;
+            mids[f] = mid;
+        }
         Self {
             corners,
+            normals,
+            mids,
+            centre,
+            reach,
             moss,
             tone,
         }
