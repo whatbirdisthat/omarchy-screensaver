@@ -12,6 +12,7 @@
 //! stars from the catalogue's J2000 places precessed to the date.
 
 pub mod coords;
+pub mod galaxy;
 pub mod location;
 pub mod moon;
 pub mod planets;
