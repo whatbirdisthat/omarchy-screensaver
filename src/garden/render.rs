@@ -497,8 +497,12 @@ impl SkyPass<'_> {
                         rgb[2] * t + cb * clear,
                     ];
                     // Clouds lit by a high sun stay under the sky's ceiling with it.
-                    let k = sky_ease(luma(rgb));
-                    rgb = rgb.map(|c| c * k);
+                    // Most cloud is under the knee: only what is over it pays for the easing.
+                    let l = luma(rgb);
+                    if l > SKY_KNEE {
+                        let k = sky_ease(l);
+                        rgb = rgb.map(|c| c * k);
+                    }
                     through = t;
                 }
                 if let Some((sx, sy, r)) = disc {
