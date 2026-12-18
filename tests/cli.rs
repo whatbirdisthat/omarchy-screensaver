@@ -263,7 +263,9 @@ fn weather_without_a_cache_or_network_is_made_up_and_the_same_for_a_seed() {
 }
 
 #[test]
-fn headless_walled_garden_renders_dim() {
+fn headless_walled_garden_renders_dim_at_any_time_of_day() {
+    // The real clock sets the light here, so only the bounds every hour keeps are asserted;
+    // the per-hour bands are pinned with GARDEN_TIME below.
     let home = scratch_home("render");
     let output = binary()
         .args([
@@ -278,14 +280,58 @@ fn headless_walled_garden_renders_dim() {
             "2",
         ])
         .env("HOME", &home)
+        .env_remove("GARDEN_TIME")
+        .env_remove("GARDEN_AT")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("effect=walled-garden"), "{stdout}");
     let mean = stat(&stdout, "mean_luma");
-    assert!((2.0..8.0).contains(&mean), "{stdout}");
+    assert!((2.0..=18.0).contains(&mean), "{stdout}");
+    assert!(stat(&stdout, "max_luma") <= 55.5, "{stdout}");
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// Headless walled-garden luma at a local time: mean, 99.99th percentile and brightest Y', in
+/// percent.
+fn garden_luma(time: &str) -> (f64, f64, f64) {
+    let home = scratch_home(&format!("luma-{}", time.replace(':', "")));
+    let output = binary()
+        .args([
+            "--headless",
+            "--effect",
+            "walled-garden",
+            "--size",
+            "640x360",
+            "--frames",
+            "2",
+        ])
+        .env("HOME", &home)
+        .env("GARDEN_TIME", time)
+        .env_remove("GARDEN_AT")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    std::fs::remove_dir_all(&home).unwrap();
+    (
+        stat(&stdout, "mean_luma"),
+        stat(&stdout, "peak_luma"),
+        stat(&stdout, "max_luma"),
+    )
+}
+
+#[test]
+fn walled_garden_keeps_the_night_rule_and_caps_the_day() {
+    // Night: the night rule's mean; no stars yet, so nothing near its peaks.
+    let (mean, _, max) = garden_luma("03:00");
+    assert!((5.0..=8.0).contains(&mean), "03:00 mean {mean}");
+    assert!(max <= 35.0, "03:00 max {max}");
+    // Day: no brighter than skyfall's gloaming band.
+    let (mean, peak, max) = garden_luma("13:00");
+    assert!((12.0..=18.0).contains(&mean), "13:00 mean {mean}");
+    assert!(peak <= 55.0 && max <= 55.5, "13:00 peak {peak} max {max}");
 }
 
 #[test]
