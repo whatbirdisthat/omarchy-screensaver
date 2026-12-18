@@ -14,6 +14,7 @@ use super::{
     wind::Wind,
 };
 use crate::skyfall::{
+    fb::{MAX_BANDS, costed_starts},
     noise::{Perlin, Rng},
     palette::{bayer_threshold, dither_pixel},
 };
@@ -97,6 +98,9 @@ pub struct Flora {
     pub rocks: Vec<Stone>,
     /// This frame's fronds and limbs; its capacity is the most any frame can need.
     segments: Vec<Segment>,
+    /// This frame's crown puffs, likewise, and their cost on each half-resolution row.
+    puffs: Vec<Puff>,
+    row_cost: Vec<f32>,
 }
 
 /// A small integer hash, for per-plant detail worked out each frame instead of stored.
@@ -273,6 +277,7 @@ impl Flora {
             }
         }
 
+        let most_puffs = ash.len() * MAX_CLUSTERS * PUFFS_NEAR;
         let most = ash.len() * MAX_CLUSTERS * (1 + DROOPS)
             + ferns.len() * MAX_FRONDS * (FROND_SEGMENTS + PINNAE);
         Self {
@@ -281,6 +286,8 @@ impl Flora {
             tufts,
             rocks,
             segments: Vec::with_capacity(most),
+            puffs: Vec::with_capacity(most_puffs),
+            row_cost: Vec::new(),
         }
     }
 
@@ -498,6 +505,9 @@ fn crown_size(tree: &Ash) -> f32 {
     tree.height * 0.06
 }
 
+/// Crown noise is looked up every this many pixels along a row, and interpolated between.
+const NOISE_STEP: usize = 4;
+
 /// Smooth value noise in 0..1 on a unit lattice, seeded.
 fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
     let (fx, fy) = (x.floor(), y.floor());
@@ -520,23 +530,25 @@ fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
 /// it, so sky shows through. Ordered dither against the coverage gives soft edges and no
 /// hard squares. Lit on top, darker beneath.
 fn puff(
-    buffers: &mut Buffers,
+    band: &mut Band,
     (sx, sy, depth): (f32, f32, f32),
     (rx, ry): (f32, f32),
     (top, beneath): ([f32; 3], [f32; 3]),
     seed: u32,
 ) {
-    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    let w = band.width;
+    let (first, last) = (band.first_row, band.first_row + band.pixels.len() / w);
     if rx < 0.75 {
         // Smaller than a pixel: a single, half-covered one.
-        let (x, y) = (sx as i32, sy as i32);
-        if x >= 0
-            && y >= 0
-            && (x as usize) < w
-            && (y as usize) < h
-            && bayer_threshold(x as usize, y as usize) < 0.5
-        {
-            plot(buffers, x, y, depth, top, 1.0);
+        let (x, y) = (sx.floor(), sy.floor());
+        if x >= 0.0 && y >= first as f32 && (x as usize) < w && (y as usize) < last {
+            let (x, y) = (x as usize, y as usize);
+            let i = (y - first) * w + x;
+            let t = bayer_threshold(x, y);
+            if t < 0.5 && depth <= band.depth[i] + 0.05 {
+                band.depth[i] = depth.min(band.depth[i]);
+                band.pixels[i] = dither_pixel(top, t);
+            }
         }
         return;
     }
@@ -545,8 +557,8 @@ fn puff(
         ((sx + rx).ceil().max(0.0) as usize).min(w),
     );
     let (y0, y1) = (
-        (sy - ry).floor().max(0.0) as usize,
-        ((sy + ry).ceil().max(0.0) as usize).min(h),
+        ((sy - ry).floor().max(0.0) as usize).max(first),
+        ((sy + ry).ceil().max(0.0) as usize).min(last),
     );
     // Noise about three blobs across, whatever the size on screen, offset per puff.
     let (ox, oy) = (unit(seed) * 97.0, unit(hash(seed)) * 97.0);
@@ -558,8 +570,19 @@ fn puff(
             continue;
         }
         let colour = mix3(top, beneath, (0.5 + 0.5 * v).clamp(0.0, 1.0));
-        let row = y * w;
-        for x in x0..x1 {
+        let row = (y - first) * w;
+        // Only the row's span inside the ellipse.
+        let half = rx * (1.0 - v2).sqrt();
+        let (xs, xe) = (
+            ((sx - half - 0.5).ceil().max(0.0) as usize).max(x0),
+            ((sx + half - 0.5).floor() + 1.0).clamp(0.0, x1 as f32) as usize,
+        );
+        // The noise is smooth over several pixels: sample it every NOISE_STEP pixels along
+        // the row and interpolate between.
+        let vn = v * cells * 1.6 + oy;
+        let noise_at = |x: usize| value_noise((x as f32 + 0.5 - sx) / rx * cells + ox, vn, seed);
+        let (mut base, mut n0, mut n1) = (usize::MAX, 0.0, 0.0);
+        for x in xs..xe {
             let u = (x as f32 + 0.5 - sx) / rx;
             let d2 = u * u + v2;
             if d2 >= 1.0 {
@@ -569,17 +592,24 @@ fn puff(
             let fall = ((1.0 - d2) * 2.4).min(1.0);
             // Coverage is never more than the falloff: skip the noise where it cannot reach
             // the threshold.
-            if fall < t || depth > buffers.depth[row + x] + 0.05 {
+            if fall < t || depth > band.depth[row + x] + 0.05 {
                 continue;
             }
-            let n = value_noise(u * cells + ox, v * cells * 1.6 + oy, seed);
+            if base == usize::MAX || x >= base + 2 * NOISE_STEP {
+                base = x;
+                (n0, n1) = (noise_at(x), noise_at(x + NOISE_STEP));
+            } else if x >= base + NOISE_STEP {
+                base += NOISE_STEP;
+                (n0, n1) = (n1, noise_at(base + NOISE_STEP));
+            }
+            let n = n0 + (n1 - n0) * ((x - base) as f32 / NOISE_STEP as f32);
             // High contrast: mostly solid leaves, real gaps of sky, dither only between.
             if fall * ((n - 0.3) * 4.0).clamp(0.0, 1.0) < t {
                 continue;
             }
             let i = row + x;
-            buffers.depth[i] = depth.min(buffers.depth[i]);
-            buffers.fb.pixels[i] = dither_pixel(colour, t);
+            band.depth[i] = depth.min(band.depth[i]);
+            band.pixels[i] = dither_pixel(colour, t);
         }
     }
 }
@@ -685,9 +715,165 @@ fn trunk_piece(
     );
 }
 
-/// The plants' half-resolution fills: ash trunks and crowns, tree-fern trunks, tufts.
+/// Some rows of the half-resolution frame and their depths, from `first_row`.
+struct Band<'a> {
+    pixels: &'a mut [u32],
+    depth: &'a mut [f32],
+    width: usize,
+    first_row: usize,
+}
+
+/// One of this frame's crown puffs, on the half-resolution screen.
+#[derive(Clone, Copy, Debug, Default)]
+struct Puff {
+    at: (f32, f32, f32),
+    radii: (f32, f32),
+    colours: ([f32; 3], [f32; 3]),
+    seed: u32,
+}
+
+/// The ash crowns, drawn after `fills`. Their puffs are gathered first, then drawn in bands
+/// of rows of about equal cost, one a thread (the crowns crowd the top of the frame), or
+/// inline on one thread, so a single-threaded frame allocates nothing.
+pub fn crowns(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    wind: &Wind,
+    flora: &mut Flora,
+    threads: usize,
+) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    flora.gather_puffs(view, light, wind, h);
+    let (puffs, row_cost) = (&flora.puffs, &flora.row_cost);
+    if threads <= 1 {
+        let mut band = Band {
+            pixels: &mut buffers.fb.pixels,
+            depth: &mut buffers.depth,
+            width: w,
+            first_row: 0,
+        };
+        draw_puffs(&mut band, puffs);
+        return;
+    }
+    let starts = costed_starts(h, threads, |y| row_cost[y]);
+    std::thread::scope(|scope| {
+        let (mut pixels, mut depth) =
+            (&mut buffers.fb.pixels[..w * h], &mut buffers.depth[..w * h]);
+        for b in 0..MAX_BANDS {
+            let (first, end) = (starts[b], starts[b + 1]);
+            if end <= first {
+                continue;
+            }
+            let (these, rest) = std::mem::take(&mut pixels).split_at_mut((end - first) * w);
+            let (these_depths, rest_depths) =
+                std::mem::take(&mut depth).split_at_mut((end - first) * w);
+            (pixels, depth) = (rest, rest_depths);
+            scope.spawn(move || {
+                let mut band = Band {
+                    pixels: these,
+                    depth: these_depths,
+                    width: w,
+                    first_row: first,
+                };
+                draw_puffs(&mut band, puffs);
+            });
+        }
+    });
+}
+
+/// The puffs that reach `band`, in the order they were gathered.
+fn draw_puffs(band: &mut Band, puffs: &[Puff]) {
+    let (first, last) = (
+        band.first_row as f32,
+        (band.first_row + band.pixels.len() / band.width) as f32,
+    );
+    for p in puffs {
+        if p.at.1 + p.radii.1 < first || p.at.1 - p.radii.1 > last {
+            continue;
+        }
+        puff(band, p.at, p.radii, p.colours, p.seed);
+    }
+}
+
+impl Flora {
+    /// This frame's crown puffs, and about what each half-resolution row of them costs.
+    fn gather_puffs(&mut self, view: &View, light: &Light, wind: &Wind, height: usize) {
+        let capacity = self.puffs.capacity();
+        self.puffs.clear();
+        if self.row_cost.len() != height + 1 {
+            // Only when the frame's size changes.
+            self.row_cost = vec![0.0; height + 1];
+        }
+        self.row_cost.fill(0.0);
+        let rows = height as f32;
+        for tree in &self.ash {
+            let Some(distance) =
+                in_view(view, [tree.x, tree.y, tree.z], tree.height * 0.3, ASH_RANGE)
+            else {
+                continue;
+            };
+            let shade = |albedo: [f32; 3]| render::haze(lit(albedo, light, 0.6), light, distance);
+            // The crown: a few soft, open masses of leaves round each cluster, flattened, lit
+            // on top and darker beneath, with sky through them; fewer far off.
+            let puffs = if distance < 150.0 {
+                PUFFS_NEAR
+            } else {
+                PUFFS_FAR
+            };
+            let (lit_top, under) = (shade(LEAVES), shade(LEAVES.map(|c| c * 0.62)));
+            let size = crown_size(tree);
+            for k in 0..tree.clusters as usize {
+                let centre = cluster(tree, k, wind);
+                if !on_screen(view, centre, size * 1.6, rows) {
+                    continue;
+                }
+                for m in 0..puffs {
+                    let h = hash(tree.seed ^ ((k * 31 + m) as u32).wrapping_mul(0xc2b2_ae35));
+                    let p = [
+                        centre[0] + size * (unit(h) - 0.5) * 1.4,
+                        centre[1] + size * (unit(hash(h)) - 0.5) * 0.6,
+                        centre[2] + size * (unit(hash(h ^ 0x165_667b1)) - 0.5) * 1.4,
+                    ];
+                    let c = view.camera(p);
+                    if c[2] < NEAR {
+                        continue;
+                    }
+                    let (sx, sy) = view.screen(c);
+                    let radius = size * (0.55 + 0.4 * unit(hash(h ^ 0x3c6e_f372)));
+                    let rx = view.focal * radius / c[2];
+                    let tone = 0.9 + 0.2 * unit(hash(h ^ 0x0a54_ff53));
+                    let ry = rx * 0.55;
+                    // Rows it covers, by a running difference: about its width each.
+                    let (y0, y1) = (
+                        (sy - ry).floor().clamp(0.0, rows) as usize,
+                        (sy + ry).ceil().clamp(0.0, rows) as usize,
+                    );
+                    if y0 < y1 {
+                        self.row_cost[y0] += 2.0 * rx + 1.0;
+                        self.row_cost[y1] -= 2.0 * rx + 1.0;
+                    }
+                    self.puffs.push(Puff {
+                        at: (sx, sy, c[2]),
+                        radii: (rx, ry),
+                        colours: (lit_top.map(|v| v * tone), under.map(|v| v * tone)),
+                        seed: h,
+                    });
+                }
+            }
+        }
+        let mut running = 0.0;
+        for cost in self.row_cost.iter_mut() {
+            running += *cost;
+            *cost = running.max(0.0) + 1.0;
+        }
+        debug_assert!(self.puffs.len() <= capacity, "puffs outgrew their buffer");
+    }
+}
+
+/// The plants' half-resolution fills: ash trunks, tree-fern trunks, tufts; the crowns are
+/// [`crowns`].
 pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flora: &Flora) {
-    let rows = buffers.fb.height as f32;
     let pale = [0.74f32, 0.72, 0.66];
     let stocking = [0.34f32, 0.29, 0.24];
     for tree in &flora.ash {
@@ -713,44 +899,6 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
             (top, tree.radius * 0.35),
             shade(pale),
         );
-        // The crown: a few soft, open masses of leaves round each cluster, flattened, lit
-        // on top and darker beneath, with sky through them; fewer far off.
-        let puffs = if distance < 150.0 {
-            PUFFS_NEAR
-        } else {
-            PUFFS_FAR
-        };
-        let (lit_top, under) = (shade(LEAVES), shade(LEAVES.map(|c| c * 0.62)));
-        let size = crown_size(tree);
-        for k in 0..tree.clusters as usize {
-            let centre = cluster(tree, k, wind);
-            if !on_screen(view, centre, size * 1.6, rows) {
-                continue;
-            }
-            for m in 0..puffs {
-                let h = hash(tree.seed ^ ((k * 31 + m) as u32).wrapping_mul(0xc2b2_ae35));
-                let p = [
-                    centre[0] + size * (unit(h) - 0.5) * 1.4,
-                    centre[1] + size * (unit(hash(h)) - 0.5) * 0.6,
-                    centre[2] + size * (unit(hash(h ^ 0x165_667b1)) - 0.5) * 1.4,
-                ];
-                let c = view.camera(p);
-                if c[2] < NEAR {
-                    continue;
-                }
-                let (sx, sy) = view.screen(c);
-                let radius = size * (0.55 + 0.4 * unit(hash(h ^ 0x3c6e_f372)));
-                let rx = view.focal * radius / c[2];
-                let tone = 0.9 + 0.2 * unit(hash(h ^ 0x0a54_ff53));
-                puff(
-                    buffers,
-                    (sx, sy, c[2]),
-                    (rx, rx * 0.55),
-                    (lit_top.map(|v| v * tone), under.map(|v| v * tone)),
-                    h,
-                );
-            }
-        }
     }
     let fibre = [0.32f32, 0.25, 0.19];
     for fern in &flora.ferns {
@@ -850,8 +998,15 @@ mod tests {
             let mut buffers = Buffers::new();
             buffers.fit(400, 400);
             let seed = hash(seed + 1);
+            let width = buffers.fb.width;
+            let mut band = Band {
+                pixels: &mut buffers.fb.pixels,
+                depth: &mut buffers.depth,
+                width,
+                first_row: 0,
+            };
             puff(
-                &mut buffers,
+                &mut band,
                 (100.0, 100.0, 50.0),
                 (80.0, 44.0),
                 ([90.0, 110.0, 80.0], [50.0, 60.0, 40.0]),
@@ -893,6 +1048,33 @@ mod tests {
         assert!(wide as f32 >= 0.7 * holes as f32, "{wide} of {holes}");
         // Softer at the edge than in the middle.
         assert!(rim < 0.6 * solid, "edge {rim}, middle {solid}");
+    }
+
+    #[test]
+    fn the_crowns_are_the_same_on_any_number_of_threads() {
+        use super::super::{camera::Pose, sky};
+        let (ground, drift, _, mut flora) = place(6);
+        let light = sky::light(30.0, 300.0);
+        let wind = Wind::new(&super::super::weather::Reading::default(), 3.0);
+        let mut drew = 0;
+        for k in 0..4 {
+            let mut pose: Pose = drift.pose(f64::from(k) * 61.0, |x, z| ground.land(x, z));
+            // Looking up into the canopy.
+            pose.pitch = 0.35;
+            let mut frame = |threads: usize| {
+                let mut buffers = Buffers::new();
+                buffers.fit(640, 360);
+                let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+                crowns(&mut buffers, &view, &light, &wind, &mut flora, threads);
+                (buffers.fb.pixels.clone(), buffers.depth.clone())
+            };
+            let one = frame(1);
+            drew += one.0.iter().filter(|&&p| p != 0).count();
+            for threads in [2, 3, 4] {
+                assert!(frame(threads) == one, "{threads} threads drew other crowns");
+            }
+        }
+        assert!(drew > 5000, "the crowns drew {drew} pixels");
     }
 
     #[test]
