@@ -161,18 +161,15 @@ pub struct Scene {
     virga_on: bool,
 }
 
-/// Everything rendering one canvas size needs.
-struct Target {
+/// The stars' pixels and the Milky Way's glow on one frame size: worked out as the first job
+/// of a frame's first phase, on whichever band takes it, and read by every band composing.
+struct Lights {
+    /// The frame's size in pixels, and the canvas and margin it is drawn for.
+    size: (usize, usize),
     canvas: (usize, usize),
-    /// The frame's margin each side, in canvas pixels, for a turned view.
     margin: (usize, usize),
-    fb: Fb,
-    /// Each scenery row's sky or ocean colour this frame, as sRGB.
-    rows: Vec<[f32; 3]>,
-    /// Clouds at quarter resolution: premultiplied colour and transmittance.
-    quarter: Vec<[f32; 4]>,
-    quarter_size: (usize, usize),
-    /// This frame's star pixels, then the same sorted by row with each row's start.
+    /// This frame's star pixels, then the same sorted by row and segment with each bucket's
+    /// start.
     star_pixels: Vec<StarPixel>,
     star_rows: Vec<StarPixel>,
     star_row_start: Vec<u32>,
@@ -184,6 +181,21 @@ struct Target {
     /// What the glow grid was last begun from, and how many phased frames it still needs.
     glow_from: Option<GlowFrom>,
     glow_due: u64,
+}
+
+/// Everything rendering one canvas size needs.
+struct Target {
+    canvas: (usize, usize),
+    /// The frame's margin each side, in canvas pixels, for a turned view.
+    margin: (usize, usize),
+    fb: Fb,
+    /// Each scenery row's sky or ocean colour this frame, as sRGB.
+    rows: Vec<[f32; 3]>,
+    /// Clouds at quarter resolution: premultiplied colour and transmittance.
+    quarter: Vec<[f32; 4]>,
+    quarter_size: (usize, usize),
+    /// The stars' pixels and the Milky Way's glow.
+    lights: Lights,
     /// Frames drawn at this size: the first draws every cloud row, later ones alternate.
     frames: u64,
     /// The view's yaw and pitch at the last frame, to tell how fast the view is turning.
@@ -210,7 +222,7 @@ struct GlowFrom {
     cx: f32,
     focal: f32,
     turn: [[f32; 3]; 3],
-    mood: *const Mood,
+    mood: usize,
 }
 
 impl GlowFrom {
@@ -221,7 +233,7 @@ impl GlowFrom {
             cx: projector.cx,
             focal: projector.focal,
             turn,
-            mood,
+            mood: std::ptr::from_ref(mood) as usize,
         }
     }
 
@@ -234,7 +246,7 @@ impl GlowFrom {
             .zip(other.turn.iter().flatten())
             .fold(0.0f32, |a, (p, q)| a.max((p - q).abs()));
         let yawed = camera::wrap_angle(self.yaw - other.yaw).abs();
-        !std::ptr::eq(self.mood, other.mood)
+        self.mood != other.mood
             || self.focal != other.focal
             || self.cx != other.cx
             || (self.horizon - other.horizon).abs() > GLOW_STILL
@@ -281,6 +293,19 @@ fn blend_glow(r0: &[f32], r1: &[f32], ty: f32, colours: &mut [[f32; 3]], start: 
             v += step;
         }
     }
+}
+
+/// Adds the Milky Way's glow in `lights` to `colours`, the row segment starting at column
+/// `start`, from the grid rows `g0` and the one below, `ty` of the way down.
+fn add_glow(lights: &Lights, colours: &mut [[f32; 3]], start: usize, g0: usize, ty: f32) {
+    let w = lights.glow_width;
+    blend_glow(
+        &lights.glow[g0 * w..(g0 + 1) * w],
+        &lights.glow[(g0 + 1) * w..(g0 + 2) * w],
+        ty,
+        colours,
+        start,
+    );
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -706,22 +731,13 @@ impl Scene {
         let started = Instant::now();
         sky_rows(&mut target.rows, projector.horizon, projector.focal, mood);
         sample[Stage::Gradient as usize] = ms(started);
-        let started = Instant::now();
-        // Only the stars in compass sectors the view can reach.
+        // Only the stars in compass sectors the view can reach; worked out, with the glow, as
+        // phase 1's first job.
         let star_projector = Projector::new(&view, target.canvas.0, target.canvas.1)
             .shifted(target.margin.0 as f32, target.margin.1 as f32)
             .scaled(2.0);
         let reach = azimuth_reach(&star_projector, (target.fb.width, target.fb.height));
-        target.collect_stars(
-            heavens.visible(view.yaw, reach),
-            Some(heavens.catalogue()),
-            &view,
-            projector.horizon,
-            time,
-            mood,
-        );
-        target.refresh_glow(&projector, heavens.to_galactic(), &self.milky, mood);
-        sample[Stage::Stars as usize] = ms(started);
+        let (glow_turn, glow_frames, milky) = (heavens.to_galactic(), target.frames, &self.milky);
 
         let quarter_projector = projector.scaled(2.0);
         // Interlaced cloud rows are a few frames old: while the view turns, fewer phases.
@@ -765,11 +781,7 @@ impl Scene {
             fb,
             rows,
             quarter,
-            star_rows,
-            star_row_start,
-            glow,
-            glow_rows,
-            glow_width,
+            lights,
             profile_quarter,
             terrain_depth,
             terrain_colour,
@@ -781,11 +793,6 @@ impl Scene {
             width: fb_width,
             rows,
             quarter_height: qh,
-            star_rows,
-            star_row_start,
-            glow,
-            glow_rows,
-            glow_width: *glow_width,
             halo,
             sun,
             moon,
@@ -806,7 +813,9 @@ impl Scene {
         level_order.sort_by(|&a, &b| level_cost[b].total_cmp(&level_cost[a]));
         let level_ns: [AtomicU64; LEVELS] = std::array::from_fn(|_| AtomicU64::new(0));
         let next_task = AtomicUsize::new(0);
-        let tasks = if terrain_on { LEVELS } else { 0 } + MAX_BANDS;
+        let tasks = 1 + (if terrain_on { LEVELS } else { 0 }) + MAX_BANDS;
+        let lights = RwLock::new(lights);
+        let stars_ns = AtomicU64::new(0);
         let half_starts = costed_starts(fb_height, bands, |y| row_cost[y].max(1e-3));
         let band_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
         // Canvas rows by band: the frame's rows less its margin, doubled.
@@ -843,6 +852,21 @@ impl Scene {
                     break;
                 }
                 let started = Instant::now();
+                if task == 0 {
+                    let mut lights = lights.write().expect("lights lock");
+                    lights.collect_stars(
+                        heavens.visible(view.yaw, reach),
+                        Some(heavens.catalogue()),
+                        &view,
+                        projector.horizon,
+                        time,
+                        mood,
+                    );
+                    lights.refresh_glow(&projector, glow_turn, milky, mood, glow_frames);
+                    stars_ns.store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    continue;
+                }
+                let task = task - 1;
                 if task < levels_queued {
                     let l = level_order[task];
                     terrain_store.prepare(l, &terrain_frame);
@@ -875,6 +899,7 @@ impl Scene {
                     terrain_store.levels[l].read().expect("terrain level lock")
                 });
                 let levels: [&LevelData; LEVELS] = std::array::from_fn(|l| &*level_guards[l]);
+                let lights = lights.read().expect("lights lock");
                 {
                     let mut half = half_bands[band].write().expect("half band lock");
                     let mut depth = depth_bands[band].write().expect("depth band lock");
@@ -899,6 +924,7 @@ impl Scene {
                     for (offset, row) in half.chunks_exact_mut(fb_width).enumerate() {
                         let span = offset * fb_width..(offset + 1) * fb_width;
                         compose.row(
+                            &lights,
                             row,
                             first + offset,
                             &view,
@@ -1110,6 +1136,7 @@ impl Scene {
         if rolled {
             nudge(turn_cost, &canvas_starts, &turn_ns);
         }
+        sample[Stage::Stars as usize] = stars_ns.load(Ordering::Relaxed) as f32 / 1e6;
         sample[Stage::Clouds as usize] = (clouds_done - started).as_secs_f32() * 1000.0;
         sample[Stage::CloudThreads as usize] =
             (sample[Stage::Clouds as usize] - cloud_clock.longest_ms()).max(0.0);
@@ -1181,14 +1208,19 @@ impl Target {
             rows: vec![[0.0; 3]; fb.height],
             quarter: vec![[0.0, 0.0, 0.0, 1.0]; quarter_size.0 * quarter_size.1],
             quarter_size,
-            star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR + FIGURE_PIXELS),
-            star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR + FIGURE_PIXELS],
-            star_row_start: vec![0; fb.height * fb.width.div_ceil(SEGMENT) + 1],
-            glow: vec![0.0; (fb.width / GLOW_CELL + 2) * (fb.height / GLOW_CELL + 2)],
-            glow_rows: vec![0.0; fb.height / GLOW_CELL + 2],
-            glow_width: fb.width / GLOW_CELL + 2,
-            glow_from: None,
-            glow_due: 0,
+            lights: Lights {
+                size: (fb.width, fb.height),
+                canvas: (width, height),
+                margin,
+                star_pixels: Vec::with_capacity(stars * PIXELS_PER_STAR + FIGURE_PIXELS),
+                star_rows: vec![StarPixel::default(); stars * PIXELS_PER_STAR + FIGURE_PIXELS],
+                star_row_start: vec![0; fb.height * fb.width.div_ceil(SEGMENT) + 1],
+                glow: vec![0.0; (fb.width / GLOW_CELL + 2) * (fb.height / GLOW_CELL + 2)],
+                glow_rows: vec![0.0; fb.height / GLOW_CELL + 2],
+                glow_width: fb.width / GLOW_CELL + 2,
+                glow_from: None,
+                glow_due: 0,
+            },
             row_cost: vec![1.0; fb.height],
             turn_cost: vec![1.0; height],
             frames: 0,
@@ -1199,7 +1231,9 @@ impl Target {
             fb,
         }
     }
+}
 
+impl Lights {
     /// Projects every star for this frame and sorts the pixels they light by row.
     fn collect_stars<'a>(
         &mut self,
@@ -1210,7 +1244,7 @@ impl Target {
         time: f64,
         mood: &Mood,
     ) {
-        let (width, height) = (self.fb.width, self.fb.height);
+        let (width, height) = self.size;
         let (canvas, margin) = (self.canvas, self.margin);
         let layers = STAR_LAYERS
             .map(|layer| StarView::new(view, layer.parallax, canvas, margin, (width, height)));
@@ -1291,6 +1325,7 @@ impl Target {
         turn: [[f32; 3]; 3],
         milky: &milkyway::MilkyWay,
         mood: &Mood,
+        frames: u64,
     ) {
         let now = GlowFrom::new(projector, turn, mood);
         match self.glow_from {
@@ -1307,7 +1342,7 @@ impl Target {
         }
         if self.glow_due > 0 {
             self.glow_due -= 1;
-            let phase = (self.frames % GLOW_PHASES) as usize;
+            let phase = (frames % GLOW_PHASES) as usize;
             self.fill_glow(projector, turn, milky, mood, Some(phase));
         }
     }
@@ -1356,7 +1391,7 @@ impl Target {
     /// (Wu's), stopping a few pixels short of each star, faded down the sky as the stars are.
     /// They add no more than the room left after the stars, so a frame never allocates.
     fn collect_figures(&mut self, stars: &[Star], view: &StarView, horizon: f32, mood: &Mood) {
-        let (width, height) = (self.fb.width as f32, self.fb.height as f32);
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         let room = self.star_pixels.capacity();
         for &(a, b) in LINES.iter() {
             let (a, b) = (&stars[a as usize], &stars[b as usize]);
@@ -1616,11 +1651,6 @@ struct Compose<'a> {
     rows: &'a [[f32; 3]],
     /// Rows in the quarter-resolution cloud buffer.
     quarter_height: usize,
-    star_rows: &'a [StarPixel],
-    star_row_start: &'a [u32],
-    glow: &'a [f32],
-    glow_rows: &'a [f32],
-    glow_width: usize,
     halo: &'a [[f32; 3]],
     sun: SunSpot,
     moon: MoonSpot,
@@ -1634,6 +1664,7 @@ struct Compose<'a> {
 impl Compose<'_> {
     fn row(
         &self,
+        lights: &Lights,
         out: &mut [u32],
         y: usize,
         clouds: &BandedRows,
@@ -1653,8 +1684,8 @@ impl Compose<'_> {
         let sun_dy = yc - self.sun.y;
         let sun_row = sun_dy.abs() < self.sun.radius * sky::HALO_REACH;
         let glow_y = yc / GLOW_CELL as f32;
-        let glow_row = (glow_y as usize).min(self.glow_rows.len() - 2);
-        let glow_on = self.glow_rows[glow_row].max(self.glow_rows[glow_row + 1]) > 0.0;
+        let glow_row = (glow_y as usize).min(lights.glow_rows.len() - 2);
+        let glow_on = lights.glow_rows[glow_row].max(lights.glow_rows[glow_row + 1]) > 0.0;
         let moon_dy = yc - self.moon.y;
         let moon_row = self.moon.strength > 0.0 && moon_dy.abs() < self.moon.radius * MOON_HALO;
         let clouds_row = QuarterRow::new(|q| clouds.row(q), self.quarter_height, y);
@@ -1664,8 +1695,8 @@ impl Compose<'_> {
         for start in (0..out.len()).step_by(SEGMENT) {
             let end = (start + SEGMENT).min(out.len());
             let b = bucket(start as u32, y as u32);
-            let stars = &self.star_rows
-                [self.star_row_start[b] as usize..self.star_row_start[b + 1] as usize];
+            let stars = &lights.star_rows
+                [lights.star_row_start[b] as usize..lights.star_row_start[b + 1] as usize];
             // Solid terrain at either end of the segment hides the sky behind it: those pixels
             // take the ground's colour straight, and sky, stars, sun and clouds are worked out
             // only between, from a multiple of 8 so the lanes keep their dither thresholds.
@@ -1694,7 +1725,7 @@ impl Compose<'_> {
             let colours = &mut segment[..end - start];
             colours.fill(base);
             if glow_on {
-                self.add_glow(colours, start, glow_row, glow_y - glow_row as f32);
+                add_glow(lights, colours, start, glow_row, glow_y - glow_row as f32);
             }
             if sun_row {
                 self.add_sun(colours, start, sun_dy);
@@ -1798,19 +1829,6 @@ impl Compose<'_> {
                 }
             }
         }
-    }
-
-    /// Adds the Milky Way's glow to `colours`, the row segment starting at column `start`, from
-    /// the grid rows `g0` and the one below, `ty` of the way down: bilinear between cells.
-    fn add_glow(&self, colours: &mut [[f32; 3]], start: usize, g0: usize, ty: f32) {
-        let w = self.glow_width;
-        blend_glow(
-            &self.glow[g0 * w..(g0 + 1) * w],
-            &self.glow[(g0 + 1) * w..(g0 + 2) * w],
-            ty,
-            colours,
-            start,
-        );
     }
 
     /// Lays the moon over `colours`, the row segment starting at column `start`, on a row `dy`
@@ -2129,7 +2147,7 @@ mod tests {
             star_view.project_any(&catalogue[i]).expect("in front")
         };
         let (acrux, gacrux) = (at(4730), at(4763));
-        target.collect_stars(
+        target.lights.collect_stars(
             std::iter::empty(),
             Some(catalogue),
             &view,
@@ -2137,7 +2155,7 @@ mod tests {
             0.0,
             &NIGHT,
         );
-        let pixels = &target.star_pixels;
+        let pixels = &target.lights.star_pixels;
         assert!(!pixels.is_empty());
         let near = |p: (f32, f32), d: f32| {
             pixels
@@ -2162,13 +2180,13 @@ mod tests {
             );
         }
         // Rows sorted and complete, figures and all.
-        assert_eq!(target.star_row_start[540 * 4] as usize, pixels.len());
+        assert_eq!(target.lights.star_row_start[540 * 4] as usize, pixels.len());
         // A mood without figures draws none, though its stars show; dawn and gloaming have none.
         let dark = Mood {
             figures: 0.0,
             ..NIGHT
         };
-        target.collect_stars(
+        target.lights.collect_stars(
             std::iter::empty(),
             Some(catalogue),
             &view,
@@ -2176,7 +2194,10 @@ mod tests {
             0.0,
             &dark,
         );
-        assert!(target.star_pixels.is_empty(), "figures with figures 0");
+        assert!(
+            target.lights.star_pixels.is_empty(),
+            "figures with figures 0"
+        );
         assert_eq!((mood::DAWN.figures, mood::GLOAMING.figures), (0.0, 0.0));
     }
 
@@ -2228,11 +2249,20 @@ mod tests {
         };
         let projector = Projector::new(&view, 960, 540);
         let turn = scene.heavens.to_galactic();
-        target.fill_glow(&projector, turn, &scene.milky, &NIGHT, None);
-        let w = target.glow_width;
-        let most = target.glow.iter().fold(0.0f32, |a, &b| a.max(b));
+        target
+            .lights
+            .fill_glow(&projector, turn, &scene.milky, &NIGHT, None);
+        let w = target.lights.glow_width;
+        let most = target.lights.glow.iter().fold(0.0f32, |a, &b| a.max(b));
         assert!(most > 0.2, "most {most}");
-        assert_eq!(target.glow_rows.iter().fold(0.0f32, |a, &b| a.max(b)), most);
+        assert_eq!(
+            target
+                .lights
+                .glow_rows
+                .iter()
+                .fold(0.0f32, |a, &b| a.max(b)),
+            most
+        );
         // Brighter round Acrux than over the frame as a whole.
         let star_view = StarView::new(&view, 1.0, (1920, 1080), (0, 0), (960, 540));
         let acrux = (0..crate::celestial::stars::STAR_COUNT)
@@ -2247,16 +2277,21 @@ mod tests {
         );
         let near = (0..2)
             .flat_map(|j| (0..2).map(move |i| (i, j)))
-            .map(|(i, j)| target.glow[(gy + j) * w + gx + i])
+            .map(|(i, j)| target.lights.glow[(gy + j) * w + gx + i])
             .fold(0.0f32, f32::max);
-        let mean = target.glow.iter().sum::<f32>() / target.glow.len() as f32;
+        let mean = target.lights.glow.iter().sum::<f32>() / target.lights.glow.len() as f32;
         assert!(near > 2.0 * mean, "near Acrux {near}, mean {mean}");
         // Seen but faint: 3 to 5% luma at its brightest.
         let luma = 0.2126 * GLOW_TINT[0] + 0.7152 * GLOW_TINT[1] + 0.0722 * GLOW_TINT[2];
         assert!((0.03..0.05).contains(&(luma / 255.0)), "luma {luma}");
-        target.fill_glow(&projector, turn, &scene.milky, &mood::DAWN, None);
-        assert!(target.glow.iter().all(|&v| v == 0.0), "a glow at dawn");
-        assert!(target.glow_rows.iter().all(|&v| v == 0.0));
+        target
+            .lights
+            .fill_glow(&projector, turn, &scene.milky, &mood::DAWN, None);
+        assert!(
+            target.lights.glow.iter().all(|&v| v == 0.0),
+            "a glow at dawn"
+        );
+        assert!(target.lights.glow_rows.iter().all(|&v| v == 0.0));
     }
 
     #[test]
@@ -2271,48 +2306,53 @@ mod tests {
         let turn = scene.heavens.to_galactic();
         let refresh = |target: &mut Target, yaw: f32, turn: [[f32; 3]; 3]| {
             let projector = Projector::new(&at(yaw), 960, 540);
-            target.refresh_glow(&projector, turn, &scene.milky, &NIGHT);
+            target
+                .lights
+                .refresh_glow(&projector, turn, &scene.milky, &NIGHT, target.frames);
             target.frames += 1;
         };
         // The first frame works out the whole grid.
         refresh(&mut target, 0.0, turn);
-        let full = target.glow.clone();
+        let full = target.lights.glow.clone();
         assert!(full.iter().any(|&v| v > 0.0));
         // Held still, nothing is worked out again: a mark left in the grid stays.
-        target.glow.fill(-1.0);
+        target.lights.glow.fill(-1.0);
         for _ in 0..8 {
             refresh(&mut target, 0.0, turn);
         }
         assert!(
-            target.glow.iter().all(|&v| v == -1.0),
+            target.lights.glow.iter().all(|&v| v == -1.0),
             "refilled while still"
         );
         // Turned a degree, the whole grid is worked out again over GLOW_PHASES frames, and
         // only then.
         for frame in 0..GLOW_PHASES {
             assert!(
-                target.glow.iter().any(|&v| v == -1.0),
+                target.lights.glow.iter().any(|&v| v == -1.0),
                 "done by frame {frame}"
             );
             refresh(&mut target, 1.0, turn);
         }
-        assert!(target.glow.iter().all(|&v| v != -1.0), "rows left stale");
+        assert!(
+            target.lights.glow.iter().all(|&v| v != -1.0),
+            "rows left stale"
+        );
         let mut still = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
-        still.fill_glow(
+        still.lights.fill_glow(
             &Projector::new(&at(1.0), 960, 540),
             turn,
             &scene.milky,
             &NIGHT,
             None,
         );
-        assert_eq!(target.glow, still.glow);
+        assert_eq!(target.lights.glow, still.lights.glow);
         // The sky's own turn moves it too.
-        target.glow.fill(-1.0);
+        target.lights.glow.fill(-1.0);
         let mut turned = turn;
         turned[0][0] += 0.01;
         refresh(&mut target, 1.0, turned);
         assert!(
-            target.glow.iter().any(|&v| v != -1.0),
+            target.lights.glow.iter().any(|&v| v != -1.0),
             "the sky's turn ignored"
         );
     }
@@ -2368,24 +2408,27 @@ mod tests {
             let time = f64::from(i) * 1.7;
             let view = View::provisional(time);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.heavens.stars, None, &view, horizon, time, &NIGHT);
-            for pixel in &target.star_pixels {
+            target
+                .lights
+                .collect_stars(&scene.heavens.stars, None, &view, horizon, time, &NIGHT);
+            for pixel in &target.lights.star_pixels {
                 assert!(
                     (pixel.y as f32 + 0.5) / horizon < NIGHT.star_fade.1 + 0.01,
                     "a star at row {} under a horizon at {horizon}",
                     pixel.y
                 );
             }
-            lit += target.star_pixels.len();
+            lit += target.lights.star_pixels.len();
             // Sorted by row and, within a row, by compose segment (four across 960), and
             // complete.
-            let start = &target.star_row_start;
+            let start = &target.lights.star_row_start;
             assert_eq!(start.len(), 540 * 4 + 1);
-            assert_eq!(start[540 * 4] as usize, target.star_pixels.len());
+            assert_eq!(start[540 * 4] as usize, target.lights.star_pixels.len());
             for y in 0..540 {
                 for s in 0..4 {
                     let b = y * 4 + s;
-                    for pixel in &target.star_rows[start[b] as usize..start[b + 1] as usize] {
+                    for pixel in &target.lights.star_rows[start[b] as usize..start[b + 1] as usize]
+                    {
                         assert_eq!(pixel.y as usize, y);
                         assert_eq!(pixel.x as usize / SEGMENT, s);
                     }
@@ -2473,13 +2516,15 @@ mod tests {
             let mut target = Target::new(1920, 1080, stars.len(), (0, 0));
             let started = Instant::now();
             for _ in 0..200 {
-                target.collect_stars(stars, None, &view, horizon, 12.0, &NIGHT);
+                target
+                    .lights
+                    .collect_stars(stars, None, &view, horizon, 12.0, &NIGHT);
             }
             let ms = started.elapsed().as_secs_f64() * 1e3 / 200.0;
             println!(
                 "STARS {name}: {} slots, {up} up, {near} in the cone, {} pixels, {ms:.3} ms",
                 stars.len(),
-                target.star_pixels.len()
+                target.lights.star_pixels.len()
             );
         }
     }
@@ -2549,8 +2594,10 @@ mod tests {
             let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
             let view = View::provisional(12.0);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.heavens.stars, None, &view, horizon, 12.0, &NIGHT);
-            target.star_pixels.clone()
+            target
+                .lights
+                .collect_stars(&scene.heavens.stars, None, &view, horizon, 12.0, &NIGHT);
+            target.lights.star_pixels.clone()
         };
         assert_eq!(collect(9), collect(9));
         assert_ne!(collect(9), collect(10));
