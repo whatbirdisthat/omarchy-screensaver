@@ -159,6 +159,29 @@ const HAZE: f32 = 420.0;
 pub const MAX_THREADS: usize = 4;
 /// Contours further than this are not drawn.
 const CONTOUR_RANGE: f32 = 75.0;
+/// The sky's wash, glow and all, eases off above SKY_KNEE luma towards SKY_CEILING: a large
+/// glowing area keeps to the 33-35 % rule whatever the light's own peak.
+const SKY_KNEE: f32 = 0.27;
+pub(super) const SKY_CEILING: f32 = 0.345;
+/// Only the sun's small core may be brighter than the sky's ceiling, and never above this.
+pub(super) const DISC_CEILING: f32 = 0.37;
+/// No line, however lit, is brighter than this: under the sky's ceiling.
+const LINE_CEILING: f32 = 0.32;
+/// A stone's outline is this much lighter than the face beside it.
+const OUTLINE_LIFT: f32 = 1.18;
+
+/// `rgb` with its luma eased above SKY_KNEE so that it never reaches SKY_CEILING, and is
+/// unchanged below: smooth, so a gradient stays a gradient rather than a flat plateau.
+fn soften_sky(rgb: [f32; 3]) -> [f32; 3] {
+    let y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0;
+    if y <= SKY_KNEE {
+        return rgb;
+    }
+    let over = y - SKY_KNEE;
+    let eased = SKY_KNEE + over / (1.0 + over / (SKY_CEILING - SKY_KNEE));
+    let k = eased / y;
+    rgb.map(|c| c * k)
+}
 
 /// The frame's buffers, sized to the canvas.
 pub struct Buffers {
@@ -316,7 +339,10 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
         // The disc is half a degree across; its halo several.
         (sx, sy, (view.focal * 0.0046).max(1.2))
     });
-    let disc_colour = cap_luma(mix(light.horizon, [255.0, 236.0, 200.0], 0.8), light.peak);
+    let disc_colour = cap_luma(
+        mix(light.horizon, [255.0, 236.0, 200.0], 0.8),
+        light.peak.min(DISC_CEILING),
+    );
     for y in 0..h {
         let row = buffers.sky_rows[y];
         let glow_row = buffers.glow_rows[y];
@@ -331,10 +357,8 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
                 row[1] + light.glow[1] * g,
                 row[2] + light.glow[2] * g,
             ];
-            if g > 0.01 {
-                // The glow by a low sun stays under the light's peak, as the disc does.
-                rgb = cap_luma(rgb, light.peak);
-            }
+            // The low sun's glow, and a golden horizon, stay under the sky's ceiling.
+            rgb = soften_sky(rgb);
             if let Some((sx, sy, r)) = disc {
                 let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
                 let d2 = (dx * dx + dy * dy) / (r * r);
@@ -562,16 +586,20 @@ pub(super) fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], us
 
 /// The colour of a stone's face square on to `normal`.
 fn stone_colour(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
+    haze(stone_lit(stone, normal, light), light, distance)
+}
+
+/// A stone's face square on to `normal`, before the haze.
+fn stone_lit(stone: &Stone, normal: [f32; 3], light: &Light) -> [f32; 3] {
     let grey = [1.05f32, 1.02, 0.96];
     let moss = [0.62f32, 0.8, 0.46];
     // Moss settles on what faces the sky.
     let mossy = (stone.moss * (0.55 + 0.6 * normal[1].max(0.0))).min(1.0);
     let albedo = mix(grey, moss, mossy).map(|c| c * (1.0 + stone.tone));
     let lit = dot(normal, light.towards_sun).max(0.0);
-    let shade = std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         albedo[i] * (light.ambient[i] * (0.8 + 0.2 * normal[1].max(0.0)) + light.direct[i] * lit)
-    });
-    haze(shade, light, distance)
+    })
 }
 
 /// A stone face's outward normal, and whether the eye sees its front.
@@ -590,7 +618,8 @@ fn face_normal(stone: &Stone, face: &[usize; 4], eye: [f32; 3]) -> ([f32; 3], bo
     let len = dot(n, n).sqrt().max(1e-9);
     n = n.map(|x| x / len);
     // Outward: away from the stone's middle.
-    let centre: [f32; 3] = std::array::from_fn(|i| c.iter().map(|p| p[i]).sum::<f32>() / 8.0);
+    let centre: [f32; 3] =
+        std::array::from_fn(|i| c.iter().map(|p| p[i]).sum::<f32>() / Stone::CORNERS as f32);
     let face_mid: [f32; 3] =
         std::array::from_fn(|i| face.iter().map(|&k| c[k][i]).sum::<f32>() / 4.0);
     let out = [
@@ -743,8 +772,8 @@ pub fn lines(
         }
         line(
             band,
-            end(a, colour_at(a[2])),
-            end(b, colour_at(b[2])),
+            end(a, cap_luma(colour_at(a[2]), LINE_CEILING)),
+            end(b, cap_luma(colour_at(b[2]), LINE_CEILING)),
             &visible,
         );
     };
@@ -773,17 +802,57 @@ pub fn lines(
         }
         draw(&mut band, ca, cb, &contour_at);
     }
-    let outline = mix(light.line, light.ambient, 0.25);
-    let stone_at = fade(outline, 140.0);
+    // Stones are outlined where they turn away from the eye, round their tops and at their
+    // feet, never across their facets: a little lighter than the face beside the line, and
+    // mossy green-grey along the top, so they read as weathered stone and not as crates.
+    const R: usize = Stone::RING;
+    let rim_moss = [0.58f32, 0.7, 0.52];
     for stone in wall.stones.iter().chain(rocks) {
-        for face in &Stone::FACES {
-            let (_, front) = face_normal(stone, face, view.eye);
-            if !front {
-                continue;
+        let mut front = [false; Stone::FACES.len()];
+        let mut normals = [[0.0f32; 3]; Stone::FACES.len()];
+        for (f, face) in Stone::FACES.iter().enumerate() {
+            (normals[f], front[f]) = face_normal(stone, face, view.eye);
+        }
+        let c = &stone.corners;
+        let mut edge = |a: usize, b: usize, face: usize, rim: bool| {
+            let mut colour = stone_lit(stone, normals[face], light);
+            if rim {
+                let moss = stone_lit(stone, [0.0, 1.0, 0.0], light);
+                let tint = std::array::from_fn(|i| moss[i] * rim_moss[i] / 0.7);
+                colour = mix(colour, tint, 0.5);
             }
-            for k in 0..4 {
-                let (a, b) = (stone.corners[face[k]], stone.corners[face[(k + 1) % 4]]);
-                draw(&mut band, view.camera(a), view.camera(b), &stone_at);
+            let at = fade(colour.map(|x| x * OUTLINE_LIFT), 140.0);
+            draw(&mut band, view.camera(c[a]), view.camera(c[b]), &at);
+        };
+        for k in 0..R {
+            let (n, p) = ((k + 1) % R, (k + R - 1) % R);
+            let (lower, upper, top) = (k, R + k, Stone::top_face_of_edge(k));
+            if front[lower] {
+                edge(k, n, lower, false);
+            }
+            // The upright edges between sides, and the shoulder between the rings, only
+            // where they are the stone's outline.
+            if front[lower] != front[p] {
+                edge(k, R + k, if front[lower] { lower } else { p }, false);
+            }
+            if front[upper] != front[R + p] {
+                edge(
+                    R + k,
+                    2 * R + k,
+                    if front[upper] { upper } else { R + p },
+                    false,
+                );
+            }
+            if front[lower] != front[upper] {
+                edge(
+                    R + k,
+                    R + n,
+                    if front[lower] { lower } else { upper },
+                    false,
+                );
+            }
+            if front[upper] || front[top] {
+                edge(2 * R + k, 2 * R + n, top, true);
             }
         }
     }
@@ -807,7 +876,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_low_sun_glows_no_brighter_than_the_light_peak() {
+    fn the_sky_eases_off_smoothly_under_its_ceiling() {
+        let luma = |c: [f32; 3]| (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255.0;
+        // Dim sky is untouched.
+        assert_eq!(soften_sky([40.0, 50.0, 70.0]), [40.0, 50.0, 70.0]);
+        // Brighter keeps getting brighter, but never reaches the ceiling.
+        let mut last = 0.0;
+        for k in 0..=60 {
+            let v = 40.0 + k as f32 * 3.6;
+            let y = luma(soften_sky([v, v * 0.85, v * 0.6]));
+            assert!(y >= last && y < SKY_CEILING, "{v}: {y}");
+            last = y;
+        }
+        assert!(last > SKY_CEILING - 0.02, "{last}");
+    }
+
+    #[test]
+    fn a_low_sun_glows_no_brighter_than_the_sky_ceiling_and_its_core() {
         use super::super::{camera::Pose, sky::light};
         use crate::skyfall::palette::luma_stats;
         // An open horizon, looking at the sun: nothing in the way of its glow.
@@ -821,19 +906,121 @@ mod tests {
                 pitch: 0.0,
             };
             let mut buffers = Buffers::new();
-            buffers.fit(640, 360);
+            // At the sheets' size, so the 99.99th percentile means what it does there: the
+            // sun's core is under its 0.01 %, the sky's wash is not.
+            buffers.fit(1920, 1080);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
             sky(&mut buffers, &view, &light);
-            let mut canvas = vec![0u8; 640 * 360 * 4];
-            buffers.fb.upscale_into(&mut canvas, 640, 360, 1);
-            let max = luma_stats(&canvas).max as f32;
+            let mut canvas = vec![0u8; 1920 * 1080 * 4];
+            buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
+            let stats = luma_stats(&canvas);
+            let (peak, max) = (stats.peak as f32, stats.max as f32);
             // The dither may round a pixel up a step.
             assert!(
-                max <= light.peak + 0.015,
-                "sun at {altitude}: max luma {max} over the peak {}",
-                light.peak
+                peak <= SKY_CEILING + 0.01,
+                "sun at {altitude}: the sky's peak luma {peak} is over its ceiling"
+            );
+            assert!(
+                max <= DISC_CEILING.min(light.peak) + 0.015,
+                "sun at {altitude}: max luma {max} over the disc's ceiling"
             );
         }
+    }
+
+    #[test]
+    fn stone_outlines_are_only_a_little_lighter_than_the_stones() {
+        use super::super::{
+            camera::Drift,
+            scene::{Ground, Wall},
+            sky::light,
+        };
+        let luma = |p: &[u8]| {
+            (0.299 * f32::from(p[2]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[0])) / 255.0
+        };
+        let ground = Ground::new(3);
+        let drift = Drift::along(3, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(3, &ground, &drift);
+        // Each outline pixel against the stone face it is drawn over.
+        let mut ratios = Vec::new();
+        for (k, altitude) in [(0, 40.0f32), (1, 7.0), (2, 40.0), (3, 7.0), (4, 25.0)] {
+            let light = light(altitude, 30.0 + 70.0 * k as f32);
+            let pose = drift.pose(f64::from(k) * 37.0, |x, z| ground.land(x, z));
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+            // The stones alone, on black.
+            stones(&mut buffers, &view, &light, &wall.stones);
+            let mut canvas = vec![0u8; 640 * 360 * 4];
+            buffers.fb.upscale_into(&mut canvas, 640, 360, 1);
+            let before = canvas.clone();
+            lines(
+                &mut canvas,
+                (640, 360),
+                &buffers,
+                &view,
+                &light,
+                &[],
+                (&wall, &[], &[]),
+            );
+            for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
+                let face = luma(under);
+                if after != under && face > 0.03 {
+                    ratios.push(luma(after) / face);
+                }
+            }
+        }
+        assert!(
+            ratios.len() > 500,
+            "{} outline pixels on stones",
+            ratios.len()
+        );
+        ratios.sort_by(f32::total_cmp);
+        let median = ratios[ratios.len() / 2];
+        // A little above the face, not a bright edge round a crate: 1.36 here, where W3's
+        // fixed outline colour, under the same line cap, gave 1.63.
+        assert!(
+            (1.0..1.5).contains(&median),
+            "outlines {median} times the stone under them"
+        );
+    }
+
+    #[test]
+    fn lines_stay_under_the_sky_ceiling_at_golden_hour() {
+        use super::super::{
+            camera::Drift,
+            scene::{Ground, Wall, contours},
+            sky::light,
+        };
+        use crate::skyfall::palette::luma_stats;
+        let ground = Ground::new(5);
+        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(5, &ground, &drift);
+        let lines_on_ground = contours(&ground, 40.0);
+        let mut brightest = 0.0f32;
+        for k in 0..4 {
+            // The sun low behind the eye, lighting the hillside's lines their brightest.
+            let pose = drift.pose(f64::from(k) * 53.0, |x, z| ground.land(x, z));
+            let light = light(7.0, (pose.yaw.to_degrees() + 180.0).rem_euclid(360.0));
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+            let mut canvas = vec![0u8; 640 * 360 * 4];
+            lines(
+                &mut canvas,
+                (640, 360),
+                &buffers,
+                &view,
+                &light,
+                &lines_on_ground,
+                (&wall, &[], &[]),
+            );
+            brightest = brightest.max(luma_stats(&canvas).max as f32);
+        }
+        assert!(brightest > 0.1, "no lines drawn: {brightest}");
+        assert!(
+            brightest <= LINE_CEILING + 0.015,
+            "a line at luma {brightest}"
+        );
     }
 
     #[test]
