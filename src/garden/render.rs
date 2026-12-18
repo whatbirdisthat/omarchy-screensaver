@@ -496,6 +496,9 @@ impl SkyPass<'_> {
                         rgb[1] * t + cg * clear,
                         rgb[2] * t + cb * clear,
                     ];
+                    // Clouds lit by a high sun stay under the sky's ceiling with it.
+                    let k = sky_ease(luma(rgb));
+                    rgb = rgb.map(|c| c * k);
                     through = t;
                 }
                 if let Some((sx, sy, r)) = disc {
@@ -1082,6 +1085,41 @@ mod tests {
         }
         // Mist and fog veil the sky's glow too.
         assert!(thick.glow.iter().sum::<f32>() < clear.glow.iter().sum::<f32>() * 0.2);
+    }
+
+    #[test]
+    fn clouds_under_a_high_sun_stay_under_the_sky_ceiling() {
+        use super::super::{camera::Pose, clouds::Sky, sky::light};
+        use crate::skyfall::palette::luma_stats;
+        for (altitude, azimuth, oktas) in [
+            (75.0f32, 10.0f32, 8.0f32),
+            (60.0, 300.0, 4.0),
+            (8.0, 290.0, 6.0),
+        ] {
+            let light = light(altitude, azimuth);
+            let pose = Pose {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                yaw: azimuth.to_radians(),
+                pitch: 0.45,
+            };
+            let mut buffers = Buffers::new();
+            buffers.fit(1920, 1080);
+            let (w, h) = (buffers.fb.width, buffers.fb.height);
+            let view = View::new(&pose, w, h);
+            let mut clouds = Sky::new(2);
+            clouds.set(oktas, &light);
+            clouds.draw(&view, &light, 30.0, (w, h), h, 1);
+            sky(&mut buffers, &view, &light, Some(&clouds), 1);
+            let mut canvas = vec![0u8; 1920 * 1080 * 4];
+            buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
+            let peak = luma_stats(&canvas).peak as f32;
+            assert!(
+                peak <= SKY_CEILING + 0.01,
+                "sun at {altitude}, {oktas} oktas: peak luma {peak}"
+            );
+        }
     }
 
     #[test]
