@@ -8,6 +8,7 @@ use std::f32::consts::TAU;
 
 use super::{
     camera::{Drift, Pose},
+    flora::Segment,
     scene::{Ground, Stone, Wall},
     sky::Light,
 };
@@ -149,7 +150,7 @@ fn next_sample(z: f32) -> f32 {
 /// The view's horizontal field, radians.
 pub const FIELD: f32 = 1.31; // 75 degrees
 /// Nothing nearer the eye than this is drawn, metres.
-const NEAR: f32 = 0.15;
+pub(super) const NEAR: f32 = 0.15;
 /// How far the land is marched, metres.
 const FAR: f32 = 1200.0;
 /// Haze: the fraction of the way to the horizon's colour a thing this far off has gone.
@@ -262,7 +263,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
+pub(super) fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
     let t = 1.0 - (-distance / HAZE).exp();
     mix(colour, light.horizon, t * 0.85)
 }
@@ -422,10 +423,10 @@ pub fn land(
 }
 
 /// Up to this many corners after clipping a face at the near plane.
-const MAX_CORNERS: usize = 8;
+pub(super) const MAX_CORNERS: usize = 8;
 
 /// A face's corners in the camera's frame, clipped to in front of the near plane.
-fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], usize) {
+pub(super) fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], usize) {
     let mut out = [[0.0; 3]; MAX_CORNERS];
     let mut n = 0;
     for k in 0..4 {
@@ -448,7 +449,9 @@ fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], usize) {
 fn stone_colour(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
     let grey = [1.05f32, 1.02, 0.96];
     let moss = [0.62f32, 0.8, 0.46];
-    let albedo = mix(grey, moss, stone.moss).map(|c| c * (1.0 + stone.tone));
+    // Moss settles on what faces the sky.
+    let mossy = (stone.moss * (0.55 + 0.6 * normal[1].max(0.0))).min(1.0);
+    let albedo = mix(grey, moss, mossy).map(|c| c * (1.0 + stone.tone));
     let lit = dot(normal, light.towards_sun).max(0.0);
     let shade = std::array::from_fn(|i| {
         albedo[i] * (light.ambient[i] * (0.8 + 0.2 * normal[1].max(0.0)) + light.direct[i] * lit)
@@ -493,9 +496,9 @@ fn face_normal(stone: &Stone, face: &[usize; 4], eye: [f32; 3]) -> ([f32; 3], bo
 
 /// The wall's stones: each face the eye sees, filled at half resolution with its depth tested
 /// against the land and the other stones.
-pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, wall: &Wall) {
+pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone]) {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
-    for stone in &wall.stones {
+    for stone in stones {
         for face in &Stone::FACES {
             let (normal, front) = face_normal(stone, face, view.eye);
             if !front {
@@ -523,7 +526,13 @@ pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, wall: &Wall) {
 
 /// Fills a convex polygon given by its half-resolution corners (column, row, 1/depth), testing
 /// and writing depth. 1/depth is affine across the screen for a flat face.
-fn fill(buffers: &mut Buffers, w: usize, h: usize, poly: &[(f32, f32, f32)], colour: [f32; 3]) {
+pub(super) fn fill(
+    buffers: &mut Buffers,
+    w: usize,
+    h: usize,
+    poly: &[(f32, f32, f32)],
+    colour: [f32; 3],
+) {
     let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
     let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
     let (y0, y1) = (
@@ -571,8 +580,8 @@ fn fill(buffers: &mut Buffers, w: usize, h: usize, poly: &[(f32, f32, f32)], col
     }
 }
 
-/// Lines on the full-resolution canvas: the clearing's contours and the stones' outlines,
-/// hidden where the land or a stone stands nearer.
+/// Lines on the full-resolution canvas: the clearing's contours, the stones' and rocks'
+/// outlines, and the plants' fronds and limbs, hidden where something stands nearer.
 pub fn lines(
     canvas: &mut [u8],
     (width, height): (usize, usize),
@@ -580,7 +589,7 @@ pub fn lines(
     view: &View,
     light: &Light,
     contours: &[[[f32; 3]; 2]],
-    wall: &Wall,
+    (wall, rocks, segments): (&Wall, &[Stone], &[Segment]),
 ) {
     let (hw, depth) = (buffers.fb.width, &buffers.depth);
     let visible = |x: usize, y: usize, d: f32| {
@@ -651,7 +660,7 @@ pub fn lines(
     }
     let outline = mix(light.line, light.ambient, 0.25);
     let stone_at = fade(outline, 140.0);
-    for stone in &wall.stones {
+    for stone in wall.stones.iter().chain(rocks) {
         for face in &Stone::FACES {
             let (_, front) = face_normal(stone, face, view.eye);
             if !front {
@@ -662,6 +671,19 @@ pub fn lines(
                 draw(&mut band, view.camera(a), view.camera(b), &stone_at);
             }
         }
+    }
+    // Foliage keeps its colour through the haze, and thins out over the last of its range.
+    for segment in segments {
+        let at = |z: f32| {
+            let out = ((segment.range - z) / (0.25 * segment.range)).clamp(0.0, 1.0);
+            mix(light.horizon, haze(segment.colour, light, z), out).map(|c| c * (0.4 + 0.6 * out))
+        };
+        draw(
+            &mut band,
+            view.camera(segment.a),
+            view.camera(segment.b),
+            &at,
+        );
     }
 }
 

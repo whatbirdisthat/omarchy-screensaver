@@ -1,0 +1,753 @@
+//! The garden's plants, seeded by place and built once: mountain ash ringing the clearing and
+//! filling the bush, tree ferns at its shaded edges, mossy rocks, and grass and low ferns in
+//! the clearing. Each frame they are culled to the view and drawn in less detail far off:
+//! trunks, crowns and tufts as half-resolution fills, fronds and limbs as full-resolution Wu
+//! lines. Nothing allocates per frame: the line segments go into a buffer made at build time.
+
+use std::f32::consts::TAU;
+
+use super::{
+    camera::Drift,
+    render::{self, Buffers, FIELD, NEAR, View},
+    scene::{self, Ground, Stone, Wall},
+    sky::Light,
+    wind::Wind,
+};
+use crate::skyfall::{
+    noise::{Perlin, Rng},
+    palette::{bayer_threshold, dither_pixel},
+};
+
+/// Mountain ash are drawn out to here; beyond, their crowns are the ground's far canopy.
+pub const ASH_RANGE: f32 = 300.0;
+/// Tree ferns out to here from the clearing's middle; drawn within FERN_DRAW of the eye.
+const FERN_RANGE: f32 = 70.0;
+const FERN_DRAW: f32 = 60.0;
+/// Grass and low ferns are drawn within this of the eye.
+const TUFT_DRAW: f32 = 26.0;
+/// Limbs from an ash's trunk to its crown clusters are drawn within this.
+const LIMB_DRAW: f32 = 220.0;
+/// Pinnae on fronds within this.
+const PINNA_DRAW: f32 = 16.0;
+/// Most clusters in an ash crown, fronds on a tree fern, segments drawn per frond.
+const MAX_CLUSTERS: usize = 9;
+const MAX_FRONDS: usize = 13;
+const FROND_SEGMENTS: usize = 4;
+const PINNAE: usize = 6;
+
+/// A mountain ash (Eucalyptus regnans): a very tall, straight pale trunk, dark rough bark at its
+/// foot, and a high, open crown of a few clusters.
+#[derive(Clone, Copy, Debug)]
+pub struct Ash {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub clusters: u8,
+    pub seed: u32,
+    pub phase: f32,
+}
+
+/// A tree fern (Dicksonia antarctica): a fibrous dark trunk topped by arching fronds.
+#[derive(Clone, Copy, Debug)]
+pub struct Fern {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub trunk: f32,
+    pub fronds: u8,
+    pub spin: f32,
+    pub length: f32,
+    pub droop: f32,
+    pub seed: u32,
+    pub phase: f32,
+}
+
+/// A grass tuft or a low fern in the clearing.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuft {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub height: f32,
+    pub fern: bool,
+    pub tone: f32,
+    pub phase: f32,
+}
+
+/// A line to draw at full resolution: world ends, colour, and the distance it fades out by.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub colour: [f32; 3],
+    pub range: f32,
+}
+
+pub struct Flora {
+    pub ash: Vec<Ash>,
+    pub ferns: Vec<Fern>,
+    pub tufts: Vec<Tuft>,
+    pub rocks: Vec<Stone>,
+    /// This frame's fronds and limbs; its capacity is the most any frame can need.
+    segments: Vec<Segment>,
+}
+
+/// A small integer hash, for per-plant detail worked out each frame instead of stored.
+fn hash(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^ (h >> 16)
+}
+
+/// A hash as 0..1.
+fn unit(h: u32) -> f32 {
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+fn near_any(points: &[[f32; 2]], x: f32, z: f32, metres: f32) -> bool {
+    points.iter().any(|p| {
+        (p[0] - x).abs() < metres
+            && (p[1] - z).abs() < metres
+            && (p[0] - x).hypot(p[1] - z) < metres
+    })
+}
+
+impl Flora {
+    pub fn new(seed: u64, ground: &Ground, drift: &Drift, wall: &Wall) -> Self {
+        let mut rng = Rng::new(seed ^ 0x3c6e_f372);
+        let clumps = Perlin::new(rng.next_u64());
+        let path = scene::path_points(drift);
+        let wall_line = &wall.line;
+
+        // Mountain ash: a jittered grid in the bush, thinner at the clearing's edge.
+        let mut ash = Vec::new();
+        let cell = 13.0;
+        let n = (ASH_RANGE / cell).ceil() as i32;
+        for j in -n..=n {
+            for i in -n..=n {
+                let x = i as f32 * cell + rng.range(-5.5, 5.5);
+                let z = j as f32 * cell + rng.range(-5.5, 5.5);
+                let roll = rng.unit();
+                if x.hypot(z) > ASH_RANGE {
+                    continue;
+                }
+                let b = ground.bush_at(x, z);
+                let keep = if b >= 0.5 {
+                    0.6
+                } else if b >= 0.2 {
+                    0.35
+                } else {
+                    0.0
+                };
+                if roll >= keep {
+                    continue;
+                }
+                let height = rng.range(60.0, 90.0);
+                ash.push(Ash {
+                    x,
+                    y: ground.land(x, z),
+                    z,
+                    height,
+                    radius: height * rng.range(0.006, 0.009),
+                    clusters: rng.range(6.0, MAX_CLUSTERS as f32 + 0.99) as u8,
+                    seed: rng.next_u64() as u32,
+                    phase: rng.range(0.0, TAU),
+                });
+            }
+        }
+
+        // Tree ferns: plentiful at the clearing's shaded edges and in clumps, clear of the
+        // camera's path and the wall.
+        let mut ferns = Vec::new();
+        let cell = 2.0;
+        let n = (FERN_RANGE / cell).ceil() as i32;
+        for j in -n..=n {
+            for i in -n..=n {
+                let x = i as f32 * cell + rng.range(-0.9, 0.9);
+                let z = j as f32 * cell + rng.range(-0.9, 0.9);
+                let roll = rng.unit();
+                if x.hypot(z) > FERN_RANGE {
+                    continue;
+                }
+                let b = ground.bush_at(x, z);
+                // The shaded band where clearing meets bush; a few out in the open.
+                let edge = if (0.03..0.97).contains(&b) {
+                    1.0
+                } else if b < 0.03 {
+                    0.03
+                } else {
+                    0.0
+                };
+                let clump =
+                    (0.75 + 1.5 * clumps.fbm2(x / 18.0, z / 18.0, 2, 2.0, 0.5)).clamp(0.15, 1.0);
+                if roll >= 0.9 * edge * clump {
+                    continue;
+                }
+                if near_any(&path, x, z, 2.2) || near_any(wall_line, x, z, 1.6) {
+                    continue;
+                }
+                ferns.push(Fern {
+                    x,
+                    y: ground.land(x, z),
+                    z,
+                    trunk: rng.range(2.0, 5.0),
+                    fronds: rng.range(9.0, MAX_FRONDS as f32 + 0.99) as u8,
+                    spin: rng.range(0.0, TAU),
+                    length: rng.range(1.6, 2.6),
+                    droop: rng.range(0.5, 0.9),
+                    seed: rng.next_u64() as u32,
+                    phase: rng.range(0.0, TAU),
+                });
+            }
+        }
+
+        // Mossy rocks: boulders in the clearing and at its edge.
+        let mut rocks = Vec::new();
+        let mut tries = 0;
+        while rocks.len() < 36 && tries < 4000 {
+            tries += 1;
+            let (r, a) = (rng.range(4.0, 60.0), rng.range(0.0, TAU));
+            let (x, z) = (r * a.cos(), r * a.sin());
+            if ground.bush_at(x, z) > 0.7
+                || near_any(&path, x, z, 1.8)
+                || near_any(wall_line, x, z, 1.8)
+            {
+                continue;
+            }
+            let height = rng.range(0.3, 0.75);
+            let stone = Stone::new(
+                [x, ground.land(x, z) - 0.2 * height, z],
+                rng.range(0.0, TAU),
+                rng.range(0.6, 1.5),
+                rng.range(0.5, 1.1),
+                height,
+                rng.range(0.0, 0.15),
+                rng.range(0.55, 0.95),
+                rng.range(-0.12, 0.08),
+                &mut rng,
+            );
+            if scene::clear_of(&path, &stone) {
+                rocks.push(stone);
+            }
+        }
+
+        // Grass tufts and low ferns in the clearing.
+        let mut tufts = Vec::new();
+        let cell = 1.1;
+        let n = (40.0 / cell) as i32;
+        for j in -n..=n {
+            for i in -n..=n {
+                let x = i as f32 * cell + rng.range(-0.5, 0.5);
+                let z = j as f32 * cell + rng.range(-0.5, 0.5);
+                let roll = rng.unit();
+                if ground.bush_at(x, z) > 0.5 || roll >= 0.55 {
+                    continue;
+                }
+                if near_any(&path, x, z, 0.5) || near_any(wall_line, x, z, 0.5) {
+                    continue;
+                }
+                let fern = rng.unit() < 0.22;
+                tufts.push(Tuft {
+                    x,
+                    y: ground.land(x, z),
+                    z,
+                    height: if fern {
+                        rng.range(0.3, 0.6)
+                    } else {
+                        rng.range(0.2, 0.5)
+                    },
+                    fern,
+                    tone: rng.range(-0.15, 0.15),
+                    phase: rng.range(0.0, TAU),
+                });
+            }
+        }
+
+        let most = ash.len() * MAX_CLUSTERS + ferns.len() * MAX_FRONDS * (FROND_SEGMENTS + PINNAE);
+        Self {
+            ash,
+            ferns,
+            tufts,
+            rocks,
+            segments: Vec::with_capacity(most),
+        }
+    }
+
+    /// This frame's line segments, as last prepared.
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// Works out this frame's fronds and limbs into the segment buffer, within its capacity.
+    pub fn prepare(&mut self, view: &View, light: &Light, wind: &Wind) {
+        let capacity = self.segments.capacity();
+        self.segments.clear();
+        let frond_colour = lit([0.6, 0.88, 0.4], light, 0.8);
+        let limb_colour = lit([0.62, 0.6, 0.55], light, 0.5);
+        for tree in &self.ash {
+            let Some(distance) = in_view(
+                view,
+                [tree.x, tree.y, tree.z],
+                tree.height * 0.25,
+                LIMB_DRAW,
+            ) else {
+                continue;
+            };
+            let _ = distance;
+            let base = trunk_top(tree, wind);
+            for k in 0..tree.clusters as usize {
+                let centre = cluster(tree, k, wind);
+                self.segments.push(Segment {
+                    a: base,
+                    b: centre,
+                    colour: limb_colour,
+                    range: LIMB_DRAW,
+                });
+            }
+        }
+        for fern in &self.ferns {
+            let Some(distance) = in_view(view, [fern.x, fern.y, fern.z], 3.0, FERN_DRAW) else {
+                continue;
+            };
+            let top = [fern.x, fern.y + fern.trunk, fern.z];
+            let pinnae = distance < PINNA_DRAW;
+            let segments = if distance < 30.0 { FROND_SEGMENTS } else { 2 };
+            for f in 0..fern.fronds as usize {
+                let h = hash(fern.seed ^ (f as u32).wrapping_mul(0x9e37_79b9));
+                let azimuth =
+                    fern.spin + f as f32 * TAU / f32::from(fern.fronds) + 0.3 * (unit(h) - 0.5);
+                let (s, c) = azimuth.sin_cos();
+                let length = fern.length * (0.85 + 0.3 * unit(hash(h)));
+                let point = |t: f32| frond_point(fern, top, [s, c], length, t, f, wind);
+                let mut previous = top;
+                for k in 1..=segments {
+                    let t = k as f32 / segments as f32;
+                    let next = point(t);
+                    self.segments.push(Segment {
+                        a: previous,
+                        b: next,
+                        colour: frond_colour,
+                        range: FERN_DRAW,
+                    });
+                    previous = next;
+                }
+                if pinnae {
+                    // Short leaflets either side, shorter towards the tip, drooping.
+                    for p in 0..PINNAE / 2 {
+                        let t = 0.3 + 0.2 * p as f32;
+                        let at = point(t);
+                        let reach = 0.3 * length * (1.0 - t);
+                        for side in [-1.0f32, 1.0] {
+                            self.segments.push(Segment {
+                                a: at,
+                                b: [
+                                    at[0] + side * c * reach,
+                                    at[1] - 0.4 * reach,
+                                    at[2] - side * s * reach,
+                                ],
+                                colour: frond_colour,
+                                range: PINNA_DRAW,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert!(
+            self.segments.len() <= capacity,
+            "segments outgrew their buffer"
+        );
+    }
+}
+
+/// `albedo` under `light`: ambient, and the sun on a face turned `facing` of the way to it.
+fn lit(albedo: [f32; 3], light: &Light, facing: f32) -> [f32; 3] {
+    let sun = light.towards_sun[1].max(0.0).sqrt() * facing + 0.25 * facing;
+    std::array::from_fn(|i| albedo[i] * (light.ambient[i] + light.direct[i] * sun.min(1.0)))
+}
+
+/// Whether a thing at `p`, `size` metres across, is in front of the eye, within the field and
+/// within `range`: its distance along the view if so.
+fn in_view(view: &View, p: [f32; 3], size: f32, range: f32) -> Option<f32> {
+    let (dx, dz) = (p[0] - view.eye[0], p[2] - view.eye[2]);
+    if dx * dx + dz * dz > range * range {
+        return None;
+    }
+    let c = view.camera(p);
+    let half = (FIELD / 2.0).tan();
+    (c[2] > -size && c[0].abs() < c[2].max(0.0) * half + size).then_some(c[2].max(NEAR))
+}
+
+/// Where an ash's trunk gives way to its crown, swaying a little in the wind.
+fn trunk_top(tree: &Ash, wind: &Wind) -> [f32; 3] {
+    let h = tree.height * 0.72;
+    let [dx, dz] = wind.sway(tree.x, tree.z, 0.25 * tree.height / 75.0, 0.12, tree.phase);
+    [tree.x + dx, tree.y + h, tree.z + dz]
+}
+
+/// The middle of an ash's crown cluster `k`, swaying more the higher it is.
+fn cluster(tree: &Ash, k: usize, wind: &Wind) -> [f32; 3] {
+    let h = hash(tree.seed ^ (k as u32 + 1).wrapping_mul(0x85eb_ca6b));
+    let (a, out, up) = (unit(h) * TAU, unit(hash(h)), unit(hash(h ^ 0x27d4_eb2f)));
+    let height = tree.height * (0.68 + 0.29 * up);
+    let spread = tree.height * (0.04 + 0.12 * out);
+    let reach = 1.6 * (height / 75.0).powi(2);
+    let [dx, dz] = wind.sway(
+        tree.x,
+        tree.z,
+        reach,
+        0.1 + 0.04 * up,
+        tree.phase + k as f32,
+    );
+    [
+        tree.x + spread * a.cos() + dx,
+        tree.y + height,
+        tree.z + spread * a.sin() + dz,
+    ]
+}
+
+/// A point `t` (0 at the top, 1 at the tip) along a frond, arching up and over, swaying more
+/// towards its tip.
+fn frond_point(
+    fern: &Fern,
+    top: [f32; 3],
+    dir: [f32; 2],
+    length: f32,
+    t: f32,
+    f: usize,
+    wind: &Wind,
+) -> [f32; 3] {
+    let rise = length * (0.45 * t - fern.droop * t * t);
+    let [dx, dz] = wind.sway(
+        fern.x,
+        fern.z,
+        0.35 * t * t,
+        0.3,
+        fern.phase + f as f32 * 0.7,
+    );
+    [
+        top[0] + dir[0] * length * t + dx,
+        top[1] + rise,
+        top[2] + dir[1] * length * t + dz,
+    ]
+}
+
+/// One half-resolution pixel, if nearer than what is there (within `bias` for things that
+/// stand on the ground at the same depth).
+fn plot(buffers: &mut Buffers, x: i32, y: i32, depth: f32, colour: [f32; 3], bias: f32) {
+    let (w, h) = (buffers.fb.width as i32, buffers.fb.height as i32);
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let i = (y * w + x) as usize;
+    if depth <= buffers.depth[i] * bias + 0.05 {
+        buffers.depth[i] = depth.min(buffers.depth[i]);
+        buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x as usize, y as usize));
+    }
+}
+
+/// A thin half-resolution stroke between camera-frame points, depth-tested.
+fn stroke(buffers: &mut Buffers, view: &View, a: [f32; 3], b: [f32; 3], colour: [f32; 3]) {
+    if a[2] < NEAR || b[2] < NEAR {
+        return;
+    }
+    let ((ax, ay), (bx, by)) = (view.screen(a), view.screen(b));
+    let steps = (bx - ax)
+        .abs()
+        .max((by - ay).abs())
+        .ceil()
+        .clamp(1.0, 400.0) as i32;
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let depth = a[2] + (b[2] - a[2]) * t;
+        plot(
+            buffers,
+            (ax + (bx - ax) * t) as i32,
+            (ay + (by - ay) * t) as i32,
+            depth,
+            colour,
+            1.02,
+        );
+    }
+}
+
+/// A camera-frame quad, four corners, filled at half resolution with depth.
+fn quad(buffers: &mut Buffers, view: &View, corners: [[f32; 3]; 4], colour: [f32; 3]) {
+    if corners.iter().all(|c| c[2] < NEAR) {
+        return;
+    }
+    let (clipped, n) = render::clip_near(&corners);
+    if n < 3 {
+        return;
+    }
+    let mut screen = [(0.0f32, 0.0f32, 0.0f32); render::MAX_CORNERS];
+    for k in 0..n {
+        let (sx, sy) = view.screen(clipped[k]);
+        screen[k] = (sx, sy, 1.0 / clipped[k][2]);
+    }
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    render::fill(buffers, w, h, &screen[..n], colour);
+}
+
+/// A tapering upright between two heights of an ash's trunk, facing the eye.
+fn trunk_piece(
+    buffers: &mut Buffers,
+    view: &View,
+    (foot, foot_radius): ([f32; 3], f32),
+    (head, head_radius): ([f32; 3], f32),
+    colour: [f32; 3],
+) {
+    let (cf, ch) = (view.camera(foot), view.camera(head));
+    let width = view.focal * foot_radius * 2.0 / cf[2].max(NEAR);
+    if width < 1.2 {
+        // Thinner than a pixel: a single column of them.
+        stroke(buffers, view, cf, ch, colour);
+        return;
+    }
+    quad(
+        buffers,
+        view,
+        [
+            [cf[0] - foot_radius, cf[1], cf[2]],
+            [cf[0] + foot_radius, cf[1], cf[2]],
+            [ch[0] + head_radius, ch[1], ch[2]],
+            [ch[0] - head_radius, ch[1], ch[2]],
+        ],
+        colour,
+    );
+}
+
+/// The plants' half-resolution fills: ash trunks and crowns, tree-fern trunks, tufts.
+pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flora: &Flora) {
+    let pale = [0.74f32, 0.72, 0.66];
+    let stocking = [0.34f32, 0.29, 0.24];
+    let leaves = [0.36f32, 0.44, 0.3];
+    for tree in &flora.ash {
+        let Some(distance) = in_view(view, [tree.x, tree.y, tree.z], tree.height * 0.3, ASH_RANGE)
+        else {
+            continue;
+        };
+        let foot = [tree.x, tree.y - 0.5, tree.z];
+        let knee = [tree.x, tree.y + 8.0, tree.z];
+        let top = trunk_top(tree, wind);
+        let shade = |albedo: [f32; 3]| render::haze(lit(albedo, light, 0.6), light, distance);
+        trunk_piece(
+            buffers,
+            view,
+            (foot, tree.radius * 1.15),
+            (knee, tree.radius),
+            shade(stocking),
+        );
+        trunk_piece(
+            buffers,
+            view,
+            (knee, tree.radius),
+            (top, tree.radius * 0.35),
+            shade(pale),
+        );
+        // The crown: clusters of small leaf chunks, fewer far off.
+        let chunks = if distance < 150.0 { 14 } else { 7 };
+        let colour = shade(leaves);
+        for k in 0..tree.clusters as usize {
+            let centre = cluster(tree, k, wind);
+            let size = tree.height * 0.06;
+            for m in 0..chunks {
+                let h = hash(tree.seed ^ ((k * 31 + m) as u32).wrapping_mul(0xc2b2_ae35));
+                let p = [
+                    centre[0] + size * (unit(h) - 0.5) * 2.0,
+                    centre[1] + size * (unit(hash(h)) - 0.5) * 1.2,
+                    centre[2] + size * (unit(hash(h ^ 0x165_667b1)) - 0.5) * 2.0,
+                ];
+                let c = view.camera(p);
+                if c[2] < NEAR {
+                    continue;
+                }
+                let (sx, sy) = view.screen(c);
+                let px = (view.focal * 1.5 / c[2]).clamp(1.0, 5.0) as i32;
+                for dy in 0..px {
+                    for dx in 0..px {
+                        plot(buffers, sx as i32 + dx, sy as i32 + dy, c[2], colour, 1.0);
+                    }
+                }
+            }
+        }
+    }
+    let fibre = [0.24f32, 0.19, 0.15];
+    for fern in &flora.ferns {
+        let Some(distance) = in_view(view, [fern.x, fern.y, fern.z], 3.0, FERN_DRAW) else {
+            continue;
+        };
+        let colour = render::haze(lit(fibre, light, 0.4), light, distance);
+        let (cf, ch) = (
+            view.camera([fern.x, fern.y - 0.2, fern.z]),
+            view.camera([fern.x, fern.y + fern.trunk, fern.z]),
+        );
+        let r = 0.14;
+        quad(
+            buffers,
+            view,
+            [
+                [cf[0] - r, cf[1], cf[2]],
+                [cf[0] + r, cf[1], cf[2]],
+                [ch[0] + r * 1.3, ch[1], ch[2]],
+                [ch[0] - r * 1.3, ch[1], ch[2]],
+            ],
+            colour,
+        );
+    }
+    let grass = [0.78f32, 0.86, 0.5];
+    let bracken = [0.55f32, 0.74, 0.36];
+    for tuft in &flora.tufts {
+        let Some(distance) = in_view(view, [tuft.x, tuft.y, tuft.z], 0.5, TUFT_DRAW) else {
+            continue;
+        };
+        let albedo = if tuft.fern { bracken } else { grass };
+        let colour = render::haze(
+            lit(albedo.map(|c| c * (1.0 + tuft.tone)), light, 0.5),
+            light,
+            distance,
+        );
+        let base = [tuft.x, tuft.y, tuft.z];
+        let [dx, dz] = wind.sway(tuft.x, tuft.z, 0.12, 0.35, tuft.phase);
+        let blades: &[f32] = if tuft.fern {
+            &[-0.6, -0.2, 0.2, 0.6]
+        } else {
+            &[-0.3, 0.0, 0.3]
+        };
+        for &lean in blades {
+            let (s, c) = (tuft.phase + lean).sin_cos();
+            let tip = [
+                base[0] + dx + lean * 0.4 * tuft.height * c,
+                base[1] + tuft.height * (1.0 - 0.3 * lean.abs()),
+                base[2] + dz + lean * 0.4 * tuft.height * s,
+            ];
+            stroke(buffers, view, view.camera(base), view.camera(tip), colour);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(seed: u64) -> (Ground, Drift, Wall, Flora) {
+        let ground = Ground::new(seed);
+        let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(seed, &ground, &drift);
+        let flora = Flora::new(seed, &ground, &drift, &wall);
+        (ground, drift, wall, flora)
+    }
+
+    #[test]
+    fn the_bush_is_ash_and_tree_ferns_round_a_grassy_clearing() {
+        for seed in 0..4 {
+            let (ground, _, _, flora) = place(seed);
+            assert!(
+                (300..2000).contains(&flora.ash.len()),
+                "seed {seed}: {} ash",
+                flora.ash.len()
+            );
+            assert!(
+                (60..800).contains(&flora.ferns.len()),
+                "seed {seed}: {} ferns",
+                flora.ferns.len()
+            );
+            assert!(
+                (300..3000).contains(&flora.tufts.len()),
+                "seed {seed}: {} tufts",
+                flora.tufts.len()
+            );
+            assert!(
+                flora.rocks.len() >= 20,
+                "seed {seed}: {} rocks",
+                flora.rocks.len()
+            );
+            // Ash stand in the bush, very tall, none in the open clearing.
+            for tree in &flora.ash {
+                assert!(ground.bush_at(tree.x, tree.z) >= 0.2);
+                assert!((60.0..=90.0).contains(&tree.height));
+            }
+            // Some ash ring the clearing closely.
+            let ring = flora.ash.iter().filter(|t| t.x.hypot(t.z) < 70.0).count();
+            assert!(ring >= 8, "seed {seed}: {ring} ash near the clearing");
+            // Tree ferns crowd the clearing's edge rather than its middle or the deep bush.
+            let edge = flora
+                .ferns
+                .iter()
+                .filter(|f| (0.05..0.8).contains(&ground.bush_at(f.x, f.z)))
+                .count();
+            assert!(
+                edge * 2 > flora.ferns.len(),
+                "seed {seed}: {edge} of {}",
+                flora.ferns.len()
+            );
+            // Grass in the clearing.
+            assert!(flora.tufts.iter().all(|t| ground.bush_at(t.x, t.z) <= 0.5));
+        }
+    }
+
+    #[test]
+    fn nothing_stands_on_the_path_or_the_wall() {
+        for seed in 0..4 {
+            let (_, drift, wall, flora) = place(seed);
+            let path = scene::path_points(&drift);
+            for f in &flora.ferns {
+                assert!(
+                    !near_any(&path, f.x, f.z, 2.0),
+                    "seed {seed}: a fern on the path"
+                );
+                assert!(
+                    !near_any(&wall.line, f.x, f.z, 1.5),
+                    "seed {seed}: a fern in the wall"
+                );
+            }
+            for r in &flora.rocks {
+                assert!(scene::clear_of(&path, r), "seed {seed}: a rock on the path");
+            }
+            for t in &flora.tufts {
+                assert!(
+                    !near_any(&path, t.x, t.z, 0.45),
+                    "seed {seed}: a tuft on the path"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_fits_its_segment_buffer_and_draws_plants() {
+        use super::super::{camera::Pose, sky};
+        let (ground, drift, _, mut flora) = place(2);
+        let light = sky::light(40.0, 30.0);
+        let reading = super::super::weather::Reading {
+            wind_kmh: 70.0,
+            gust_kmh: 110.0,
+            ..Default::default()
+        };
+        let capacity = flora.segments.capacity();
+        let mut drew = 0;
+        for k in 0..12 {
+            let pose: Pose = drift.pose(f64::from(k) * 97.0, |x, z| ground.land(x, z));
+            let view = View::new(&pose, 320, 180);
+            let wind = Wind::new(&reading, f64::from(k) * 97.0);
+            flora.prepare(&view, &light, &wind);
+            assert!(flora.segments.len() <= capacity);
+            assert_eq!(flora.segments.capacity(), capacity, "the buffer grew");
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let before = buffers.fb.pixels.clone();
+            fills(&mut buffers, &view, &light, &wind, &flora);
+            drew += buffers
+                .fb
+                .pixels
+                .iter()
+                .zip(&before)
+                .filter(|(a, b)| a != b)
+                .count();
+        }
+        assert!(drew > 1000, "the plants drew {drew} pixels in 12 views");
+    }
+}
