@@ -1,0 +1,499 @@
+//! The real sky over the scene: the catalogue's stars where they stand for an observer at an
+//! instant, turning with the hours, among fainter stars thickest along the Milky Way, and the
+//! sun's compass bearing as it sets (or rises) that day. Positions come from
+//! [`crate::celestial`]; this turns them into the scene's [`Star`]s.
+//!
+//! The scene's clock runs from `start` (Unix seconds). Live runs start at the real time and
+//! place; headless runs and tests at a fixed reference, so frames stay reproducible.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::celestial::{
+    Equatorial, Observer,
+    coords::to_horizontal,
+    galaxy::{brightness, galactic},
+    stars::{Horizon, STAR_COUNT, places, star, tint, unit},
+    sun::sun,
+    time::{julian_day, local_sidereal, parse_iso8601},
+};
+
+use super::{noise::Rng, sky::Star};
+
+/// The reference sky for headless runs and tests: Sydney, at local midnight on the evening of
+/// 2026-12-18 (13:00 UTC).
+pub const REFERENCE: (Observer, &str) = (
+    Observer {
+        latitude: -33.87,
+        longitude: 151.21,
+    },
+    "2026-12-18T13:00:00Z",
+);
+
+/// Where and when the sky is, for a run: `SKYFALL_TIME` (an ISO 8601 UTC time) and
+/// `--location` win; otherwise live runs take the time now and the system time zone's place,
+/// and headless runs keep the [`REFERENCE`] (None), so their frames are reproducible.
+pub fn sky_for(location: Option<Observer>, headless: bool) -> Option<(Observer, f64)> {
+    let time = std::env::var("SKYFALL_TIME").ok().and_then(|text| {
+        let time = parse_iso8601(&text);
+        if time.is_none() {
+            eprintln!("SKYFALL_TIME wants an ISO 8601 time such as 2026-12-18T13:00:00Z");
+        }
+        time
+    });
+    if headless && location.is_none() && time.is_none() {
+        return None;
+    }
+    let observer = location
+        .or_else(|| {
+            (!headless)
+                .then(crate::celestial::observer_from_system)
+                .flatten()
+        })
+        .unwrap_or(REFERENCE.0);
+    let start = time
+        .or_else(|| (!headless).then(now))
+        .unwrap_or_else(|| parse_iso8601(REFERENCE.1).expect("a valid reference time"));
+    Some((observer, start))
+}
+
+/// Unix seconds now.
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Fainter stars than the catalogue's, scattered over the sphere, thickest along the band.
+const FAINT: usize = 19_000;
+/// How often the stars' places are worked out again, in scene seconds: they turn a
+/// tenth of a pixel a second.
+const REFRESH: f64 = 0.5;
+/// Compass sectors the stars are sorted into, so a frame visits only those in view.
+const SECTORS: usize = 64;
+/// Slack around a view's reach in azimuth, radians: a star turns about 0.002 degrees
+/// between sortings.
+const SECTOR_SLACK: f32 = 0.02;
+/// Stars between the horizon and this tangent of elevation (about 72 degrees).
+const MAX_TAN_EL: f32 = 3.0;
+/// sRGB values a star adds at full twinkle: magnitude 5.5 to -1.5, and the faint field's.
+const VALUE: (f32, f32) = (8.0, 46.0);
+const FAINT_VALUE: (f32, f32) = (5.0, 12.0);
+/// Stars brighter than this magnitude are drawn as small crosses.
+const CROSS_MAGNITUDE: f32 = 1.5;
+/// How much of a star's blackbody hue shows: the eye sees star colours faintly.
+const HUE: f32 = 0.45;
+const TWINKLE_PERIOD: (f32, f32) = (4.0, 11.0);
+const TWINKLE_DEPTH: (f32, f32) = (0.10, 0.40);
+
+/// One star's look, fixed for the run.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    colour: [f32; 3],
+    cross: bool,
+    period: f32,
+    phase: f32,
+    depth: f32,
+}
+
+pub struct Heavens {
+    observer: Observer,
+    /// Unix seconds at scene time 0.
+    start: f64,
+    /// Every star's place at `places_jd` as a unit vector: the catalogue, then the faint.
+    places: Box<[[f32; 3]]>,
+    /// The faint stars' J2000 places, precessed with the catalogue's.
+    faint: Box<[Equatorial]>,
+    looks: Box<[Look]>,
+    places_jd: f64,
+    refreshed: Option<f64>,
+    /// Every star, one per place: those not up have a negative `tan_el`.
+    pub stars: Vec<Star>,
+    /// The next place to work out again.
+    cursor: usize,
+    /// The stars that are up, by compass sector: sector `s` is
+    /// `order[starts[s]..starts[s + 1]]`, sorted again once every star has been worked out.
+    order: Box<[u32]>,
+    starts: [u32; SECTORS + 1],
+    since_sort: usize,
+}
+
+impl Heavens {
+    pub fn new(seed: u64, observer: Observer, start: f64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x4845_4156);
+        let mut looks = Vec::with_capacity(STAR_COUNT + FAINT);
+        let twinkle = |rng: &mut Rng| {
+            (
+                rng.range(TWINKLE_PERIOD.0, TWINKLE_PERIOD.1),
+                rng.range(0.0, TAU),
+                rng.range(TWINKLE_DEPTH.0, TWINKLE_DEPTH.1),
+            )
+        };
+        for i in 0..STAR_COUNT {
+            let s = star(i);
+            let bright = ((5.5 - s.magnitude) / 7.0).clamp(0.0, 1.0).powf(1.1);
+            let value = VALUE.0 + (VALUE.1 - VALUE.0) * bright;
+            let hue = tint(s.colour).map(|c| 1.0 - HUE + HUE * c);
+            let top = hue.iter().fold(0.0f32, |a, &b| a.max(b));
+            let (period, phase, depth) = twinkle(&mut rng);
+            looks.push(Look {
+                colour: hue.map(|c| c / top * value),
+                cross: s.magnitude < CROSS_MAGNITUDE,
+                period,
+                phase,
+                depth,
+            });
+        }
+        let mut faint = Vec::with_capacity(FAINT);
+        while faint.len() < FAINT {
+            // Uniform on the sphere, kept more often near the galactic plane.
+            let ra = rng.range(0.0, 360.0);
+            let dec = rng.range(-1.0, 1.0).asin().to_degrees();
+            let place = Equatorial {
+                ra: f64::from(ra),
+                dec: f64::from(dec),
+            };
+            let band = brightness(galactic(place));
+            if rng.unit() > 0.3 + 0.7 * band {
+                continue;
+            }
+            let value = FAINT_VALUE.0 + (FAINT_VALUE.1 - FAINT_VALUE.0) * rng.unit();
+            let warmth = rng.range(-1.0, 1.0);
+            let (period, phase, depth) = twinkle(&mut rng);
+            looks.push(Look {
+                colour: [1.0 + 0.10 * warmth, 1.0, 1.0 - 0.12 * warmth].map(|t| t * value),
+                cross: false,
+                period,
+                phase,
+                depth,
+            });
+            faint.push(place);
+        }
+        let mut heavens = Self {
+            observer,
+            start,
+            places: vec![[0.0; 3]; STAR_COUNT + FAINT].into_boxed_slice(),
+            faint: faint.into_boxed_slice(),
+            looks: looks.into_boxed_slice(),
+            places_jd: f64::NAN,
+            refreshed: None,
+            stars: Vec::new(),
+            cursor: 0,
+            order: vec![0; STAR_COUNT + FAINT].into_boxed_slice(),
+            starts: [0; SECTORS + 1],
+            since_sort: 0,
+        };
+        heavens.stars = heavens
+            .looks
+            .iter()
+            .map(|look| Star {
+                layer: 1,
+                azimuth: 0.0,
+                sin_az: 0.0,
+                cos_az: 1.0,
+                tan_el: -1.0,
+                colour: look.colour,
+                cross: look.cross,
+                period: look.period,
+                phase: look.phase,
+                depth: look.depth,
+            })
+            .collect();
+        heavens.update(0.0);
+        heavens
+    }
+
+    /// The reference sky of [`REFERENCE`].
+    pub fn reference(seed: u64) -> Self {
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        Self::new(seed, REFERENCE.0, start)
+    }
+
+    /// The most stars ever above the horizon at once.
+    pub fn capacity(&self) -> usize {
+        self.places.len()
+    }
+
+    pub fn observer(&self) -> Observer {
+        self.observer
+    }
+
+    /// Unix seconds at scene time 0.
+    pub fn start(&self) -> f64 {
+        self.start
+    }
+
+    /// Brings the stars to scene time `time`. Each star is worked out again once every
+    /// [`REFRESH`] seconds, a share of them each call in proportion to the time passed, so
+    /// no frame pays for them all. Allocates nothing.
+    pub fn update(&mut self, time: f64) {
+        let n = self.places.len();
+        let due = match self.refreshed {
+            None => n,
+            Some(at) if (time - at).abs() >= REFRESH => n,
+            Some(at) => ((time - at).abs() / REFRESH * n as f64) as usize,
+        };
+        if due == 0 {
+            return;
+        }
+        self.refreshed = Some(time);
+        let jd = julian_day(self.start + time);
+        // Precession moves a star about 0.004 degrees a day.
+        if self.places_jd.is_nan() || (self.places_jd - jd).abs() >= 1.0 {
+            let (catalogue, faint) = self.places.split_at_mut(STAR_COUNT);
+            places(
+                jd,
+                catalogue.try_into().expect("one place per catalogued star"),
+            );
+            let angles = crate::celestial::coords::precession_angles(jd);
+            for (v, &place) in faint.iter_mut().zip(self.faint.iter()) {
+                *v = unit(crate::celestial::coords::precess(place, angles));
+            }
+            self.places_jd = jd;
+        }
+        let horizon = Horizon::new(
+            local_sidereal(jd, self.observer.longitude),
+            self.observer.latitude,
+        );
+        for _ in 0..due {
+            let i = self.cursor;
+            self.cursor = (self.cursor + 1) % n;
+            let [east, north, up] = horizon.turn(self.places[i]);
+            let flat = (east * east + north * north).sqrt();
+            let slot = &mut self.stars[i];
+            if up <= 0.0 || flat < 1e-4 || up > MAX_TAN_EL * flat {
+                // Below the horizon or near the zenith: not drawn.
+                slot.tan_el = -1.0;
+                continue;
+            }
+            slot.azimuth = east.atan2(north);
+            slot.sin_az = east / flat;
+            slot.cos_az = north / flat;
+            slot.tan_el = up / flat;
+        }
+        self.since_sort += due;
+        if self.since_sort >= n {
+            self.sort();
+            self.since_sort = 0;
+        }
+    }
+
+    /// The compass sector of an azimuth in radians, -pi to pi.
+    fn sector(azimuth: f32) -> usize {
+        (((azimuth + PI) / TAU * SECTORS as f32) as usize).min(SECTORS - 1)
+    }
+
+    /// Sorts the stars that are up into their sectors. Allocates nothing.
+    fn sort(&mut self) {
+        self.starts = [0; SECTORS + 1];
+        for star in self.stars.iter().filter(|s| s.tan_el >= 0.0) {
+            self.starts[Self::sector(star.azimuth) + 1] += 1;
+        }
+        for s in 0..SECTORS {
+            self.starts[s + 1] += self.starts[s];
+        }
+        let mut next = self.starts;
+        for (i, star) in self.stars.iter().enumerate() {
+            if star.tan_el >= 0.0 {
+                let slot = &mut next[Self::sector(star.azimuth)];
+                self.order[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+    }
+
+    /// The stars up within `reach` radians of compass bearing `yaw`, as last sorted, and any
+    /// that set since (which the drawing passes over).
+    pub fn visible(&self, yaw: f32, reach: f32) -> impl Iterator<Item = &Star> {
+        let width = TAU / SECTORS as f32;
+        let (first, count) = if reach + SECTOR_SLACK >= PI {
+            (0, SECTORS)
+        } else {
+            let lo = ((yaw - reach - SECTOR_SLACK + PI) / width).floor() as i64;
+            let hi = ((yaw + reach + SECTOR_SLACK + PI) / width).floor() as i64;
+            (lo, ((hi - lo + 1) as usize).min(SECTORS))
+        };
+        (0..count).flat_map(move |k| {
+            let s = (first + k as i64).rem_euclid(SECTORS as i64) as usize;
+            self.order[self.starts[s] as usize..self.starts[s + 1] as usize]
+                .iter()
+                .map(|&i| &self.stars[i as usize])
+        })
+    }
+
+    /// How many stars are up, as last worked out.
+    pub fn up(&self) -> usize {
+        self.stars.iter().filter(|s| s.tan_el > 0.0).count()
+    }
+
+    /// The sun's compass bearing in radians as it sets on the day of scene time 0, or as it
+    /// rises when `rising`; None where it neither rises nor sets that day.
+    pub fn sun_azimuth(&self, rising: bool) -> Option<f32> {
+        sun_crossing(self.observer, self.start, rising)
+    }
+}
+
+/// The sun's altitude, degrees, for an observer at Unix second `unix`.
+fn sun_altitude(observer: Observer, unix: f64) -> (f64, f64) {
+    let jd = julian_day(unix);
+    let h = to_horizontal(
+        sun(jd).place,
+        local_sidereal(jd, observer.longitude),
+        observer.latitude,
+    );
+    (h.altitude, h.azimuth)
+}
+
+/// Where the sun crosses the horizon (its upper limb, with refraction: -0.833 degrees) on the
+/// local solar day of `unix`: setting after local noon, or rising before it.
+fn sun_crossing(observer: Observer, unix: f64, rising: bool) -> Option<f32> {
+    const HORIZON: f64 = -0.833;
+    // Local mean noon of the day: longitude moves it four minutes a degree.
+    let shift = observer.longitude * 240.0;
+    let noon = ((unix + shift) / 86_400.0).floor() * 86_400.0 + 43_200.0 - shift;
+    let step = if rising { -600.0 } else { 600.0 };
+    let above = |t: f64| sun_altitude(observer, t).0 > HORIZON;
+    let mut t = noon;
+    for _ in 0..(13 * 6) {
+        let next = t + step;
+        if above(t) && !above(next) {
+            // Halve the ten minutes down to a second.
+            let (mut lit, mut dark) = (t, next);
+            for _ in 0..10 {
+                let mid = 0.5 * (lit + dark);
+                if above(mid) {
+                    lit = mid;
+                } else {
+                    dark = mid;
+                }
+            }
+            return Some(sun_altitude(observer, lit).1.to_radians() as f32);
+        }
+        t = next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_sky_has_its_stars_up_and_turning() {
+        let mut heavens = Heavens::reference(1);
+        let up = heavens.up();
+        // About half the sphere is above the horizon, less the zenith cap left out.
+        assert!(
+            up > (STAR_COUNT + FAINT) / 3 && up < (STAR_COUNT + FAINT) * 2 / 3,
+            "{up}"
+        );
+        assert!(
+            heavens
+                .stars
+                .iter()
+                .all(|s| s.tan_el == -1.0 || (s.tan_el > 0.0 && s.tan_el <= MAX_TAN_EL))
+        );
+        // An hour on, the sky has turned about 15 degrees: Sirius has moved.
+        let sirius = |h: &Heavens| {
+            let s = h
+                .stars
+                .iter()
+                .find(|s| s.tan_el > 0.0 && s.cross && s.colour.iter().sum::<f32>() > 3.0 * 40.0)
+                .copied();
+            s.map(|s| (s.azimuth, s.tan_el))
+        };
+        let before = sirius(&heavens).expect("Sirius is up at midnight in December");
+        heavens.update(3600.0);
+        let after = sirius(&heavens).expect("and an hour later");
+        assert!(
+            (after.0 - before.0).abs() > 0.05 || (after.1 - before.1).abs() > 0.05,
+            "{before:?} {after:?}"
+        );
+        let capacity = heavens.stars.capacity();
+        heavens.update(7200.0);
+        assert_eq!(heavens.stars.capacity(), capacity, "no reallocation");
+    }
+
+    /// `cargo test --release --lib refresh_cost_probe -- --ignored --nocapture`: what keeping
+    /// the stars' places up to date costs a 60 Hz frame, on one thread.
+    #[test]
+    #[ignore]
+    fn refresh_cost_probe() {
+        let mut heavens = Heavens::reference(1);
+        let mut times = Vec::new();
+        for i in 1..=400 {
+            let started = std::time::Instant::now();
+            heavens.update(f64::from(i) / 60.0);
+            times.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "REFRESH median {:.3} ms p90 {:.3} ms max {:.3} ms, {} stars up of {}",
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times[times.len() - 1],
+            heavens.up(),
+            heavens.capacity()
+        );
+    }
+
+    #[test]
+    fn the_reference_sky_puts_the_southern_cross_where_it_stands() {
+        // Worked out apart from this code (a Python script with Meeus 12.4 and 13.5, from J2000
+        // places, without precession): at the reference instant Acrux stands 20.4 degrees up at
+        // bearing 153.7, Sirius 59.7 up at 62.6. Precession since 2000 moves them about 0.3.
+        let heavens = Heavens::reference(1);
+        let find = |hr: u16| {
+            let i = (0..STAR_COUNT)
+                .find(|&i| star(i).hr == hr)
+                .expect("in the table");
+            heavens.stars[i]
+        };
+        for (hr, altitude, azimuth) in [(4730, 20.4f32, 153.7f32), (2491, 59.7, 62.6)] {
+            let s = find(hr);
+            let got_alt = s.tan_el.atan().to_degrees();
+            let got_az = s.azimuth.to_degrees().rem_euclid(360.0);
+            assert!((got_alt - altitude).abs() < 0.5, "HR {hr}: {got_alt} up");
+            assert!((got_az - azimuth).abs() < 0.6, "HR {hr}: bearing {got_az}");
+        }
+        // Acrux is bright enough to be drawn as a cross.
+        assert!(find(4730).cross);
+    }
+
+    #[test]
+    fn the_faint_field_crowds_the_milky_way() {
+        let heavens = Heavens::reference(3);
+        let (mut near, mut far) = (0, 0);
+        for place in heavens.faint.iter() {
+            let b = galactic(*place).b.abs();
+            if b < 10.0 {
+                near += 1;
+            } else if b > 30.0 {
+                far += 1;
+            }
+        }
+        // Uniform, |b| < 10 holds 17% of the sphere and |b| > 30 holds 50%.
+        let (near, far) = (near as f32 / FAINT as f32, far as f32 / FAINT as f32);
+        assert!(near > 0.25 && far < 0.45, "{near} {far}");
+    }
+
+    #[test]
+    fn the_sun_sets_south_of_west_in_a_sydney_summer() {
+        let heavens = Heavens::reference(1);
+        // In December at 34 degrees south the sun sets about 28 degrees south of west and
+        // rises as far south of east.
+        let set = heavens.sun_azimuth(false).expect("it sets").to_degrees();
+        let rise = heavens.sun_azimuth(true).expect("it rises").to_degrees();
+        assert!((235.0..250.0).contains(&set), "{set}");
+        assert!((110.0..125.0).contains(&rise), "{rise}");
+        // Midwinter in Tromso: no sunrise at all.
+        let polar = Heavens::new(
+            1,
+            Observer {
+                latitude: 69.65,
+                longitude: 18.96,
+            },
+            parse_iso8601("2026-12-18T12:00:00Z").unwrap(),
+        );
+        assert_eq!(polar.sun_azimuth(false), None);
+    }
+}

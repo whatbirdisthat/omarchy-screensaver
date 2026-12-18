@@ -10,6 +10,7 @@ pub mod camera;
 pub mod clouds;
 pub mod fb;
 pub mod fft;
+pub mod heavens;
 pub mod meteors;
 pub mod mood;
 pub mod noise;
@@ -32,6 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use std::f32::consts::FRAC_PI_2;
+
 use anyhow::{Result, bail};
 
 use self::{
@@ -43,7 +46,7 @@ use self::{
     palette::{bayer_threshold, cap_luma, dither_pixel},
     profile::{BandClock, Profile, STAGES, Stage, ms},
     ship::{Gaze, Ship},
-    sky::{STAR_LAYERS, Star, gradient, halo_at, twinkle},
+    sky::{STAR_LAYERS, Star, Sun, gradient, halo_at, twinkle},
     terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
 };
@@ -77,7 +80,10 @@ pub struct Scene {
     time: f64,
     threads: usize,
     clouds: Clouds,
-    stars: Vec<Star>,
+    /// The real sky: the stars where they stand, and the sun's bearing.
+    heavens: heavens::Heavens,
+    /// The mood's sun at the real sunset's (or, at dawn, sunrise's) bearing.
+    sun: Sun,
     halo: Vec<[f32; 3]>,
     terrain: Terrain,
     impacts: [Option<Impact>; MAX_IMPACTS],
@@ -173,7 +179,8 @@ impl Scene {
     fn plain(seed: u64, mood: &'static Mood) -> Self {
         let started = Instant::now();
         let clouds = Clouds::new(seed, mood);
-        let stars = sky::stars(seed);
+        let heavens = heavens::Heavens::reference(seed);
+        let sun = real_sun(&heavens, mood);
         let halo = mood.halo_table();
         let terrain = Terrain::new(seed);
         terrain.warm(0.0);
@@ -186,7 +193,8 @@ impl Scene {
                 .map_or(1, |n| n.get())
                 .min(MAX_THREADS),
             clouds,
-            stars,
+            heavens,
+            sun,
             halo,
             terrain,
             impacts: [None; MAX_IMPACTS],
@@ -205,6 +213,21 @@ impl Scene {
             shower_ms: 0.0,
             virga_on: std::env::var_os("SKYFALL_VIRGA").is_none_or(|v| v != "0"),
         }
+    }
+
+    /// Puts the sky over `observer` with scene time 0 at Unix second `start`: live runs
+    /// pass the real place and time, headless runs and tests keep the fixed reference.
+    pub fn set_sky(&mut self, observer: crate::celestial::Observer, start: f64) {
+        self.heavens = heavens::Heavens::new(self.seed, observer, start);
+        self.heavens.update(self.time);
+        self.sun = real_sun(&self.heavens, self.mood);
+        // Star buffers are sized by the sky's capacity, which this may change.
+        self.targets.clear();
+    }
+
+    /// The sun as drawn: the mood's, at the day's real bearing.
+    pub fn sun(&self) -> Sun {
+        self.sun
     }
 
     pub fn mood(&self) -> &'static Mood {
@@ -288,6 +311,7 @@ impl Scene {
             self.gaze.look(azimuth, elevation, until);
         }
         self.time += dt;
+        self.heavens.update(self.time);
         // Strikes on the ground send a shockwave through the wireframe.
         for (kind, at) in self.shower.strikes.into_iter().flatten() {
             if kind != Kind::Airburst {
@@ -359,7 +383,8 @@ impl Scene {
         let level_cost = self.level_cost;
         let mood = self.mood;
         let index = self.target_index(width, height, margin);
-        let (stars, clouds, halo) = (&self.stars, &self.clouds, &self.halo);
+        let (heavens, clouds, halo) = (&self.heavens, &self.clouds, &self.halo);
+        let real_sun = self.sun;
         let terrain_store = &self.terrain;
         // Canvas-resolution projection onto the frame, margin and all.
         let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
@@ -380,6 +405,7 @@ impl Scene {
             wedge_tan: full.half_width_tan((height + 2 * margin.1) as f32),
             impacts: self.impacts,
             mood,
+            sun: real_sun,
             rings: if self.shower.rings_drawn {
                 self.shower.rings
             } else {
@@ -426,13 +452,24 @@ impl Scene {
         let target = &mut self.targets[index];
         let (fb_width, fb_height) = (target.fb.width, target.fb.height);
         let projector = full.scaled(2.0);
-        let sun = sun_spot(&projector, mood);
+        let sun = sun_spot(&projector, &real_sun);
 
         let started = Instant::now();
         sky_rows(&mut target.rows, projector.horizon, projector.focal, mood);
         sample[Stage::Gradient as usize] = ms(started);
         let started = Instant::now();
-        target.collect_stars(stars, &view, projector.horizon, time, mood);
+        // Only the stars in compass sectors the view can reach.
+        let star_projector = Projector::new(&view, target.canvas.0, target.canvas.1)
+            .shifted(target.margin.0 as f32, target.margin.1 as f32)
+            .scaled(2.0);
+        let reach = azimuth_reach(&star_projector, (target.fb.width, target.fb.height));
+        target.collect_stars(
+            heavens.visible(view.yaw, reach),
+            &view,
+            projector.horizon,
+            time,
+            mood,
+        );
         sample[Stage::Stars as usize] = ms(started);
 
         let quarter_projector = projector.scaled(2.0);
@@ -457,7 +494,7 @@ impl Scene {
             },
             palette::hex(mood.meteor_head),
         );
-        let (sun_sin, sun_cos) = mood.sun.azimuth.sin_cos();
+        let (sun_sin, sun_cos) = real_sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
             projector: quarter_projector,
@@ -868,7 +905,7 @@ impl Scene {
             Some(index) => index,
             None => {
                 self.targets
-                    .push(Target::new(width, height, self.stars.len(), margin));
+                    .push(Target::new(width, height, self.heavens.capacity(), margin));
                 self.targets.len() - 1
             }
         }
@@ -900,12 +937,24 @@ impl Target {
     }
 
     /// Projects every star for this frame and sorts the pixels they light by row.
-    fn collect_stars(&mut self, stars: &[Star], view: &View, horizon: f32, time: f64, mood: &Mood) {
+    fn collect_stars<'a>(
+        &mut self,
+        stars: impl IntoIterator<Item = &'a Star>,
+        view: &View,
+        horizon: f32,
+        time: f64,
+        mood: &Mood,
+    ) {
         let (width, height) = (self.fb.width, self.fb.height);
         let (canvas, margin) = (self.canvas, self.margin);
-        let layers = STAR_LAYERS.map(|layer| StarView::new(view, layer.parallax, canvas, margin));
+        let layers = STAR_LAYERS
+            .map(|layer| StarView::new(view, layer.parallax, canvas, margin, (width, height)));
         self.star_pixels.clear();
         for star in stars {
+            // The real sky's stars below the horizon.
+            if star.tan_el < 0.0 {
+                continue;
+            }
             let Some((x, y)) = layers[star.layer].project(star) else {
                 continue;
             };
@@ -956,24 +1005,67 @@ impl Target {
     }
 }
 
+/// The widest angle any pixel's ray on a `frame` makes with the projector's axis: to the
+/// frame corner farthest from the principal point, and a hundredth of a radian more.
+fn widest_angle(projector: &Projector, frame: (usize, usize)) -> f32 {
+    let dx = projector
+        .cx
+        .abs()
+        .max((frame.0 as f32 - projector.cx).abs());
+    let dy = projector
+        .cy
+        .abs()
+        .max((frame.1 as f32 - projector.cy).abs());
+    (dx.hypot(dy) / projector.focal).atan() + 0.01
+}
+
+/// How far either side of the view's bearing a star on the frame can be, in radians: a
+/// circle of radius `widest` about the axis at pitch `p` spans asin(sin widest / cos p) of
+/// azimuth, or all of it once it takes in the pole.
+fn azimuth_reach(projector: &Projector, frame: (usize, usize)) -> f32 {
+    let widest = widest_angle(projector, frame);
+    let pitch = projector.sin_pitch.atan2(projector.cos_pitch).abs();
+    if pitch + widest >= FRAC_PI_2 {
+        std::f32::consts::PI
+    } else {
+        (widest.sin() / pitch.cos()).min(1.0).asin()
+    }
+}
+
 /// One star layer's view this frame: [`Projector::project`] for a star, without trigonometry.
 struct StarView {
     sin_yaw: f32,
     cos_yaw: f32,
     projector: Projector,
+    /// The squared cosine of the widest angle any pixel's ray makes with the view axis: a star
+    /// farther off the axis cannot land on the frame, and is passed over unprojected.
+    reach: f32,
 }
 
 impl StarView {
     /// A star layer's view onto the half-resolution frame of a `canvas` with `margin`.
-    fn new(view: &View, parallax: f32, canvas: (usize, usize), margin: (usize, usize)) -> Self {
+    fn new(
+        view: &View,
+        parallax: f32,
+        canvas: (usize, usize),
+        margin: (usize, usize),
+        frame: (usize, usize),
+    ) -> Self {
         let projector = Projector::new(&view.parallax(parallax), canvas.0, canvas.1)
             .shifted(margin.0 as f32, margin.1 as f32)
             .scaled(2.0);
         let (sin_yaw, cos_yaw) = projector.yaw.sin_cos();
+        let widest = widest_angle(&projector, frame);
+        let reach = if widest < FRAC_PI_2 {
+            widest.cos().powi(2)
+        } else {
+            0.0
+        };
         Self {
             sin_yaw,
             cos_yaw,
             projector,
+            reach,
         }
     }
 
@@ -981,6 +1073,11 @@ impl StarView {
     /// its direction off the yaw is `(sin a, tan_el, cos a)`, from the star's own sin and cos.
     fn project(&self, star: &Star) -> Option<(f32, f32)> {
         let cos_a = star.cos_az * self.cos_yaw + star.sin_az * self.sin_yaw;
+        // The cosine of the star's angle off the view axis is depth / |(sin a, tan_el, cos a)|.
+        let depth = star.tan_el * self.projector.sin_pitch + cos_a * self.projector.cos_pitch;
+        if depth <= 0.0 || depth * depth < self.reach * (1.0 + star.tan_el * star.tan_el) {
+            return None;
+        }
         let sin_a = star.sin_az * self.cos_yaw - star.cos_az * self.sin_yaw;
         self.projector
             .project_local(sin_a, star.tan_el, cos_a)
@@ -1027,16 +1124,27 @@ fn sky_cover(y: usize, horizon: f32) -> f32 {
 /// Where a sun behind the eye is placed, in pixels: far off any frame, squared still finite.
 const SUN_AWAY: f32 = -1.0e5;
 
-fn sun_spot(projector: &Projector, mood: &Mood) -> SunSpot {
+fn sun_spot(projector: &Projector, the_sun: &Sun) -> SunSpot {
     // A sun behind the eye sits far off the frame, finite: the cloud pass does arithmetic with
     // its position, and NaN there turned every cloudy pixel, and then the sky, black.
     let (x, y) = projector
-        .project(mood.sun.azimuth, mood.sun.elevation.tan())
+        .project(the_sun.azimuth, the_sun.elevation.tan())
         .unwrap_or((SUN_AWAY, SUN_AWAY));
     SunSpot {
         x,
         y,
-        radius: projector.focal * mood.sun.radius.tan(),
+        radius: projector.focal * the_sun.radius.tan(),
+    }
+}
+
+/// The mood's sun at the real day's bearing: where it sets, or for dawn where it rises.
+/// Where it does neither that day, the mood's own bearing.
+fn real_sun(heavens: &heavens::Heavens, mood: &Mood) -> Sun {
+    Sun {
+        azimuth: heavens
+            .sun_azimuth(mood.name == "dawn")
+            .unwrap_or(mood.sun.azimuth),
+        ..mood.sun
     }
 }
 
@@ -1491,13 +1599,13 @@ mod tests {
     #[test]
     fn no_star_sits_below_the_horizon_fade() {
         let scene = Scene::new(5);
-        let mut target = Target::new(1920, 1080, scene.stars.len(), (0, 0));
+        let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
         let mut lit = 0;
         for i in 0..40 {
             let time = f64::from(i) * 1.7;
             let view = View::provisional(time);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.stars, &view, horizon, time, &NIGHT);
+            target.collect_stars(&scene.heavens.stars, &view, horizon, time, &NIGHT);
             for pixel in &target.star_pixels {
                 assert!(
                     (pixel.y as f32 + 0.5) / horizon < NIGHT.star_fade.1 + 0.01,
@@ -1519,13 +1627,159 @@ mod tests {
     }
 
     #[test]
+    fn stars_passed_over_for_the_view_cone_could_not_land_on_the_frame() {
+        let mut rng = noise::Rng::new(77);
+        let (mut landed, mut culled) = (0, 0);
+        for _ in 0..60 {
+            let mut view = View::provisional(f64::from(rng.range(0.0, 500.0)));
+            view.yaw = rng.range(-3.1, 3.1);
+            view.pitch = rng.range(-0.3, 0.9);
+            let (canvas, margin) = if rng.unit() < 0.5 {
+                ((1920, 1080), (0, 0))
+            } else {
+                ((1280, 1024), (64, 48))
+            };
+            let frame = ((canvas.0 + 2 * margin.0) / 2, (canvas.1 + 2 * margin.1) / 2);
+            let star_view = StarView::new(&view, 1.0, canvas, margin, frame);
+            for _ in 0..2000 {
+                let a = rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                let star = Star {
+                    layer: 1,
+                    azimuth: a,
+                    sin_az: a.sin(),
+                    cos_az: a.cos(),
+                    tan_el: rng.range(0.0, 3.0),
+                    colour: [1.0; 3],
+                    cross: false,
+                    period: 5.0,
+                    phase: 0.0,
+                    depth: 0.1,
+                };
+                let full = star_view
+                    .projector
+                    .project(star.azimuth, star.tan_el)
+                    .filter(|&(x, y)| {
+                        x >= 0.0 && y >= 0.0 && x < frame.0 as f32 && y < frame.1 as f32
+                    });
+                let culled_view = star_view.project(&star);
+                if let Some(at) = full {
+                    landed += 1;
+                    assert!(
+                        culled_view.is_some(),
+                        "{star:?} lands at {at:?} but was culled"
+                    );
+                } else if culled_view.is_none() {
+                    culled += 1;
+                }
+            }
+        }
+        // Controls: stars did land, and most of those that could not were passed over.
+        assert!(landed > 1000 && culled > 60 * 2000 / 2, "{landed} {culled}");
+    }
+
+    /// `cargo test --release --lib star_count_probe -- --ignored --nocapture`: how many stars
+    /// each step of collecting them handles, and its time, the old random field against the sky.
+    #[test]
+    #[ignore]
+    fn star_count_probe() {
+        let scene = Scene::new(1);
+        let random = sky::stars(1);
+        let view = View::provisional(12.0);
+        let horizon = Projector::new(&view, 960, 540).horizon;
+        let projector = Projector::new(&view, 1920, 1080).scaled(2.0);
+        let reach = azimuth_reach(&projector, (960, 540));
+        let visible: Vec<Star> = scene.heavens.visible(view.yaw, reach).copied().collect();
+        for (name, stars) in [
+            ("random", &random[..]),
+            ("real", &scene.heavens.stars[..]),
+            ("real, by sector", &visible[..]),
+        ] {
+            let star_view = StarView::new(&view, 1.0, (1920, 1080), (0, 0), (960, 540));
+            let up = stars.iter().filter(|s| s.tan_el >= 0.0).count();
+            let near = stars
+                .iter()
+                .filter(|s| s.tan_el >= 0.0 && star_view.project(s).is_some())
+                .count();
+            let mut target = Target::new(1920, 1080, stars.len(), (0, 0));
+            let started = Instant::now();
+            for _ in 0..200 {
+                target.collect_stars(stars, &view, horizon, 12.0, &NIGHT);
+            }
+            let ms = started.elapsed().as_secs_f64() * 1e3 / 200.0;
+            println!(
+                "STARS {name}: {} slots, {up} up, {near} in the cone, {} pixels, {ms:.3} ms",
+                stars.len(),
+                target.star_pixels.len()
+            );
+        }
+    }
+
+    #[test]
+    fn the_sectors_a_frame_visits_hold_every_star_that_lands_on_it() {
+        let mut scene = Scene::new(2);
+        let mut rng = noise::Rng::new(91);
+        let (mut landed, mut skipped_most) = (0, 0);
+        for round in 0..40 {
+            scene.heavens.update(f64::from(round) * 900.0);
+            let mut view = View::provisional(f64::from(rng.range(0.0, 500.0)));
+            view.yaw = rng.range(-3.1, 3.1);
+            view.pitch = rng.range(-0.3, 1.2);
+            let (canvas, margin) = if rng.unit() < 0.5 {
+                ((1920, 1080), (0, 0))
+            } else {
+                ((1280, 1024), (64, 48))
+            };
+            let frame = ((canvas.0 + 2 * margin.0) / 2, (canvas.1 + 2 * margin.1) / 2);
+            let projector = Projector::new(&view, canvas.0, canvas.1)
+                .shifted(margin.0 as f32, margin.1 as f32)
+                .scaled(2.0);
+            let reach = azimuth_reach(&projector, frame);
+            let visited: std::collections::HashSet<*const Star> = scene
+                .heavens
+                .visible(view.yaw, reach)
+                .map(|s| s as *const Star)
+                .collect();
+            let up = scene
+                .heavens
+                .stars
+                .iter()
+                .filter(|s| s.tan_el >= 0.0)
+                .count();
+            if view.pitch < 0.4 && visited.len() * 2 < up {
+                skipped_most += 1;
+            }
+            for star in scene.heavens.stars.iter().filter(|s| s.tan_el >= 0.0) {
+                let lands = projector
+                    .project(star.azimuth, star.tan_el)
+                    .is_some_and(|(x, y)| {
+                        x >= 0.0 && y >= 0.0 && x < frame.0 as f32 && y < frame.1 as f32
+                    });
+                if lands {
+                    landed += 1;
+                    assert!(
+                        visited.contains(&(star as *const Star)),
+                        "{star:?} lands on the frame at yaw {} pitch {} but its sector was not visited",
+                        view.yaw,
+                        view.pitch
+                    );
+                }
+            }
+        }
+        // Controls: stars landed, and low views visited under half the sky.
+        assert!(
+            landed > 10_000 && skipped_most > 5,
+            "{landed} {skipped_most}"
+        );
+    }
+
+    #[test]
     fn the_star_field_is_the_same_for_a_seed() {
         let collect = |seed| {
             let scene = Scene::new(seed);
-            let mut target = Target::new(1920, 1080, scene.stars.len(), (0, 0));
+            let mut target = Target::new(1920, 1080, scene.heavens.capacity(), (0, 0));
             let view = View::provisional(12.0);
             let horizon = Projector::new(&view, 960, 540).horizon;
-            target.collect_stars(&scene.stars, &view, horizon, 12.0, &NIGHT);
+            target.collect_stars(&scene.heavens.stars, &view, horizon, 12.0, &NIGHT);
             target.star_pixels.clone()
         };
         assert_eq!(collect(9), collect(9));
@@ -1558,7 +1812,7 @@ mod tests {
         for time in [0.0, 7.5, 21.0, 44.0] {
             let view = View::provisional(time);
             for (layer, spec) in STAR_LAYERS.iter().enumerate() {
-                let fast = StarView::new(&view, spec.parallax, (1920, 1080), (0, 0));
+                let fast = StarView::new(&view, spec.parallax, (1920, 1080), (0, 0), (960, 540));
                 let slow = Projector::new(&view.parallax(spec.parallax), 960, 540);
                 let mut compared = 0;
                 for star in stars.iter().filter(|s| s.layer == layer) {
@@ -1571,6 +1825,9 @@ mod tests {
                             compared += 1;
                         }
                         (None, None) => {}
+                        // The view cone passes over stars that land off the frame.
+                        (None, Some(b))
+                            if !(0.0..960.0).contains(&b.0) || !(0.0..540.0).contains(&b.1) => {}
                         (a, b) => {
                             // Only right at the 1.5-radian cut may they disagree.
                             let off = camera::wrap_angle(star.azimuth - slow.yaw).abs();
@@ -1578,8 +1835,8 @@ mod tests {
                         }
                     }
                 }
-                // Stars within 1.5 rad either side of the view, about half the sky, are compared.
-                assert!(compared > spec.count / 4, "only {compared} stars compared");
+                // Stars on the frame, about a fifth of the sky's, are compared.
+                assert!(compared > spec.count / 10, "only {compared} stars compared");
             }
         }
     }

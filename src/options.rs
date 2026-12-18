@@ -25,6 +25,8 @@ pub struct Options {
     pub exclude_effects: Vec<String>,
     /// skyfall's mood: night, dawn, gloaming, or auto by the local hour.
     pub mood: String,
+    /// skyfall's sky over this place, rather than the time zone's.
+    pub location: Option<crate::celestial::Observer>,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             include_effects: Vec::new(),
             exclude_effects: Vec::new(),
             mood: "auto".into(),
+            location: None,
         }
     }
 }
@@ -116,6 +119,15 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                     bail!("--mood expects night, dawn, gloaming or auto, got '{mood}'");
                 }
                 out.mood = mood;
+            }
+            "--location" => {
+                let text = take("--location")?;
+                let Some(observer) = crate::celestial::parse_location(&text) else {
+                    bail!(
+                        "--location expects LAT,LON in degrees, north and east positive, got '{text}'"
+                    );
+                };
+                out.location = Some(observer);
             }
             "--frames" => {
                 let value = int("--frames", take("--frames")?)?;
@@ -199,6 +211,8 @@ Frames are committed only after content invalidation and compositor readiness.
   --seed N                deterministic RNG
   --mood NAME             skyfall: night, dawn, gloaming, or auto by the
                           local hour (default auto)
+  --location LAT,LON      skyfall: the sky over this place, degrees north
+                          and east (default: the time zone's place)
   --headless              no Wayland; for tests
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)

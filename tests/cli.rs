@@ -178,6 +178,80 @@ fn an_unknown_mood_is_a_usage_error() {
 }
 
 #[test]
+fn a_bad_location_is_a_usage_error() {
+    for bad in ["91,0", "-33.9", "north,east"] {
+        let output = binary()
+            .args(["--headless", "--location", bad])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bad} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--location"),
+            "{bad}"
+        );
+    }
+}
+
+/// A headless night frame's bytes, with extra arguments and environment.
+fn night_frame(name: &str, args: &[&str], env: &[(&str, &str)]) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("skyfall-sky-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ppm = dir.join(format!("{name}.ppm"));
+    let mut command = binary();
+    command
+        .args([
+            "--headless",
+            "--effect",
+            "skyfall",
+            "--frames",
+            "90",
+            "--size",
+            "480x270",
+            "--seed",
+            "1",
+            "--mood",
+            "night",
+        ])
+        .args(args)
+        .env_remove("SKYFALL_TIME")
+        .env("SSAVER_DUMP_PPM", &ppm);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::read(&ppm).unwrap()
+}
+
+#[test]
+fn the_sky_follows_location_and_time_and_headless_keeps_its_reference() {
+    let reference = night_frame("reference", &[], &[]);
+    assert_eq!(
+        reference,
+        night_frame("again", &[], &[]),
+        "headless is reproducible"
+    );
+    // The reference is Sydney: the same place named outright draws the same sky.
+    assert_eq!(
+        reference,
+        night_frame(
+            "sydney",
+            &["--location", "-33.87,151.21"],
+            &[("SKYFALL_TIME", "2026-12-18T13:00:00Z")]
+        )
+    );
+    // Six hours on, or the other side of the world, the stars stand elsewhere.
+    let later = night_frame("later", &[], &[("SKYFALL_TIME", "2026-12-18T19:00:00Z")]);
+    let north = night_frame("north", &["--location", "51.5,-0.1"], &[]);
+    assert_ne!(reference, later, "the time is honoured");
+    assert_ne!(reference, north, "the place is honoured");
+}
+
+#[test]
 fn invalid_argument_returns_usage_error() {
     let output = binary().arg("--not-an-option").output().unwrap();
     assert_eq!(output.status.code(), Some(2));

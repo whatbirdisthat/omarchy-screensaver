@@ -259,6 +259,32 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
 - Per frame there is no per-star trigonometry: `places` precesses to unit vectors (once a day
   is plenty), and `Horizon` turns each with nine multiplications.
 
+## skyfall: the real sky (M5.7)
+
+- The stars are the catalogue's, where they stand for the observer at the instant, among
+  19,000 fainter random stars on the celestial sphere, kept more often near the galactic
+  plane. The faint stars turn with the real ones: a field fixed to the screen's world drifts
+  against the constellations at 15 degrees an hour. The faint count matches the old field's
+  density in view (about 1,500 stars in the view cone, 700 to 780 pixels); the catalogue alone
+  left about 240 star pixels a frame.
+- Live runs take the time now and the time zone's place (`--location LAT,LON` and
+  `SKYFALL_TIME` override); headless runs and tests keep a fixed reference (Sydney,
+  2026-12-18 13:00 UTC), so dumps compare across builds. A test pins Acrux and Sirius there to
+  places worked out apart from this code.
+- The sun keeps the mood's height but takes the real day's bearing: where it sets for night
+  and gloaming, where it rises for dawn (about 242 and 118 degrees in a Sydney December). The
+  rest view looks north-north-east, so the sun is now behind the eye there, and it lights the
+  land's faces toward the eye: the night land reads much brighter than before (open question).
+- Keeping 22,000 stars current costs 0.007 ms a frame: each star is worked out again once a
+  half-second, a share of them each step. Working them all out at once cost 0.19 ms every
+  thirtieth frame, 40% of it in `atan2`.
+- Drawing them: walking all 21,887 slots cost 0.14 ms a frame though only about 1,500 are near
+  the view. They are sorted into 64 compass sectors once a refresh cycle, and a frame visits
+  only the sectors its view cone reaches (a circle of radius w about the axis at pitch p spans
+  asin(sin w / cos p) of azimuth, or all of it once it takes in the pole): 2,760 stars visited,
+  0.021 ms. Tests check that neither the sectors nor the cone ever drop a star the projection
+  would put on the frame; each goes red when narrowed.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

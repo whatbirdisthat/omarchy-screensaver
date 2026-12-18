@@ -23,7 +23,7 @@ use super::{
     mood::{Mood, NIGHT},
     noise::{Perlin, Rng},
     palette::hex,
-    sky::{gradient, smoothstep},
+    sky::{Sun, gradient, smoothstep},
     vector::{Band, End, ceil, floor, line},
     world,
 };
@@ -332,8 +332,10 @@ pub struct TerrainFrame {
     /// The tangent of the widest horizontal angle off the view centre the frame shows.
     pub wedge_tan: f32,
     pub impacts: [Option<Impact>; MAX_IMPACTS],
-    /// The palette and sun.
+    /// The palette.
     pub mood: &'static Mood,
+    /// The sun: the mood's, at the real day's bearing.
+    pub sun: Sun,
     /// Ring waves on the sea from ocean impacts.
     pub rings: [Option<Ring>; MAX_RINGS],
 }
@@ -865,7 +867,7 @@ impl Terrain {
             1.0
         };
         let flat = flat_relief(frame.mood);
-        let sun_h = frame.mood.sun.azimuth.sin_cos();
+        let sun_h = frame.sun.azimuth.sin_cos();
         // The same for every vertex this frame: each wave's phase in time and at the camera,
         // in f64 and wrapped to a turn; vertices add their offsets from the camera.
         let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
@@ -916,10 +918,10 @@ impl Terrain {
                 data.heights[hr * STORE + hc] = wave + (ground - wave) * land;
             }
         }
-        let light = frame.mood.sun.light();
+        let light = frame.sun.light();
         let last_level = l + 1 == LEVELS;
         let morph_range = (0.72 * data.half as f32, 0.9 * data.half as f32);
-        let sun_tan = (frame.mood.sun.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
+        let sun_tan = (frame.sun.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
         let inv_2s = 1.0 / (2.0 * s);
         let c = std::f32::consts::FRAC_1_SQRT_2;
         let (camera_col, camera_row) = data.camera;
@@ -1861,6 +1863,7 @@ mod tests {
             wedge_tan: 960.0 / 1371.0,
             impacts: [None; MAX_IMPACTS],
             mood: &NIGHT,
+            sun: NIGHT.sun,
             rings: [None; MAX_RINGS],
         }
     }

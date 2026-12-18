@@ -179,10 +179,18 @@ fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running
         &mut rng,
     )?;
     Ok(match pick {
-        Pick::Scene => Running::Scene(Box::new(Scene::with_mood(
-            options.seed.unwrap_or(rng.state()[0]),
-            crate::skyfall::mood::by_name(&options.mood)?,
-        ))),
+        Pick::Scene => {
+            let mut scene = Scene::with_mood(
+                options.seed.unwrap_or(rng.state()[0]),
+                crate::skyfall::mood::by_name(&options.mood)?,
+            );
+            if let Some((observer, start)) =
+                crate::skyfall::heavens::sky_for(options.location, options.headless)
+            {
+                scene.set_sky(observer, start);
+            }
+            Running::Scene(Box::new(scene))
+        }
         Pick::Text(name, command) => Running::Text(Box::new(build_effect(
             input, options, cols, rows, rng, name, *command,
         )?)),
