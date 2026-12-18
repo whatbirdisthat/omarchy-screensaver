@@ -1,3 +1,4 @@
+pub mod celestial;
 pub mod engine;
 pub mod launch;
 pub mod options;
