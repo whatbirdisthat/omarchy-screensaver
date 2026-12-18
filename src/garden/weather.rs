@@ -644,11 +644,11 @@ pub struct Reading {
     pub fog: f32,
 }
 
-/// Fog from the dew-point spread (degrees) and the humidity (percent): none at a 2 degree
-/// spread or below 92 %, thick when saturated.
+/// Fog from the dew-point spread (degrees) and the humidity (percent): none at a 3 degree
+/// spread or below 80 %, mist at about 1.5 degrees, thick when saturated.
 fn fog_from(spread: f32, humidity: f32) -> f32 {
-    let near = ((2.0 - spread) / 2.0).clamp(0.0, 1.0);
-    let damp = ((humidity - 92.0) / 7.0).clamp(0.0, 1.0);
+    let near = ((3.0 - spread) / 2.7).clamp(0.0, 1.0);
+    let damp = ((humidity - 80.0) / 18.0).clamp(0.0, 1.0);
     near * damp
 }
 
@@ -1218,9 +1218,13 @@ mod tests {
     #[test]
     fn fog_comes_with_air_at_its_dew_point() {
         assert_eq!(fog_from(5.0, 99.0), 0.0);
-        assert_eq!(fog_from(0.0, 85.0), 0.0);
+        assert_eq!(fog_from(0.0, 78.0), 0.0);
         assert_eq!(fog_from(0.0, 100.0), 1.0);
-        assert!((0.0..1.0).contains(&fog_from(1.0, 97.0)));
+        // Mist at a 1.5 degree spread (about 90 %), thick fog at 0.3 degrees and 98 %.
+        let mist = fog_from(1.5, 90.0);
+        assert!((0.2..0.45).contains(&mist), "mist {mist}");
+        let thick = fog_from(0.3, 98.0);
+        assert!(thick > 0.9, "thick fog {thick}");
     }
 
     #[test]
