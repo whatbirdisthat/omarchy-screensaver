@@ -21,6 +21,7 @@ pub mod splash;
 pub mod surf;
 pub mod terrain;
 pub mod vector;
+pub mod world;
 
 use std::{
     sync::{
@@ -257,12 +258,9 @@ impl Scene {
                 y: 0.0,
                 z: z + c * half,
             };
-            self.shower.splash.bow_spray(
-                bow,
-                [s as f32, c as f32],
-                strength,
-                terrain::SPEED as f32,
-            );
+            self.shower
+                .splash
+                .bow_spray(bow, [s as f32, c as f32], strength, world::SPEED as f32);
         }
         self.gaze.step(self.time, dt);
         let stepping = Instant::now();
@@ -1614,11 +1612,16 @@ mod tests {
         let (mut arrived, mut ended, mut origin) = (None::<f64>, None::<f64>, None);
         let mut roll_peak = (0.0f32, 0.0f64);
         let mut rest_off = None;
+        let (mut to_shore, mut then) = (None::<f64>, None);
         for tick in 0..(110 * 120) {
             scene.step(dt);
             let now = scene.time;
             if let Some(watch) = scene.shower.watch {
                 origin = Some(watch.origin);
+                then = then.or(watch.then);
+                if watch.toward.is_some() {
+                    to_shore.get_or_insert(now);
+                }
                 if let Some(a) = watch.arrived {
                     arrived.get_or_insert(a);
                 }
@@ -1630,7 +1633,7 @@ mod tests {
                 roll_peak = (scene.ship.roll.abs(), now);
             }
             if ended.is_some_and(|e| (now - e - 15.0).abs() < dt / 2.0) {
-                rest_off = Some((scene.gaze.yaw - ship::REST_YAW).abs());
+                rest_off = Some(camera::wrap_angle(scene.gaze.yaw - ship::rest_yaw(now)).abs());
             }
             // While the crest is still well out, the eye holds the strike's bearing (the
             // crest crosses the line to the ship there) and pitches down to the crest.
@@ -1656,7 +1659,7 @@ mod tests {
             tracked += usize::from(yaw_off < 0.1 && pitch_off < 0.08);
         }
         eprintln!(
-            "WATCH tracked {tracked}/{checked}, worst yaw {:.1} pitch {:.1} deg; arrived {arrived:?}, roll peak {:.2} deg at {:.1}, ended {ended:?}, rest off {rest_off:?}",
+            "WATCH shore {then:?} looked at from {to_shore:?}; tracked {tracked}/{checked}, worst yaw {:.1} pitch {:.1} deg; arrived {arrived:?}, roll peak {:.2} deg at {:.1}, ended {ended:?}, rest off {rest_off:?}",
             worst.0.to_degrees(),
             worst.1.to_degrees(),
             roll_peak.0.to_degrees(),
@@ -1674,6 +1677,13 @@ mod tests {
         assert!(
             ended > arrived && ended - strike <= 80.5,
             "{arrived} {ended}"
+        );
+        // In the cove, once the ship has answered, it goes on to the shore where the ring's
+        // waves are breaking.
+        assert!(then.is_some(), "no shore beyond the ship");
+        assert!(
+            to_shore.is_some_and(|t| t > arrived && t < ended),
+            "shore watched from {to_shore:?}, arrived {arrived}, ended {ended}"
         );
         // Then it looks away, back to rest.
         assert!(rest_off.is_some_and(|off| off < 0.3), "{rest_off:?}");
@@ -2007,13 +2017,14 @@ mod tests {
     }
 
     #[test]
-    fn a_coast_strikes_rings_break_on_the_shore_while_the_eye_watches() {
-        // A coast strike to port, its ring watched to the shore, where it breaks.
+    fn a_cove_strikes_ring_breaks_on_cliff_and_beach_while_the_eye_watches() {
+        // A coast strike in the cove's north-east, between the north cliffs and the east
+        // beaches: its ring, watched to the shore, breaks on both.
         let mut scene = Scene::with_mood(1, &mood::NIGHT);
         scene.set_threads(1);
         let strike = 12.0;
-        // Rest is 50 degrees to port of the course; the strike lands about 80 to port.
-        scene.inject(Kind::Coast, Some((-30f32.to_radians(), 1.0)), strike);
+        let rest = ship::rest_azimuth(strike - meteors::APPROACH);
+        scene.inject(Kind::Coast, Some((50f32.to_radians() - rest, 1.0)), strike);
         let dt = 1.0 / 120.0;
         let (mut toward, mut arrived, mut ended, mut first_break) = (None, None, None, None);
         for _ in 0..(180 * 120) {
@@ -2031,23 +2042,32 @@ mod tests {
                 first_break = Some(now);
             }
         }
+        let surf = &scene.shower.surf;
         eprintln!(
-            "COAST toward {toward:?} arrived {arrived:?} first break {first_break:?} ended {ended:?} breaks {}",
-            scene.shower.surf.breaks
+            "COAST toward {toward:?} arrived {arrived:?} first break {first_break:?} ended {ended:?} breaks {} (cliff {}, beach {})",
+            surf.breaks, surf.cliff_breaks, surf.beach_breaks
         );
-        // Each of the strike's two rings breaks once at each place along the shore, at most.
-        let breaks = scene.shower.surf.breaks;
-        assert!((1..=128).contains(&breaks), "{breaks} breaks");
+        // Each of the strike's two rings breaks once at each place along the shore, at most;
+        // on the cliffs and on the beaches both.
+        assert!((1..=128).contains(&surf.breaks), "{} breaks", surf.breaks);
+        assert!(
+            surf.cliff_breaks >= 1 && surf.beach_breaks >= 1,
+            "cliff {} beach {}",
+            surf.cliff_breaks,
+            surf.beach_breaks
+        );
         let shore = toward.expect("the watch looked to the shore");
         let (x, z) = terrain::ship_position(strike);
         let off = (shore.x - x).hypot(shore.z - z);
-        assert!((800.0..6000.0).contains(&off), "shore {off} m off");
+        assert!((600.0..1600.0).contains(&off), "shore {off} m off");
         let (arrived, broke, ended) = (
             arrived.expect("the crest reached the shore"),
             first_break.expect("the ring broke on the shore"),
             ended.expect("the watch ended"),
         );
-        // The ring breaks as the crest arrives, and the eye lingers on it, within the cap.
+        // In the cove the ring reaches the shore within a minute, breaks as the crest arrives,
+        // and the eye lingers on it, within the cap.
+        assert!(broke - strike < 60.0, "broke {broke}");
         assert!(
             (broke - arrived).abs() < 10.0,
             "broke {broke} arrived {arrived}"
@@ -2111,12 +2131,13 @@ mod tests {
 
     #[test]
     fn an_ocean_strikes_ring_waves_show_on_the_sea() {
-        // The same gloaming frame ten seconds after a strike 600 m out, rings drawn and not
+        // The same gloaming frame ten seconds after a strike 400 m out towards the cliffs,
+        // rings drawn and not
         // (the ship rides them either way): pixels in the sea must change, and by enough to see.
         let (width, height) = (960usize, 540usize);
         let mut scene = Scene::with_mood(1, &mood::GLOAMING);
         scene.set_threads(2);
-        scene.inject(Kind::Ocean, Some((75f32.to_radians(), 600.0)), 12.0);
+        scene.inject(Kind::Ocean, Some((0f32.to_radians(), 400.0)), 12.0);
         for _ in 0..(22 * 120) {
             scene.step(1.0 / 120.0);
         }
@@ -2147,9 +2168,49 @@ mod tests {
     }
 
     /// How much of the frame, and by how many levels of 255 at most, a ring must change: set
-    /// between the 0.9% that crest lines over unfilled sea changed and the 2.2% that shaded
-    /// ring faces change.
+    /// between the 1.1% that crest lines over unfilled sea change and the 2.2% that shaded
+    /// ring faces change (measured in the cove, M5.6).
     const RING_SHOWS: (f32, u8) = (0.015, 40);
+
+    /// `cargo test --release --lib open_sea_share_probe -- --ignored --nocapture`: over four
+    /// seeds of 15 minutes each with the shower running, the share of time the view's centre
+    /// looks out on open sea (no land within 20 km along it), and the share in which the
+    /// whole frame does (no land along any of seven bearings across the field of view).
+    #[test]
+    #[ignore]
+    fn open_sea_share_probe() {
+        let half_fov = (960.0f32 / 1371.0).atan();
+        let sees_land = |scene: &Scene, azimuth: f32| {
+            let (x, z) = terrain::ship_position(scene.time);
+            let (s, c) = azimuth.sin_cos();
+            (2..=200).any(|k| {
+                let d = f64::from(k) * 100.0;
+                let (px, pz) = (x + f64::from(s) * d, z + f64::from(c) * d);
+                scene.terrain.ground_at(px, pz)[1] >= 0.5
+            })
+        };
+        let (mut centre, mut whole, mut samples) = (0usize, 0usize, 0usize);
+        for seed in 1..=4u64 {
+            let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+            for tick in 0..(15 * 60 * 30) {
+                scene.step(1.0 / 30.0);
+                if tick % 15 != 0 {
+                    continue;
+                }
+                let yaw = scene.view().yaw;
+                samples += 1;
+                centre += usize::from(!sees_land(&scene, yaw));
+                whole += usize::from(
+                    (0..7).all(|i| !sees_land(&scene, yaw + half_fov * (i as f32 / 3.0 - 1.0))),
+                );
+            }
+        }
+        eprintln!(
+            "OPEN SEA: centre {:.1}% of the time, whole frame {:.1}% ({samples} samples)",
+            100.0 * centre as f64 / samples as f64,
+            100.0 * whole as f64 / samples as f64
+        );
+    }
 
     #[test]
     fn render_rejects_a_short_canvas() {

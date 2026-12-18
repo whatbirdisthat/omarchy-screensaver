@@ -1,12 +1,13 @@
 //! The ship the eye rides on, and where the eye looks. The hull rides the same swell the sea
 //! grid draws: the sea's height under bow, stern, port and starboard drives a damped response
 //! in roll, pitch and heave, slow and smooth as a big ship's. The gaze rests on the horizon
-//! towards the coast, wanders a little, and turns, eased, to anything it is asked to follow.
+//! towards the land round the cove, holding its bearing as the ship turns, wanders a little,
+//! and turns, eased, to anything it is asked to follow.
 
 use super::{
     camera::View,
     meteors::{self, Ring},
-    terrain,
+    terrain, world,
 };
 
 /// Hull length and beam, in metres: where the swell is sampled.
@@ -38,6 +39,10 @@ const BOW_SHARE: f32 = 0.5;
 /// `JOLT_PITCH` radians and `JOLT_HEAVE` metres at a slam of strength 1.
 pub const SLAM_LIFT: f32 = 3.0;
 pub const SLAM_SPEED: f32 = 3.0;
+/// A slam needs a ring wave at least this high (m) under the bow while it was clear: rounding
+/// the cove the ship sometimes heads into the swell, which lifts the bow as high as a ring
+/// does, and a ship pitching in a swell does not slam.
+const SLAM_RING: f32 = 0.5;
 const SLAM_KEEP: f32 = 0.3;
 const JOLT_HZ: f32 = 8.0;
 const JOLT_LIFE: f32 = 0.28;
@@ -45,8 +50,6 @@ const JOLT_PITCH: f32 = 0.004;
 const JOLT_HEAVE: f32 = 0.12;
 /// The head keeps itself partly level against the hull's roll.
 const ROLL_SEEN: f32 = 0.7;
-/// The gaze at rest: this far to port of the course, towards the coast, level.
-pub const REST_YAW: f32 = -50.0 * std::f32::consts::PI / 180.0;
 /// The gaze wanders this far either side of rest, over these periods in seconds.
 const WANDER: (f32, f32) = (0.12, 0.025);
 const WANDER_PERIODS: (f64, f64) = (47.0, 31.0);
@@ -88,6 +91,8 @@ pub struct Ship {
     /// whether it has lifted clear since it was last in.
     pub clearance: f32,
     lifted: bool,
+    /// The highest ring wave under the bow since it lifted clear.
+    ring_seen: f32,
     /// Slams so far, and the last one's time and strength.
     pub slams: u32,
     pub slam: Option<(f64, f32)>,
@@ -118,14 +123,17 @@ impl Ship {
         let (x, z) = terrain::ship_position(time);
         let (s, c) = terrain::ship_heading(time).sin_cos();
         // The sea's height `along` metres ahead and `across` to starboard of the hull's centre.
+        let ring = |along: f64, across: f64| {
+            let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
+            rings
+                .iter()
+                .flatten()
+                .map(|ring| meteors::ring_height(ring, px, pz, time))
+                .sum::<f32>()
+        };
         let sea = |along: f64, across: f64| {
             let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
-            terrain::sea_height(px, pz, time)
-                + rings
-                    .iter()
-                    .flatten()
-                    .map(|ring| meteors::ring_height(ring, px, pz, time))
-                    .sum::<f32>()
+            terrain::sea_height(px, pz, time) + ring(along, across)
         };
         let (bow, stern) = (sea(LENGTH / 2.0, 0.0), sea(-LENGTH / 2.0, 0.0));
         let (port, starboard) = (sea(0.0, -BEAM / 2.0), sea(0.0, BEAM / 2.0));
@@ -144,10 +152,17 @@ impl Ship {
         let speed = (clearance - self.clearance) / dt.max(1e-6);
         self.clearance = clearance;
         if clearance > SLAM_LIFT {
+            if !self.lifted {
+                self.ring_seen = 0.0;
+            }
             self.lifted = true;
-        } else if clearance < 0.0 && self.lifted {
+        }
+        if self.lifted {
+            self.ring_seen = self.ring_seen.max(ring(LENGTH / 2.0, 0.0).abs());
+        }
+        if clearance < 0.0 && self.lifted {
             self.lifted = false;
-            if -speed > SLAM_SPEED {
+            if -speed > SLAM_SPEED && self.ring_seen >= SLAM_RING {
                 let strength = (-speed / SLAM_SPEED - 1.0).clamp(0.2, 2.0);
                 self.pitch_rate *= SLAM_KEEP;
                 self.slams += 1;
@@ -181,7 +196,7 @@ pub struct Gaze {
 impl Default for Gaze {
     fn default() -> Self {
         Self {
-            yaw: REST_YAW,
+            yaw: rest_yaw(0.0),
             pitch: 0.0,
             yaw_rate: 0.0,
             pitch_rate: 0.0,
@@ -218,8 +233,9 @@ impl Gaze {
                 let wander = |period: f64, phase: f64| {
                     ((time / period + phase) * std::f64::consts::TAU).sin() as f32
                 };
+                let rest = rest_yaw(time) + WANDER.0 * wander(WANDER_PERIODS.0, 0.0);
                 (
-                    REST_YAW + WANDER.0 * wander(WANDER_PERIODS.0, 0.0),
+                    wrap(rest - self.yaw) + self.yaw,
                     WANDER.1 * wander(WANDER_PERIODS.1, 0.3),
                 )
             }
@@ -244,9 +260,14 @@ impl Gaze {
     }
 }
 
-/// Where the eye rests at `time`, as a world azimuth: to port of the course, at the coast.
+/// Where the eye rests at `time`, as a world azimuth: towards the land (world.rs).
 pub fn rest_azimuth(time: f64) -> f32 {
-    wrap(terrain::ship_heading(time) as f32 + REST_YAW)
+    world::rest_azimuth(time)
+}
+
+/// The gaze at rest at `time`, relative to the ship's heading: the rest bearing, level.
+pub fn rest_yaw(time: f64) -> f32 {
+    wrap(world::rest_azimuth(time) - terrain::ship_heading(time) as f32)
 }
 
 /// An angle wrapped into [-π, π).
@@ -309,8 +330,10 @@ mod tests {
             "roll {}",
             degrees(most[0])
         );
+        // Rounding the cove the ship heads every way: into the swell it pitches more than it
+        // rolls, still gently.
         assert!(
-            degrees(most[1]) < degrees(most[0]) && degrees(most[1]) > 0.1,
+            (0.1..=3.0).contains(&degrees(most[1])),
             "pitch {}",
             degrees(most[1])
         );
@@ -320,7 +343,8 @@ mod tests {
             degrees(fastest[0]) < 0.05 && degrees(fastest[1]) < 0.05,
             "{fastest:?}"
         );
-        assert!(fastest[2] < 0.01, "{fastest:?}");
+        // Heave under 1.5 m/s (heading into the swell it reaches about 1.2).
+        assert!(fastest[2] < 0.0125, "{fastest:?}");
     }
 
     #[test]
@@ -408,28 +432,43 @@ mod tests {
             );
             (ship.slams, low, high, ship.slam)
         };
-        let calm = ride(&[], 600.0);
+        // A whole round of the cove: the ship heads every way across the swell.
+        let calm = ride(&[], 1900.0);
         eprintln!("SLAM calm: {calm:?}");
-        assert_eq!(calm.0, 0, "the swell alone slammed: {calm:?}");
-        for (distance, off) in [(300.0f64, 0.0f32), (350.0, 10.0), (450.0, -10.0)] {
-            let bearing = terrain::ship_heading(30.0) as f32 + off.to_radians();
-            let (x, z) = terrain::ship_position(30.0);
-            let at = (
-                x + distance * f64::from(bearing.sin()),
-                z + distance * f64::from(bearing.cos()),
-            );
-            let ring = |time: f64, share: f32| {
-                Some(Ring {
-                    x: at.0,
-                    z: at.1,
-                    time,
-                    amplitude: meteors::RING_PEAK * share,
-                })
-            };
-            let struck = ride(&[ring(30.0, 1.0), ring(31.8, 0.6)], 110.0);
-            eprintln!("SLAM strike {distance} m {off} deg: {struck:?}");
-            assert!(struck.0 >= 1, "{distance} m: no slam {struck:?}");
+        let mut struck = Vec::new();
+        for at_time in [30.0f64, 700.0, 1300.0] {
+            for (distance, off) in [(300.0f64, 0.0f32), (350.0, 10.0), (450.0, -10.0)] {
+                let bearing = terrain::ship_heading(at_time) as f32 + off.to_radians();
+                let (x, z) = terrain::ship_position(at_time);
+                let at = (
+                    x + distance * f64::from(bearing.sin()),
+                    z + distance * f64::from(bearing.cos()),
+                );
+                let ring = |time: f64, share: f32| {
+                    Some(Ring {
+                        x: at.0,
+                        z: at.1,
+                        time,
+                        amplitude: meteors::RING_PEAK * share,
+                    })
+                };
+                let result = ride(
+                    &[ring(at_time, 1.0), ring(at_time + 1.8, 0.6)],
+                    at_time + 80.0,
+                );
+                eprintln!("SLAM strike at {at_time} s, {distance} m {off} deg: {result:?}");
+                struck.push((at_time, distance, result));
+            }
         }
+        assert_eq!(calm.0, 0, "the swell alone slammed: {calm:?}");
+        // Whether a ring lifts the bow clear depends on where the swell has it when the ring
+        // arrives: most close strikes ahead slam, not every one (measured: 6 of 9).
+        let slammed = struck.iter().filter(|(_, _, r)| r.0 >= 1).count();
+        assert!(
+            slammed >= 5,
+            "{slammed} of {} strikes slammed",
+            struck.len()
+        );
     }
 
     #[test]
@@ -500,9 +539,10 @@ mod tests {
         let mut time = 0.0;
         run(&mut gaze, &mut time, 30.0);
         assert!(
-            (gaze.yaw - REST_YAW).abs() < WANDER.0 + 0.02,
-            "{}",
-            gaze.yaw
+            wrap(gaze.yaw - rest_yaw(time)).abs() < WANDER.0 + 0.02,
+            "{} against {}",
+            gaze.yaw,
+            rest_yaw(time)
         );
         // Asked to look at a point high to starboard, it gets there, never faster than about
         // 13 degrees a second, and comes back after.
@@ -521,9 +561,10 @@ mod tests {
         let back = run(&mut gaze, &mut time, 20.0);
         assert!(back.to_degrees() < 13.1, "{} deg/s", back.to_degrees());
         assert!(
-            (gaze.yaw - REST_YAW).abs() < WANDER.0 + 0.05,
-            "{}",
-            gaze.yaw
+            wrap(gaze.yaw - rest_yaw(time)).abs() < WANDER.0 + 0.05,
+            "{} against {}",
+            gaze.yaw,
+            rest_yaw(time)
         );
     }
 }

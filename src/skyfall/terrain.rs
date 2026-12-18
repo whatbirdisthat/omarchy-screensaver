@@ -1,9 +1,10 @@
-//! The ground, seen from a ship's bridge: the sea all round, and a coast to starboard with
-//! foothills, mountains and prairie behind them. Faces are filled darkly at half resolution,
-//! lit by the sun, and a bottle green wireframe is drawn over them at full resolution.
+//! The ground, seen from a ship's bridge: the cove's sea, and the land wrapped round it
+//! (world.rs) with cliffs and beaches, foothills, mountains and prairie behind. Faces are
+//! filled darkly at half resolution, lit by the sun, and a bottle green wireframe is drawn
+//! over them at full resolution.
 //!
-//! Everything is world-fixed: the ship sails along the coast and the land slides past with
-//! true parallax. The grid is a geometry clipmap, `LEVELS` nested squares centred on the
+//! Everything is world-fixed: the ship rounds the cove and the land moves with true
+//! parallax. The grid is a geometry clipmap, `LEVELS` nested squares centred on the
 //! ship, each with twice the spacing of the one inside it. It is turned 45 degrees from the
 //! view's resting direction, so neither family of lines converges on screen. Each level keeps
 //! its ground in a toroidal store, made once as squares come into range. Near each level's
@@ -11,9 +12,11 @@
 //! seams or popping. Each frame works out only the part of each level inside the view wedge.
 
 use std::{
-    f64::consts::{FRAC_1_SQRT_2, PI, TAU},
+    f64::consts::{FRAC_1_SQRT_2, TAU},
     sync::RwLock,
 };
+
+pub use super::world::{ship_heading, ship_position};
 
 use super::{
     meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height, ring_slope},
@@ -22,12 +25,11 @@ use super::{
     palette::hex,
     sky::{gradient, smoothstep},
     vector::{Band, End, ceil, floor, line},
+    world,
 };
 
-/// Eye height over the sea on the ship's bridge, in metres, and the ship's speed in metres a
-/// second.
+/// Eye height over the sea on the ship's bridge, in metres.
 pub const CAMERA_HEIGHT: f32 = 30.0;
-pub const SPEED: f64 = 10.0;
 pub const LEVELS: usize = 6;
 /// How many cells each level reaches either way from its centre. The sea levels near the
 /// ship are small, since a low eye sees their far cells as slivers; level 3, at 64 metres,
@@ -45,16 +47,13 @@ const EMPTY_Y: (f32, f32) = (f32::MAX, f32::MIN);
 const WEDGE_MARGIN: f64 = 0.05;
 const INDEX_MARGIN: i64 = 2;
 
-/// The ship's course as a world azimuth: the view rests 50 degrees to port of it, towards the
-/// coast. The ranges then stand left of the low sun, so their sun-facing flanks turn partly
-/// towards the ship, and the sun sets over open sea.
-const HEADING: f64 = 50.0 * PI / 180.0;
-/// Which side the coast lies: -1 to port, 1 to starboard.
-const COAST_SIDE: f64 = -1.0;
-/// How far off the course line the coast lies, before it meanders.
-const COAST_OFFSET: f64 = 2400.0;
-/// The ship follows this share of the coast's meander: gentle course corrections.
-const SHIP_FOLLOWS: f64 = 0.45;
+/// The shore wanders this far (m) either way of the cove's outline, by noise.
+const SHORE_WANDER: f32 = 100.0;
+/// A beach climbs this steeply from the water (m per m), to at most this high (m).
+const BEACH_SLOPE: f32 = 0.03;
+const BEACH_TOP: f32 = 8.0;
+/// How far (m) behind a beach the hills begin.
+const BEACH_WIDTH: f32 = 200.0;
 /// Zone edges, in metres inland from the shore.
 const FOOTHILLS_IN: (f32, f32) = (0.0, 700.0);
 const FOOTHILLS_OUT: (f32, f32) = (2500.0, 3500.0);
@@ -107,31 +106,6 @@ pub fn shock_lift(impact: &Impact, time: f64, x: f64, z: f64) -> f32 {
         return 0.0;
     }
     (-off * off).exp() * (1.0 - age / SHOCK_LIFE)
-}
-
-/// The coast's slow meander, in metres to starboard, at `u` metres along the course.
-fn meander(u: f64) -> f64 {
-    450.0 * (u * TAU / 23_000.0 + 1.3).sin() + 250.0 * (u * TAU / 9_100.0 + 0.4).sin()
-}
-
-/// A world point as metres along the course and to starboard of its line.
-fn course_frame(x: f64, z: f64) -> (f64, f64) {
-    let (s, c) = HEADING.sin_cos();
-    (x * s + z * c, x * c - z * s)
-}
-
-/// Where the ship is at `time`, in world metres (x, z).
-pub fn ship_position(time: f64) -> (f64, f64) {
-    let u = SPEED * time;
-    let v = COAST_SIDE * SHIP_FOLLOWS * meander(u);
-    let (s, c) = HEADING.sin_cos();
-    (u * s + v * c, u * c - v * s)
-}
-
-/// The ship's heading at `time`: the course, turned by its gentle corrections.
-pub fn ship_heading(time: f64) -> f64 {
-    let (a, b) = (ship_position(time - 0.5), ship_position(time + 0.5));
-    (b.0 - a.0).atan2(b.1 - a.1)
 }
 
 /// The swell's height in metres at a world point and time: the waves the sea grid draws, in
@@ -564,16 +538,28 @@ impl Terrain {
                 (z / scale).rem_euclid(256.0) as f32,
             )
         };
-        let (u, v) = course_frame(x, z);
         let (cx, cz) = at(300.0);
         let shore = self.shore.fbm2(cx, cz, 3, 2.0, 0.5);
-        let inland = (COAST_SIDE * v - COAST_OFFSET - meander(u)) as f32 + 160.0 * shore;
-        let land = smoothstep(-40.0, 60.0, inland);
+        let (inland, coast) = world::inland(x, z);
+        let inland = inland as f32 + SHORE_WANDER * shore;
+        let cliff = coast.cliff;
+        // A cliff meets the water sharply; a beach shades into it.
+        let land = smoothstep(-40.0 + 30.0 * cliff, 60.0 - 45.0 * cliff, inland);
         if land <= 0.0 {
             return [0.0, 0.0];
         }
-        let mut height = (3.0 + 9.0 * shore).max(0.5);
-        let foothills = smoothstep(FOOTHILLS_IN.0, FOOTHILLS_IN.1, inland)
+        // Sand eases up from the water's edge; a cliff stands straight out of it.
+        let beach = (0.5 + BEACH_SLOPE * inland.max(0.0)).min(BEACH_TOP);
+        // The cliff top is the edge of a headland plateau, which falls away into the foothills.
+        let face = coast.cliff_height
+            * smoothstep(-8.0, 30.0, inland)
+            * (1.0 - smoothstep(800.0, 2200.0, inland))
+            * (0.85 + 0.3 * shore);
+        let mut height = (beach * (1.0 - cliff) + face).max(0.5);
+        let relief = coast.relief;
+        // Behind a beach the hills start a little way back, over the sand and the dunes.
+        let back = BEACH_WIDTH * (1.0 - cliff);
+        let foothills = smoothstep(FOOTHILLS_IN.0 + back, FOOTHILLS_IN.1 + back, inland)
             * (1.0 - smoothstep(FOOTHILLS_OUT.0, FOOTHILLS_OUT.1, inland));
         let mountains = smoothstep(MOUNTAINS_IN.0, MOUNTAINS_IN.1, inland)
             * (1.0 - smoothstep(MOUNTAINS_OUT.0, MOUNTAINS_OUT.1, inland));
@@ -581,8 +567,8 @@ impl Terrain {
         if foothills > 0.0 || prairie > 0.0 {
             let (px, pz) = at(1500.0);
             let rolling = self.rolling.fbm2(px + 91.0, pz - 37.0, 3, 2.0, 0.5);
-            height +=
-                foothills * FOOTHILL * (0.5 + rolling).max(0.0) + prairie * (25.0 + 20.0 * rolling);
+            height += foothills * FOOTHILL * (0.5 + 0.5 * relief) * (0.5 + rolling).max(0.0)
+                + prairie * (25.0 + 20.0 * rolling);
         }
         if mountains > 0.0 {
             let (rx, rz) = at(700.0);
@@ -590,7 +576,7 @@ impl Terrain {
             let ridge = self.ridges.ridged2(rx, rz, 5, 2.0, 0.5);
             // Massifs with passes between, so the prairie shows through the gaps.
             let ranges = smoothstep(-0.15, 0.3, self.rolling.fbm2(mx, mz, 2, 2.0, 0.5));
-            height += mountains * PEAK * ridge.powf(1.3) * ranges;
+            height += mountains * PEAK * relief * ridge.powf(1.3) * ranges;
         }
         [height, land]
     }
@@ -1592,48 +1578,61 @@ mod tests {
     }
 
     #[test]
-    fn the_sea_lies_round_the_ship_and_mountains_and_prairie_rise_inland() {
+    fn the_cove_has_cliffs_north_beaches_east_open_sea_south_and_mountains_behind() {
         let terrain = Terrain::new(3);
-        let (s, c) = HEADING.sin_cos();
-        // A world point `along` metres down the course from the ship and `across` towards the
-        // coast.
-        let at = |time: f64, along: f64, across: f64| {
+        // From the ship at `time`, the ground `distance` metres out on world bearing `degrees`.
+        let at = |time: f64, degrees: f64, distance: f64| {
             let (x, z) = ship_position(time);
-            let across = across * COAST_SIDE;
-            terrain.ground(x + along * s + across * c, z + along * c - across * s)
+            let (s, c) = degrees.to_radians().sin_cos();
+            terrain.ground(x + distance * s, z + distance * c)
         };
-        let mut nearest_shore = f64::MAX;
-        let mut farthest_shore: f64 = 0.0;
-        let (mut peak, mut prairie_max): (f32, f32) = (0.0, 0.0);
-        for step in 0..60 {
-            let time = step as f64 * 97.0;
-            // The side away from the coast and dead ahead are open sea.
-            assert_eq!(at(time, 0.0, -1500.0)[1], 0.0);
-            assert_eq!(at(time, 1500.0, 0.0)[1], 0.0);
-            let shore = (0..400)
+        let shore_along = |time: f64, degrees: f64| {
+            (0..1000)
                 .map(|n| n as f64 * 10.0)
-                .find(|&across| at(time, 0.0, across)[1] >= 0.5)
-                .expect("no shore within 4 km");
-            nearest_shore = nearest_shore.min(shore);
-            farthest_shore = farthest_shore.max(shore);
-            for n in 0..60 {
+                .find(|&d| at(time, degrees, d)[1] >= 0.5)
+        };
+        let mut nearest = f64::MAX;
+        let (mut peak, mut prairie_max): (f32, f32) = (0.0, 0.0);
+        let (mut cliff_low, mut beach_high): (f32, f32) = (f32::MAX, 0.0);
+        for step in 0..40 {
+            let time = step as f64 * 97.0;
+            // Out to sea, south and west, nothing for 15 km.
+            for degrees in [160.0, 200.0, 240.0, 280.0] {
+                assert!(
+                    (0..150).all(|n| at(time, degrees, n as f64 * 100.0)[1] == 0.0),
+                    "land at {degrees} degrees"
+                );
+            }
+            // Round the land arc, the shore is never under 600 m off.
+            for d in 0..=38 {
+                let degrees = 300.0 + 5.0 * d as f64;
+                let shore = shore_along(time, degrees).expect("no shore on the land arc");
+                nearest = nearest.min(shore);
+            }
+            // North: a sea cliff, then mountains; east: a beach.
+            let north = shore_along(time, 0.0).unwrap();
+            cliff_low = cliff_low.min(at(time, 0.0, north + 50.0)[0]);
+            let east = shore_along(time, 95.0).unwrap();
+            beach_high = beach_high.max(at(time, 95.0, east + 50.0)[0]);
+            for n in 0..80 {
                 let inland = n as f64 * 100.0;
-                let h = at(time, 0.0, shore + inland)[0];
-                if (1500.0..4500.0).contains(&inland) {
-                    peak = peak.max(h);
-                }
-                if inland >= 5600.0 {
-                    prairie_max = prairie_max.max(h);
+                for degrees in [340.0, 0.0, 20.0] {
+                    let h = at(time, degrees, north + inland)[0];
+                    if (1500.0..4500.0).contains(&inland) {
+                        peak = peak.max(h);
+                    }
+                    if inland >= 5600.0 {
+                        prairie_max = prairie_max.max(h);
+                    }
                 }
             }
         }
+        assert!(nearest >= 600.0, "the shore came within {nearest} m");
+        assert!(cliff_low > 90.0, "north cliff top only {cliff_low} m");
+        assert!(beach_high < 8.0, "east beach {beach_high} m high 50 m in");
+        assert!((600.0..=1200.0).contains(&peak), "tallest peak {peak} m");
         assert!(
-            nearest_shore >= 1700.0 && farthest_shore <= 3100.0,
-            "shore {nearest_shore}..{farthest_shore} m off"
-        );
-        assert!((600.0..=1000.0).contains(&peak), "tallest peak {peak} m");
-        assert!(
-            prairie_max > 10.0 && prairie_max < 80.0,
+            prairie_max > 10.0 && prairie_max < 120.0,
             "prairie {prairie_max} m"
         );
     }

@@ -188,6 +188,32 @@ and resolve leaf addresses through `addr2line -i` to see inlined lines (`upstrea
 - `SKYFALL_PROFILE_CSV=file` writes every profiled frame, for finding what the slow frames
   spend (`upstream/spikes.py`).
 
+## skyfall: the cove (M5.6)
+
+The world has a compass (x east, z north; azimuths clockwise from north) and a cove
+(`world.rs`): land from a north-west headland round through north to a south-east one,
+defined by bearing from the cove's centre (the shore's distance, cliff height, how much cliff,
+how high the land behind rises), with headlands tapering out to sea. The ship rounds an
+ellipse at 2 knots, 850-1430 m from the nearest shore (tuned with a Python mirror of the
+geometry, `upstream/cove.py`, before the Rust test), and the eye rests on a world bearing
+between north and east-north-east. Facing open sea fell from 24% of the time to 2.7%
+(`open_sea_share_probe`).
+
+- Rounding the cove the ship heads every way across the swell. Heading into it, the bow
+  lifts as high as a ring wave lifts it (calm 4.1 m clear and 4.1 m/s back in, against
+  strikes from 3.9 m), so the thresholds no longer separated the two populations. A slam
+  now also needs a ring wave under the bow; the swell alone can never slam.
+- A test injecting at a place passed while the injection silently failed (a hook-placed strike
+  had one try, and its path hit the land): four placements gave identical numbers. Identical
+  results across different inputs mean the input never arrived.
+- Ring visibility thresholds came with the old ship closing on the strike at 10 m/s; at 2 knots
+  the same picture needs the strike at 400 m. Both sides were re-measured (shaded ring faces
+  2.2%, crest lines alone 1.1%) before keeping the 1.5% threshold.
+- From the north-west radiant, cove strikes cross the land: they come in steeper than the open
+  sea's (11-26 degrees), their path checked at 48 points to clear the ground by 150 m, and
+  they try up to 8 bearings or paths. The south's one-in-ten is drawn once per strike, not
+  per try, or the open sea (which always succeeds) takes more than its share.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

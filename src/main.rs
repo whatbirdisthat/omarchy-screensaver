@@ -173,11 +173,13 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
 }
 
 /// `SKYFALL_EVENT=kind,azimuth,distance,age`: a development hook showing one meteor event in a
-/// headless dump: `kind` is burnup, airburst, mountain, prairie or ocean, struck `age` seconds
-/// before the last frame, `azimuth` degrees off the eye's resting direction and `distance`
-/// metres out (a negative distance lets the shower choose the place). A negative `age` shows
-/// the meteor still on its way: an ocean meteor's approach starts 11 s before it strikes, and
-/// its bearing is held to the open sea ahead to starboard. `burnups` fills the sky with streaks
+/// headless dump: `kind` is burnup, airburst, mountain, prairie, ocean, coast or earthgrazer,
+/// struck `age` seconds before the last frame, `azimuth` degrees off the eye's
+/// resting direction (a world bearing towards the cove's land, about 25 degrees east of north
+/// at the start) and `distance` metres out (zero or negative lets the shower choose). A
+/// negative `age` shows the meteor still on its way: an ocean meteor's approach starts 11 s
+/// before it strikes. An ocean or coast strike's distance is held short of the shore along its
+/// bearing; a bearing with no shore within 4 km is open sea. `burnups` fills the sky with streaks
 /// caught mid-flight. The shower's own schedule stops. `SKYFALL_RINGS=0` leaves ring waves off
 /// the picture (the ship still rides them), to compare a frame with and without them.
 fn event_from_env(animation: &mut Animation, frame_count: usize) {
@@ -212,9 +214,11 @@ fn event_from_env(animation: &mut Animation, frame_count: usize) {
     scene.inject(kind, place, last - age);
 }
 
-/// `SKYFALL_LOOK=yaw,elevation,until`: a development hook until meteors draw the eye, turning
-/// it from the start of a headless run to `yaw` degrees off the ship's heading and `elevation`
-/// degrees up, held until `until` seconds, so a profile or dump shows a gaze move.
+/// `SKYFALL_LOOK=bearing,elevation,until`: a development hook until meteors draw the eye,
+/// turning it from the start of a headless run to the compass `bearing` in degrees (0 north, 90
+/// east; the cove's land lies from 300 round through north to 130, open sea from 130 round to
+/// 300) and `elevation` degrees up, held until `until` seconds, so a profile or dump shows a
+/// chosen view.
 fn look_from_env(animation: &mut Animation) {
     let Some(spec) = env::var_os("SKYFALL_LOOK") else {
         return;
@@ -224,13 +228,12 @@ fn look_from_env(animation: &mut Animation) {
         .split(',')
         .filter_map(|part| part.trim().parse().ok())
         .collect();
-    let (Some(scene), &[yaw, elevation, until]) = (animation.scene_mut(), &parts[..]) else {
-        eprintln!("SKYFALL_LOOK wants yaw,elevation,until");
+    let (Some(scene), &[bearing, elevation, until]) = (animation.scene_mut(), &parts[..]) else {
+        eprintln!("SKYFALL_LOOK wants bearing,elevation,until");
         return;
     };
-    let heading = skyfall::terrain::ship_heading(scene.time());
     scene.look(
-        (heading + yaw.to_radians()) as f32,
+        bearing.to_radians() as f32,
         elevation.to_radians() as f32,
         until,
     );

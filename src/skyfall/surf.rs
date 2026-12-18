@@ -1,12 +1,13 @@
 //! A bit of wind about: scattered whitecaps where the wind sea's crests steepen, and a faint
 //! foam line along the shore that pulses with the swell. Whitecaps are stateless, hashed from
-//! world cells and time; the shoreline is found once per stretch of coast and kept.
+//! world cells and time; the cove's shoreline is found once, a few samples a step, and kept.
 
 use super::{
     meteors::{Draw, Point, RING_LIFE, Ring, leading_crest},
     splash::WIND,
     terrain::{self, Terrain},
     vector::End,
+    world,
 };
 
 /// Whitecap cells: their size and how far round the eye they are looked for (m), how often
@@ -20,17 +21,11 @@ const CAP_SHARE: u32 = 160;
 /// A crest this high (m) and this steep breaks.
 const CAP_CREST: f32 = 0.5;
 const CAP_STEEP: f32 = 0.10;
-/// Shoreline samples: one every `SHORE_STEP` seconds of the ship's track, kept from
-/// `SHORE_BEHIND` behind to `SHORE_AHEAD` ahead; looked for between `SHORE_SEARCH` metres to
-/// port, a few new ones a step.
-const SHORE_STEP: f64 = 12.0;
-const SHORE_BEHIND: i64 = 24;
-const SHORE_AHEAD: i64 = 40;
+/// Shoreline samples: `SHORES` bearings evenly round the cove's land arc from its centre,
+/// each looked for out to `SHORE_SEARCH` metres from the centre, a few new ones a step.
 const SHORES: usize = 64;
-const SHORE_SEARCH: (f32, f32) = (600.0, 6000.0);
+const SHORE_SEARCH: f64 = 6000.0;
 const SHORE_NEW: usize = 3;
-/// Ground this high (m) this far inland of the shore makes it a cliff, not a beach.
-const CLIFF: (f32, f32) = (80.0, 40.0);
 /// A ring's crest grows this much as the sea shoals to the shore (Green's law, about a tenth
 /// of the depth), breaks if it is at least `BREAKS` metres there, and its foam lingers about
 /// `SURGE_LIFE` seconds.
@@ -57,13 +52,16 @@ struct Shore {
     surge_at: f64,
 }
 
-/// The shore the ship sails along, sampled and kept.
+/// The cove's shore, sampled and kept.
 pub struct Surf {
     shores: [Shore; SHORES],
-    /// Index of the sample whose slot each slot holds; `i64::MIN` for none yet.
+    /// Which bearing's sample each slot holds; `i64::MIN` for none yet.
     held: [i64; SHORES],
     /// Rings broken on the shore so far, counting each place.
     pub breaks: u32,
+    /// Of those, how many broke on a cliff (at least half cliff) and on a beach.
+    pub cliff_breaks: u32,
+    pub beach_breaks: u32,
 }
 
 impl Default for Surf {
@@ -72,6 +70,8 @@ impl Default for Surf {
             shores: [Shore::default(); SHORES],
             held: [i64::MIN; SHORES],
             breaks: 0,
+            cliff_breaks: 0,
+            beach_breaks: 0,
         }
     }
 }
@@ -132,6 +132,11 @@ impl Surf {
                 shore.surge = height;
                 shore.surge_at = now;
                 self.breaks += 1;
+                if shore.cliff >= 0.5 {
+                    self.cliff_breaks += 1;
+                } else {
+                    self.beach_breaks += 1;
+                }
                 if count < BREAKERS {
                     breakers[count] = Some((
                         shore.point,
@@ -143,16 +148,15 @@ impl Surf {
                 }
             }
         }
-        self.find(now, terrain);
+        self.find(terrain);
         breakers
     }
 
-    /// Finds shoreline samples for the stretch of coast round the ship at `now`, a few a step.
-    fn find(&mut self, now: f64, terrain: &Terrain) {
-        let here = (now / SHORE_STEP) as i64;
+    /// Finds the cove's shoreline samples not yet found, a few a step.
+    fn find(&mut self, terrain: &Terrain) {
         let mut made = 0;
-        for index in here - SHORE_BEHIND..here + SHORE_AHEAD {
-            let slot = index.rem_euclid(SHORES as i64) as usize;
+        for index in 0..SHORES as i64 {
+            let slot = index as usize;
             if self.held[slot] == index {
                 continue;
             }
@@ -228,10 +232,9 @@ impl Surf {
             }
         }
         // The shore's foam line, pulsing with the swell, brighter where cliffs meet the sea.
-        let here = (time / SHORE_STEP) as i64;
         let mut last: Option<((f32, f32, f32), [f32; 3])> = None;
-        for index in here - SHORE_BEHIND..here + SHORE_AHEAD {
-            let slot = index.rem_euclid(SHORES as i64) as usize;
+        for index in 0..SHORES as i64 {
+            let slot = index as usize;
             let shore = self.shores[slot];
             if self.held[slot] != index || shore.index != index || !shore.found {
                 last = None;
@@ -288,24 +291,23 @@ pub fn sea_slope(x: f64, z: f64, time: f64) -> (f32, f32, f32) {
     (h, gx, gz)
 }
 
-/// The shore abeam to port of where the ship is `index` steps along its track: the first
-/// point there where land reaches half, by marching then halving.
+/// The bearing from the cove's centre of shoreline sample `index`.
+fn shore_bearing(index: i64) -> f64 {
+    world::LAND_FROM + world::LAND_SPAN * (index as f64 + 0.5) / SHORES as f64
+}
+
+/// The shore on sample `index`'s bearing from the cove's centre: the first point out along
+/// it where land reaches half, by marching then halving.
 fn find_shore(index: i64, terrain: &Terrain) -> Shore {
-    let tau = index as f64 * SHORE_STEP;
-    let (x, z) = terrain::ship_position(tau);
-    let heading = terrain::ship_heading(tau);
-    let (s, c) = heading.sin_cos();
-    let port = [-c, s];
-    let at = |d: f32| {
-        let (px, pz) = (x + port[0] * f64::from(d), z + port[1] * f64::from(d));
-        (px, pz, terrain.ground_at(px, pz))
-    };
-    let mut d = SHORE_SEARCH.0;
-    let step = 150.0;
-    while d < SHORE_SEARCH.1 && at(d).2[1] < 0.5 {
+    let bearing = shore_bearing(index);
+    let (s, c) = bearing.sin_cos();
+    let at = |d: f64| (s * d, c * d, terrain.ground_at(s * d, c * d));
+    let step = 50.0;
+    let mut d = 300.0;
+    while d < SHORE_SEARCH && at(d).2[1] < 0.5 {
         d += step;
     }
-    if d >= SHORE_SEARCH.1 {
+    if d >= SHORE_SEARCH {
         return Shore {
             index,
             ..Shore::default()
@@ -321,7 +323,6 @@ fn find_shore(index: i64, terrain: &Terrain) -> Shore {
         }
     }
     let (px, pz, _) = at(lo);
-    let inland = at(lo + CLIFF.0).2[0];
     Shore {
         index,
         found: true,
@@ -330,7 +331,7 @@ fn find_shore(index: i64, terrain: &Terrain) -> Shore {
             y: 0.0,
             z: pz,
         },
-        cliff: (inland / CLIFF.1).clamp(0.0, 1.0),
+        cliff: world::coast(bearing).cliff,
         ..Shore::default()
     }
 }
@@ -374,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn whitecaps_are_scattered_and_the_shore_is_found_to_port() {
+    fn whitecaps_are_scattered_and_the_coves_shore_is_found_all_round() {
         // The share of whitecap chances that find a steep enough crest: scattered, not none
         // and not everywhere.
         let (mut chances, mut caps) = (0, 0);
@@ -391,30 +392,43 @@ mod tests {
         let share = caps as f32 / chances as f32;
         eprintln!("WHITECAP steep-crest share {share:.3}");
         assert!((0.02..0.3).contains(&share), "{share}");
-        // The shore, a few stretches along: to port, a couple of kilometres off.
+        // The cove's shore, all round the land arc: a kilometre or two from its centre,
+        // cliffs to the north, beaches to the east.
         let terrain = Terrain::new(1);
         let mut surf = Surf::default();
         for k in 0..40 {
             surf.step(f64::from(k) * 0.01, &terrain, &[]);
         }
-        let found: Vec<f32> = surf
-            .shores
+        let found: Vec<&Shore> = surf.shores.iter().filter(|s| s.found).collect();
+        let distances: Vec<f32> = found
             .iter()
-            .filter(|s| s.found)
-            .map(|s| {
-                let (x, z) = terrain::ship_position(s.index as f64 * SHORE_STEP);
-                ((s.point.x - x).hypot(s.point.z - z)) as f32
-            })
+            .map(|s| s.point.x.hypot(s.point.z) as f32)
             .collect();
         eprintln!(
             "SHORE {} found, {:?}",
             found.len(),
-            &found[..found.len().min(6)]
+            &distances[..distances.len().min(6)]
         );
-        assert!(found.len() >= SHORES / 2, "{}", found.len());
+        assert_eq!(found.len(), SHORES);
         assert!(
-            found.iter().all(|&d| (800.0..5000.0).contains(&d)),
-            "{found:?}"
+            distances.iter().all(|&d| (900.0..2600.0).contains(&d)),
+            "{distances:?}"
         );
+        let near = |degrees: f64| {
+            found
+                .iter()
+                .min_by(|a, b| {
+                    let off = |s: &Shore| {
+                        crate::skyfall::camera::wrap_angle(
+                            (shore_bearing(s.index) - degrees.to_radians()) as f32,
+                        )
+                        .abs()
+                    };
+                    off(a).total_cmp(&off(b))
+                })
+                .unwrap()
+                .cliff
+        };
+        assert!(near(0.0) > 0.99 && near(95.0) < 0.01);
     }
 }

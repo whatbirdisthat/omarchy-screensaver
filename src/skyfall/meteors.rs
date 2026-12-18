@@ -1,7 +1,8 @@
 //! The meteor shower the planet is passing through. Meteors stream from a radiant high in the
-//! sky: most burn up high as gold-headed streaks; some burst in the air on their way towards
-//! the ship; some strike the mountains, the prairie behind them, or the sea, where they raise
-//! ring waves the ship rides. Everything is simulated with the scene's ticks from the seed,
+//! north-west, a few from the south: most burn up high as gold-headed streaks; some burst in
+//! the air on their way towards the ship; some strike the mountains round the cove, the
+//! prairie behind them, or the cove's water, where they raise ring waves the ship rides and
+//! the shore breaks; the few from the south come down on the open sea. Everything is simulated with the scene's ticks from the seed,
 //! in fixed pools, and drawn each frame from a list of lines, squares and glows.
 
 use super::{
@@ -22,9 +23,15 @@ pub const MAX_RINGS: usize = 8;
 /// Draw items a frame can hold; more are dropped.
 pub const MAX_DRAW: usize = 6144;
 
-/// The radiant: where the shower's meteors seem to come from, as a world direction.
-const RADIANT_AZIMUTH: f32 = -0.7;
+/// The radiants: where the shower's meteors seem to come from, as world directions. Most
+/// come from high in the north-west; `SOUTH_SHARE` of them from lower in the south. Each
+/// meteor's own direction is its radiant's, turned up to `RADIANT_JITTER` either way.
+const RADIANT_AZIMUTH: f32 = -0.75;
 const RADIANT_ELEVATION: f32 = 1.05;
+const SOUTH_AZIMUTH: f32 = std::f32::consts::PI;
+const SOUTH_ELEVATION: f32 = 0.7;
+pub const SOUTH_SHARE: f32 = 0.1;
+const RADIANT_JITTER: f32 = 0.35;
 /// Pacing: notable events come as a Poisson process, on average every `NOTABLE_GAP` seconds
 /// (each gap held to `NOTABLE_CLAMP`), burn-ups every `BURN_MEAN`; both quicken and slacken
 /// together with the shower's slow swell, so it has flurries and lulls. The first notable
@@ -53,14 +60,16 @@ pub enum Pick {
     Earthgrazer,
 }
 pub const PICKS: usize = 8;
+/// Most of the action is in front of the land round the cove: its mountains and cliffs, its
+/// water and its shore.
 const MIX: [(Pick, u32); PICKS] = [
-    (Pick::Mountain, 22),
-    (Pick::Prairie, 14),
-    (Pick::Ocean, 18),
-    (Pick::Coast, 10),
-    (Pick::Airburst, 14),
+    (Pick::Mountain, 24),
+    (Pick::Prairie, 8),
+    (Pick::Ocean, 20),
+    (Pick::Coast, 12),
+    (Pick::Airburst, 12),
     (Pick::Bolide, 8),
-    (Pick::DoubleOcean, 4),
+    (Pick::DoubleOcean, 5),
     (Pick::Earthgrazer, 6),
 ];
 
@@ -82,14 +91,17 @@ const GRAZER_TIME: f64 = 9.0;
 const GRAZER_REACH: f32 = 400_000.0;
 const GRAZER_HEIGHT: f32 = 100_000.0;
 const GRAZER_SWEEP: f32 = 1.2;
-/// A coast strike lands to port between the ship and the shore, on a bearing in
-/// `COAST_SECTOR` off the course (radians, negative to port), `COAST_SHORT` metres short of
-/// the shore, coming in from starboard on a bearing in `COAST_ENTRY`, ahead of the ship over
-/// open sea; the eye watches its ring to the shore for up to `COAST_CAP` seconds, lingering
-/// `COAST_LINGER` once it breaks there.
-const COAST_SECTOR: (f32, f32) = (-1.4, -0.35);
-const COAST_SHORT: (f32, f32) = (800.0, 1500.0);
-const COAST_ENTRY: (f32, f32) = (0.35, 0.9);
+/// Strikes in the cove land on a bearing within `COVE_SPREAD` (radians) of the eye's rest,
+/// towards the land, at least `STRIKE_NEAR` metres from the ship: an ocean strike
+/// `COVE_SHORT` metres short of the shore along it, so its rings reach the cliffs and beaches
+/// 20-60 s later, a coast strike `COAST_SHORT`. The eye watches a coast strike's ring to the
+/// shore for up to `COAST_CAP` seconds, lingering `COAST_LINGER` once it breaks there; an
+/// ocean strike's to the ship and then, while its waves are still breaking, to the shore.
+const COVE_SPREAD: f32 = 0.9;
+const STRIKE_NEAR: f32 = 250.0;
+const COVE_SHORT: (f32, f32) = (300.0, 850.0);
+const COAST_SHORT: (f32, f32) = (250.0, 500.0);
+const SHIP_FIRST: f32 = 150.0;
 const COAST_CAP: f64 = 150.0;
 const COAST_LINGER: f64 = 10.0;
 const COAST_REACH: f32 = 40.0;
@@ -115,18 +127,20 @@ const RING_CRESTS: usize = 3;
 const RING_SEGMENTS: usize = 72;
 /// A scheduled impact that found nowhere to land tries again this much later, in seconds.
 const RETRY: f64 = 0.5;
-/// An ocean meteor comes in low over the open sea, never over the mountains: seen from the
-/// eye, it strikes on a bearing in `OCEAN_SECTOR` off the course to starboard (radians), at
-/// `OCEAN_RANGE` metres, coming from a bearing nearer the course, from `ENTRY_DISTANCE` metres
-/// out along a flight path `PATH_ANGLE` over the sea. It shows `APPROACH` seconds before it
-/// strikes, slowing as it nears the water.
-const OCEAN_SECTOR: (f32, f32) = (0.26, 0.7);
-/// Development hooks may ask for any bearing; it is held to this, still clear of the land.
-const HOOK_SECTOR: (f32, f32) = (0.05, 2.1);
+/// An ocean meteor comes in low from its radiant, from `ENTRY_DISTANCE` metres out along a
+/// flight path `PATH_ANGLE` up, clearing the ground under it by `PATH_CLEAR` metres. One from
+/// the south strikes the open sea on a world bearing in `SOUTH_SECTOR`, `OCEAN_RANGE` metres
+/// out, its whole path over the sea. It shows `APPROACH` seconds before it strikes, slowing
+/// as it nears the water.
+const SOUTH_SECTOR: (f32, f32) = (2.62, 4.36);
 const OCEAN_RANGE: (f32, f32) = (300.0, 900.0);
-const ENTRY_GAP: (f32, f32) = (0.07, 0.5);
 const ENTRY_DISTANCE: f32 = 25_000.0;
+const PATH_CLEAR: f32 = 150.0;
+/// Bearings an ocean strike tries before it gives up for this tick.
+const OCEAN_TRIES: usize = 8;
 const PATH_ANGLE: (f32, f32) = (0.14, 0.35);
+/// From the north-west a cove strike comes over the land, so it comes in steeper.
+const COVE_PATH_ANGLE: (f32, f32) = (0.2, 0.45);
 pub const APPROACH: f64 = 11.0;
 /// How much of its speed an ocean meteor loses over its approach.
 const SLOWING: f32 = 0.75;
@@ -354,6 +368,9 @@ pub struct Watch {
     peak_time: f64,
     /// Where the crest is watched to: the shore, for a coast strike; else the ship.
     pub toward: Option<Point>,
+    /// Where to watch next, once the ship has answered: the shore, while the ring's waves
+    /// are still breaking there.
+    pub then: Option<Point>,
     /// The watch ends by this long after the strike, whatever.
     cap: f64,
 }
@@ -404,8 +421,9 @@ pub struct Shower {
     swell: (f64, f64),
     /// How many of each notable event have started.
     pub picked: [u32; PICKS],
-    /// Coast strikes' shore points, by strike time.
-    shores: [Option<(f64, Point)>; 4],
+    /// Cove strikes' shore points, by strike time, and whether the eye goes straight there
+    /// (a coast strike) or by way of the ship.
+    shores: [Option<(f64, Point, bool)>; 4],
     /// Whether to schedule meteors at all; a development hook turns it off to show one.
     pub scheduled: bool,
     last_look: f64,
@@ -426,10 +444,19 @@ pub struct Shower {
     pub surf: Surf,
 }
 
-/// The unit vector towards the radiant.
-fn radiant() -> [f32; 3] {
-    let (sa, ca) = RADIANT_AZIMUTH.sin_cos();
-    let (se, ce) = RADIANT_ELEVATION.sin_cos();
+/// The unit vector a meteor comes from: one of the radiants, turned a little; the south's
+/// with a chance of `SOUTH_SHARE`, unless `south` says which.
+fn radiant(rng: &mut Rng, south: Option<bool>) -> [f32; 3] {
+    let south = south.unwrap_or_else(|| rng.unit() < SOUTH_SHARE);
+    let (azimuth, elevation) = if south {
+        (SOUTH_AZIMUTH, SOUTH_ELEVATION)
+    } else {
+        (RADIANT_AZIMUTH, RADIANT_ELEVATION)
+    };
+    let azimuth = azimuth + rng.range(-RADIANT_JITTER, RADIANT_JITTER);
+    let elevation = elevation + rng.range(-0.15, 0.15);
+    let (sa, ca) = azimuth.sin_cos();
+    let (se, ce) = elevation.sin_cos();
     [ce * sa, se, ce * ca]
 }
 
@@ -598,6 +625,17 @@ impl Shower {
                     || (now - watch.peak_time > SETTLE.0 && watch.motion < SETTLE.1 * watch.peak)
             }
         });
+        // The ship has answered: on to the shore, if the ring's waves are still breaking there.
+        if settled && let Some(shore) = watch.then.take() {
+            let reach = shore.x - watch.origin.x;
+            let distance = reach.hypot(shore.z - watch.origin.z) as f32;
+            if leading_crest(age) - RING_TRAIN < distance {
+                watch.toward = Some(shore);
+                watch.arrived = None;
+                watch.cap = watch.cap.max(age + COAST_LINGER + 30.0);
+                return;
+            }
+        }
         if settled || age > watch.cap {
             self.watch = None;
             return;
@@ -758,8 +796,8 @@ impl Shower {
         }
         let at = eye(now, heave);
         let rest = ship::rest_azimuth(now);
-        let r = radiant();
         let mut rng = Rng::new(self.rng.next_u64());
+        let r = radiant(&mut rng, None);
         let azimuth = rest + place.map_or_else(|| rng.range(-0.55, 0.55), |p| p.0);
         let (sa, ca) = azimuth.sin_cos();
         // A world point `distance` metres out along the azimuth, `height` up.
@@ -884,8 +922,11 @@ impl Shower {
         }
     }
 
-    /// An ocean meteor striking at `strike`: a target on open sea ahead to starboard, and a
-    /// low path in from the open sea, its ground track clear of land.
+    /// An ocean meteor striking at `strike`: most in the cove, on a bearing towards the land
+    /// and short of its shore, in from the north-west, clearing the ground; one in ten from
+    /// the south, out on the open sea, its path over the sea. A development hook's `place` is
+    /// an azimuth off the eye's rest and a distance; a bearing with no shore within 4 km is
+    /// open sea.
     fn ocean(
         &mut self,
         kind: Kind,
@@ -895,83 +936,103 @@ impl Shower {
         terrain: &Terrain,
         heave: f32,
     ) -> Option<Event> {
+        // A few tries: many bearings, or paths, find land in the way, or no room.
+        // Whether it is one of the few from the south is drawn once, not per try.
+        let south = place.is_none() && kind != Kind::Coast && self.rng.unit() < SOUTH_SHARE;
+        (0..OCEAN_TRIES)
+            .find_map(|_| self.ocean_once(kind, now, strike, place, south, terrain, heave))
+    }
+
+    /// One try at [`Shower::ocean`]; `south` says whether it is one of the few from the south.
+    #[allow(clippy::too_many_arguments)]
+    fn ocean_once(
+        &mut self,
+        kind: Kind,
+        now: f64,
+        strike: f64,
+        place: Option<(f32, f32)>,
+        south: bool,
+        terrain: &Terrain,
+        heave: f32,
+    ) -> Option<Event> {
         let start = strike - APPROACH;
         let at = eye(now, heave);
-        let heading = terrain::ship_heading(now) as f32;
         let mut rng = Rng::new(self.rng.next_u64());
         let coast = kind == Kind::Coast;
-        let (sector, hooked) = if coast {
-            (COAST_SECTOR, COAST_SECTOR)
-        } else {
-            (OCEAN_SECTOR, HOOK_SECTOR)
-        };
+        let rest = ship::rest_azimuth(now);
         let bearing = match place {
-            Some((azimuth, _)) => {
-                let off = wrap_angle(ship::rest_azimuth(now) + azimuth - heading);
-                off.clamp(hooked.0, hooked.1)
-            }
-            None => rng.range(sector.0, sector.1),
+            Some((azimuth, _)) => rest + azimuth,
+            None if south => rng.range(SOUTH_SECTOR.0, SOUTH_SECTOR.1),
+            None => rest + rng.range(-COVE_SPREAD, COVE_SPREAD),
         };
-        let (sa, ca) = (heading + bearing).sin_cos();
-        // A coast strike lands short of the shore on its bearing.
-        let shore = if coast {
-            let ahead = |d: f32| {
-                let (x, z) = (at.x + f64::from(sa * d), at.z + f64::from(ca * d));
-                (Point { x, y: 0.0, z }, terrain.ground_at(x, z)[1])
-            };
-            let mut d = 300.0;
-            while d < 6000.0 && ahead(d).1 < 0.5 {
-                d += 50.0;
-            }
-            let short = d - rng.range(COAST_SHORT.0, COAST_SHORT.1);
-            if d >= 6000.0 || short < 300.0 {
-                return None;
-            }
-            Some((ahead(d).0, short))
-        } else {
-            None
-        };
-        let target = match (place, shore) {
-            (_, Some((_, short))) => Some(Point {
-                x: at.x + f64::from(sa * short),
-                y: 0.0,
-                z: at.z + f64::from(ca * short),
-            }),
-            (Some((_, distance)), None) => Some(Point {
-                x: at.x + f64::from(sa * distance),
-                y: 0.0,
-                z: at.z + f64::from(ca * distance),
-            }),
-            (None, None) => find_target(Kind::Ocean, at, sa, ca, terrain, &mut rng),
-        }?;
-        // A coast meteor comes in from starboard, over open sea ahead of the ship.
-        let entry = if coast {
-            rng.range(COAST_ENTRY.0, COAST_ENTRY.1)
-        } else {
-            (bearing - rng.range(ENTRY_GAP.0, ENTRY_GAP.1)).max(HOOK_SECTOR.0 * 0.6)
-        };
-        let (se, ce) = (heading + entry).sin_cos();
-        let mut from = Point {
-            x: at.x + f64::from(se * ENTRY_DISTANCE),
+        let (sa, ca) = bearing.sin_cos();
+        let along = |d: f32| Point {
+            x: at.x + f64::from(sa * d),
             y: 0.0,
-            z: at.z + f64::from(ce * ENTRY_DISTANCE),
+            z: at.z + f64::from(ca * d),
         };
-        let run = (from.x - target.x).hypot(from.z - target.z) as f32;
-        let t = rng.unit();
-        let angle = PATH_ANGLE.0 + (PATH_ANGLE.1 - PATH_ANGLE.0) * t * t;
-        from.y = run * angle.tan();
-        // Its ground track stays over the sea.
-        let over_sea = (0..=12).all(|k| {
-            let p = from.lerp(target, k as f32 / 12.0);
-            terrain.ground_at(p.x, p.z)[1] == 0.0
+        let land = |p: Point| terrain.ground_at(p.x, p.z);
+        // The shore along the bearing, if land lies that way within 4 km.
+        let shore = (1..=160)
+            .map(|k| k as f32 * 25.0)
+            .find(|&d| land(along(d))[1] >= 0.5);
+        let wanted = place.map(|p| p.1).filter(|&d| d > 0.0);
+        let distance = match shore {
+            Some(d) => {
+                let short = if coast { COAST_SHORT } else { COVE_SHORT };
+                let mut hi = d - short.0;
+                // An ocean strike lands nearer the ship than the shore, by `SHIP_FIRST` at
+                // least: its ring reaches the ship, then goes on to break on the shore.
+                if !coast {
+                    hi = hi.min((d - SHIP_FIRST) / 2.0);
+                }
+                let lo = (d - short.1).max(STRIKE_NEAR);
+                if hi < lo {
+                    return None;
+                }
+                wanted.map_or_else(|| rng.range(lo, hi), |w| w.clamp(lo, hi))
+            }
+            None if coast => return None,
+            None => wanted.unwrap_or_else(|| rng.range(OCEAN_RANGE.0, OCEAN_RANGE.1)),
+        };
+        let target = along(distance);
+        // Open water round it, so the rings have sea to spread on.
+        let open = (0..8).all(|i| {
+            let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            land(target.offset([150.0 * s, 0.0, 150.0 * c]))[1] == 0.0
         });
-        if !over_sea {
+        if !open {
             return None;
         }
-        if let Some((point, _)) = shore
+        // In from its radiant: the north-west, or the south for a strike out to sea.
+        let south = shore.is_none();
+        let r = radiant(&mut rng, Some(south));
+        let run = r[0].hypot(r[2]).max(1e-3);
+        let t = rng.unit();
+        let path = if south { PATH_ANGLE } else { COVE_PATH_ANGLE };
+        let angle = path.0 + (path.1 - path.0) * t * t;
+        let from = target.offset([
+            r[0] / run * ENTRY_DISTANCE,
+            ENTRY_DISTANCE * angle.tan(),
+            r[2] / run * ENTRY_DISTANCE,
+        ]);
+        // Its path clears the ground all the way in; from the south, over open sea.
+        let clear = (0..48).all(|k| {
+            let p = from.lerp(target, k as f32 / 48.0);
+            let [height, share] = land(p);
+            if south {
+                share == 0.0
+            } else {
+                p.y > height + PATH_CLEAR
+            }
+        });
+        if !clear {
+            return None;
+        }
+        if let Some(d) = shore
             && let Some(slot) = self.shores.iter().position(Option::is_none)
         {
-            self.shores[slot] = Some((strike, point));
+            self.shores[slot] = Some((strike, along(d), coast));
         }
         Some(Event {
             kind,
@@ -1061,15 +1122,21 @@ impl Shower {
             }
             Kind::Ocean | Kind::Coast => {
                 self.splash.start(at, now, event.size, event.down());
-                // A coast strike's watch follows its ring to the shore.
-                let toward = self
+                // A coast strike's watch follows its ring to the shore; an ocean strike's to
+                // the ship, then on to the shore.
+                let shore = self
                     .shores
                     .iter_mut()
-                    .find(|s| s.is_some_and(|(t, _)| (t - event.strike).abs() < 1e-6))
-                    .and_then(Option::take)
-                    .map(|(_, point)| point);
+                    .find(|s| s.is_some_and(|(t, _, _)| (t - event.strike).abs() < 1e-6))
+                    .and_then(Option::take);
+                let (toward, then) = match shore {
+                    Some((_, point, true)) => (Some(point), None),
+                    Some((_, point, false)) => (None, Some(point)),
+                    None => (None, None),
+                };
                 self.watch = Some(Watch {
                     toward,
+                    then,
                     cap: if toward.is_some() {
                         COAST_CAP
                     } else {
@@ -2151,23 +2218,27 @@ mod tests {
         }
     }
 
+    /// The horizontal direction an event comes from, as a world azimuth.
+    fn comes_from(event: &Event) -> f32 {
+        ((event.from.x - event.to.x) as f32).atan2((event.from.z - event.to.z) as f32)
+    }
+
     #[test]
-    fn ocean_meteors_come_in_low_over_open_sea_never_over_the_mountains() {
+    fn ocean_meteors_strike_the_cove_from_the_north_west_and_the_open_sea_from_the_south() {
         let terrain = Terrain::new(1);
         let mut shower = Shower::new(5);
         shower.scheduled = false;
-        let mut spawned = 0;
-        for k in 0..60 {
+        let (mut spawned, mut cove, mut south) = (0, 0, 0);
+        for k in 0..120 {
             let now = 100.0 + f64::from(k) * 37.0;
             shower.events = [None; MAX_EVENTS];
+            shower.shores = [None; 4];
             if !shower.spawn(Kind::Ocean, now, None, &terrain, 0.0) {
                 continue;
             }
             spawned += 1;
             let event = *shower.events().next().expect("an ocean event");
-            let heading = terrain::ship_heading(now) as f32;
             let at = eye(now, 0.0);
-            // It strikes 300-900 m out, on open sea, after showing for the whole approach.
             let range = splash_distance(
                 Point {
                     y: at.y,
@@ -2175,33 +2246,85 @@ mod tests {
                 },
                 at,
             );
-            assert!((290.0..=910.0).contains(&range), "{k}: {range} m");
+            assert!(range >= STRIKE_NEAR - 1.0, "{k}: {range} m from the ship");
             assert_eq!(terrain.ground_at(event.to.x, event.to.z)[1], 0.0, "{k}");
             assert!((event.strike - event.start - APPROACH).abs() < 1e-6);
-            // Low: under 21 degrees over the sea at first sight.
+            // Low at first sight, under about 29 degrees.
             let first = direction(at, event.head(event.start)).1;
-            assert!(
-                first < 0.37 && first > 0.0,
-                "{k}: first seen {first} rad up"
-            );
-            for step in 0..=44 {
-                let time = event.start + APPROACH * f64::from(step) / 44.0;
-                let head = event.head(time);
-                // Seen to starboard of the course, never over the coast to port.
-                let bearing = wrap_angle(direction(eye(time, 0.0), head).0 - heading);
+            assert!(first < 0.5 && first > 0.0, "{k}: first seen {first} rad up");
+            let from = comes_from(&event);
+            if let Some((_, shore, _)) = shower.shores.iter().flatten().next() {
+                // In the cove, towards the land: its rings reach the shore 20-60 s later.
+                cove += 1;
+                let to_shore = splash_distance(Point { y: 0.0, ..*shore }, event.to);
+                let arrives = f64::from(to_shore + 0.25 * RING_WAVELENGTH) / f64::from(RING_SPEED);
                 assert!(
-                    bearing > 0.0 && bearing < std::f32::consts::PI,
-                    "{k} at {time:.1}: bearing {bearing}"
+                    (19.0..=62.0).contains(&arrives),
+                    "{k}: {arrives} s to the shore"
                 );
-                // And over open sea all the way in.
-                assert_eq!(
-                    terrain.ground_at(head.x, head.z)[1],
-                    0.0,
-                    "{k} at {time:.1}"
+                assert!(
+                    wrap_angle(from - RADIANT_AZIMUTH).abs() < RADIANT_JITTER + 0.05,
+                    "{k}: from {from}"
                 );
+                // Its path clears the ground all the way in.
+                for step in 0..=40 {
+                    let head = event.head(event.start + APPROACH * f64::from(step) / 41.0);
+                    let [height, _] = terrain.ground_at(head.x, head.z);
+                    assert!(head.y > height + 50.0, "{k}: {} m over {height} m", head.y);
+                }
+            } else {
+                // From the south, onto the open sea, over the sea all the way in.
+                south += 1;
+                assert!(
+                    wrap_angle(from - SOUTH_AZIMUTH).abs() < RADIANT_JITTER + 0.05,
+                    "{k}: from {from}"
+                );
+                for step in 0..=40 {
+                    let head = event.head(event.start + APPROACH * f64::from(step) / 40.0);
+                    assert_eq!(terrain.ground_at(head.x, head.z)[1], 0.0, "{k} at {step}");
+                }
             }
         }
-        assert!(spawned >= 40, "only {spawned} of 60 found open sea");
+        eprintln!("OCEAN {spawned} of 120 spawned: {cove} in the cove, {south} out to sea");
+        assert!(spawned >= 60, "only {spawned} of 120 found somewhere");
+        assert!(
+            south >= 1 && south * 4 <= spawned,
+            "{south} of {spawned} out to sea"
+        );
+    }
+
+    #[test]
+    fn nine_in_ten_meteors_come_from_the_north_west() {
+        let terrain = Terrain::new(1);
+        let (mut north_west, mut from_south, mut total) = (0usize, 0usize, 0usize);
+        for seed in 1..=8u64 {
+            let mut shower = Shower::new(seed);
+            let dt = 1.0 / 20.0;
+            let mut seen: Vec<Event> = Vec::new();
+            for i in 0..(6.0 * 60.0 * 20.0) as usize {
+                shower.step(i as f64 * dt, dt, &terrain, 0.0, 0.0);
+                for event in shower.events() {
+                    if event.kind == Kind::Earthgrazer || seen.contains(event) {
+                        continue;
+                    }
+                    seen.push(*event);
+                    total += 1;
+                    let from = comes_from(event);
+                    north_west += usize::from(wrap_angle(from - RADIANT_AZIMUTH).abs() < 1.0);
+                    from_south += usize::from(wrap_angle(from - SOUTH_AZIMUTH).abs() < 1.0);
+                }
+            }
+        }
+        let share = north_west as f32 / total as f32;
+        eprintln!(
+            "RADIANT {total} meteors: {north_west} from the north-west ({share:.3}), {from_south} from the south"
+        );
+        assert!(total > 400, "{total}");
+        assert!(share >= 0.85, "{share}");
+        assert!(
+            from_south * 30 >= total && from_south * 6 <= total,
+            "{from_south} of {total}"
+        );
     }
 
     #[test]

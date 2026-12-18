@@ -11,7 +11,7 @@ use super::{
     noise::Rng,
 };
 
-pub const MAX_DROPS: usize = 1536;
+pub const MAX_DROPS: usize = 2560;
 pub const MAX_PUFFS: usize = 48;
 pub const MAX_SHEETS: usize = 2;
 /// Sheet nodes round the crown's rim, and rows of them launched one after another.
@@ -66,11 +66,15 @@ const SHEET_LIFE: f32 = 24.0;
 /// Drops a slam of strength 1 throws from the bow.
 const BOW_SPRAY: f32 = 160.0;
 /// A breaker on the shore: spray up a cliff this many times the wave's height (m), drops per
-/// metre of wave and at most, spread this far along the shore either side (m).
-const SPLASH_UP: f32 = 14.0;
+/// metre of wave and at most, spread this far along the shore either side (m). Seen from the
+/// cove, a kilometre or more off, a cliff's splash-up must stand tens of metres, and mist
+/// (`BREAKER_MIST` puffs of `MIST_SIZE`) drifts up off it.
+const SPLASH_UP: f32 = 30.0;
 const BREAKER_DROPS: f32 = 120.0;
 const BREAKER_MOST: usize = 360;
-const BREAKER_SPREAD: f32 = 30.0;
+const BREAKER_SPREAD: f32 = 45.0;
+const BREAKER_MIST: usize = 1;
+const MIST_SIZE: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Bit {
@@ -351,6 +355,13 @@ impl Splashes {
                     age: 0.0,
                 },
             );
+        }
+        // Mist off a cliff, from half way up the spray.
+        if cliff >= 0.5 {
+            for _ in 0..BREAKER_MIST {
+                let size = MIST_SIZE * height.min(2.0) / 2.0;
+                self.puff(point.offset([0.0, 0.5 * rise, 0.0]), size);
+            }
         }
     }
 
