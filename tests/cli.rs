@@ -234,6 +234,39 @@ fn weather_prints_the_settings_and_a_fresh_cache_without_fetching() {
 }
 
 #[test]
+fn garden_weather_forces_what_the_garden_draws() {
+    let home = scratch_home("forced");
+    let run = |forced: &str| {
+        binary()
+            .args(["--weather", "--seed", "7"])
+            .env("HOME", &home)
+            .env("PATH", "/nonexistent")
+            .env("GARDEN_WEATHER", forced)
+            .output()
+            .unwrap()
+    };
+    let out = run("7,0.5,,45,70,270");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("GARDEN_WEATHER forces"), "{stderr}");
+    assert!(stdout.contains("cloud_oktas      7.0"), "{stdout}");
+    assert!(stdout.contains("fog              0.50"), "{stdout}");
+    assert!(
+        stdout.contains("wind             45 km/h from 270°, gusts 70 km/h"),
+        "{stdout}"
+    );
+    // A value out of range is refused, with a warning, and the real weather kept.
+    let out = run("9");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("GARDEN_WEATHER \"9\""), "{stderr}");
+    assert!(!stdout.contains("cloud_oktas      9.0"), "{stdout}");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn weather_without_a_cache_or_network_is_made_up_and_the_same_for_a_seed() {
     let home = scratch_home("offline");
     let run = || {

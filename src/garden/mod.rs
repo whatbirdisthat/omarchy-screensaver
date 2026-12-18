@@ -418,7 +418,12 @@ pub fn print_weather(options: &Options) -> Result<i32> {
     if source == Source::MadeUp {
         weather::log_made_up_once();
     }
-    let reading = Reading::from_observation(&observation, Reading::default());
+    // What the garden would draw: GARDEN_WEATHER's forced values in.
+    let forced = Forced::from_env();
+    if forced.is_some() {
+        eprintln!("walled-garden: GARDEN_WEATHER forces some of this weather");
+    }
+    let reading = reading_of(&observation, Reading::default(), forced.as_ref());
     let weather = Weather::new(reading);
     print!(
         "{}",
