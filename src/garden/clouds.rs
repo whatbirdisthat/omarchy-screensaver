@@ -223,8 +223,7 @@ impl Sky {
             self.size = (qw, qh);
             self.frames = 0;
         }
-        let pitch = ((view.horizon - half.1 as f32 / 2.0) / view.focal).atan();
-        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        let (sin_pitch, cos_pitch) = view.pitch.sin_cos();
         let projector = Projector {
             yaw: view.yaw,
             sin_pitch,
@@ -243,10 +242,15 @@ impl Sky {
             towards[1],
             towards[0] * view.forward[0] + towards[2] * view.forward[2],
         ];
-        let sun = if c[2] > 0.05 {
+        // Where the light is in the clouds' own projection: turned truly by the pitch.
+        let (up, along) = (
+            c[1] * cos_pitch - c[2] * sin_pitch,
+            c[2] * cos_pitch + c[1] * sin_pitch,
+        );
+        let sun = if c[2] > 0.05 && along > 0.05 {
             (
-                (view.centre_x + view.focal * c[0] / c[2]) / 2.0,
-                (view.horizon - view.focal * c[1] / c[2]) / 2.0,
+                (view.centre_x + view.focal * c[0] / along) / 2.0,
+                (view.centre_y - view.focal * up / along) / 2.0,
             )
         } else {
             (-1.0e4, -1.0e4)
