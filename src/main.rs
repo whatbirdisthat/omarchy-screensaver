@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use omarchy_launch_screensaver::{
-    engine::Animation, launch, options, options::Options, skyfall, wayland,
+    engine::Animation, garden, launch, options, options::Options, skyfall, wayland,
 };
 
 fn main() -> ExitCode {
@@ -23,6 +23,9 @@ fn main() -> ExitCode {
         options::print_help();
         return ExitCode::SUCCESS;
     };
+    if options.weather {
+        return report(garden::print_weather(&options));
+    }
     let input = match options::load_input(&options) {
         Ok(input) => input,
         Err(error) => {
@@ -125,7 +128,7 @@ fn run_headless_scene(
     for _ in 0..frame_count {
         animation.advance()?;
         let scene = animation
-            .scene_mut()
+            .pixels_mut()
             .context("the animation stopped being a scene")?;
         let started = Instant::now();
         scene.render(&mut canvas, width, height, 1)?;
@@ -133,7 +136,7 @@ fn run_headless_scene(
     }
     if frame_count == 0 {
         let scene = animation
-            .scene_mut()
+            .pixels_mut()
             .context("the animation stopped being a scene")?;
         scene.render(&mut canvas, width, height, 1)?;
     }
@@ -142,7 +145,7 @@ fn run_headless_scene(
     let luma = skyfall::palette::luma_stats(&canvas);
     let (avg_ms, p99_ms) = render_times(&mut times);
     let precompute_ms = animation
-        .scene_mut()
+        .pixels_mut()
         .map_or(0.0, |scene| scene.precompute_time().as_secs_f64() * 1000.0);
     println!(
         "frames={frame_count} size={width}x{height} mean_luma={:.3}% peak_luma={:.3}% max_luma={:.3}% avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} precompute_ms={precompute_ms:.1} effect={} backend=skyfall",
@@ -151,7 +154,7 @@ fn run_headless_scene(
         luma.max * 100.0,
         animation.effect_name(),
     );
-    if let Some(profile) = animation.scene_mut().and_then(|scene| scene.profile()) {
+    if let Some(profile) = animation.pixels_mut().and_then(|scene| scene.profile()) {
         print!("{}", profile.report());
     }
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
