@@ -122,6 +122,8 @@ pub struct Star {
     /// The colour a star adds at full twinkle, as sRGB values.
     pub colour: [f32; 3],
     pub cross: bool,
+    /// Drawn as a small soft point, nine pixels: the brightest real stars.
+    pub glow: bool,
     pub period: f32,
     pub phase: f32,
     /// How far twinkling dims the star, as a fraction of its brightness.
@@ -161,6 +163,7 @@ pub fn stars(seed: u64) -> Vec<Star> {
                 tan_el,
                 colour: tint.map(|t| t * value),
                 cross: brightness >= 1.0 - spec.crosses,
+                glow: false,
                 period: rng.range(TWINKLE_PERIOD.0, TWINKLE_PERIOD.1),
                 phase: rng.range(0.0, TAU),
                 depth: rng.range(TWINKLE_DEPTH.0, TWINKLE_DEPTH.1),

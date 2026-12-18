@@ -59,9 +59,12 @@ const FADE_IN: f64 = 1.5;
 const MAX_THREADS: usize = 4;
 /// Columns of a row composed at a time, in a buffer on the stack.
 const SEGMENT: usize = 256;
-/// Each star touches at most this many pixels: a centre and, for crosses, four arms.
-const PIXELS_PER_STAR: usize = 5;
+/// Each star touches at most this many pixels: a centre, four arms and, for the soft
+/// points of the brightest stars, four corners.
+const PIXELS_PER_STAR: usize = 9;
 const CROSS_ARM: f32 = 0.45;
+const GLOW_ARM: f32 = 0.6;
+const GLOW_CORNER: f32 = 0.28;
 /// After a size's first frame each frame redraws one cloud row in this many.
 const CLOUD_PHASES: usize = 4;
 /// While the view turns faster than this, in quarter-resolution pixels a frame, cloud rows
@@ -405,7 +408,7 @@ impl Scene {
             wedge_tan: full.half_width_tan((height + 2 * margin.1) as f32),
             impacts: self.impacts,
             mood,
-            sun: real_sun,
+            sun: land_sun(mood, real_sun),
             rings: if self.shower.rings_drawn {
                 self.shower.rings
             } else {
@@ -977,11 +980,18 @@ impl Target {
                 });
             };
             light(x, y, 1.0);
-            if star.cross {
-                light(x - 1, y, CROSS_ARM);
-                light(x + 1, y, CROSS_ARM);
-                light(x, y - 1, CROSS_ARM);
-                light(x, y + 1, CROSS_ARM);
+            if star.cross || star.glow {
+                let arm = if star.glow { GLOW_ARM } else { CROSS_ARM };
+                light(x - 1, y, arm);
+                light(x + 1, y, arm);
+                light(x, y - 1, arm);
+                light(x, y + 1, arm);
+            }
+            if star.glow {
+                light(x - 1, y - 1, GLOW_CORNER);
+                light(x + 1, y - 1, GLOW_CORNER);
+                light(x - 1, y + 1, GLOW_CORNER);
+                light(x + 1, y + 1, GLOW_CORNER);
             }
         }
         // Counting sort by row.
@@ -1146,6 +1156,13 @@ fn real_sun(heavens: &heavens::Heavens, mood: &Mood) -> Sun {
             .unwrap_or(mood.sun.azimuth),
         ..mood.sun
     }
+}
+
+/// The light the land is shaded by. At night the sun is well down wherever it set, so the
+/// land keeps the mood's own faint sky light, from ahead, and its faces toward the eye stay
+/// dark; dawn and gloaming light it from the real bearing.
+fn land_sun(mood: &Mood, real: Sun) -> Sun {
+    if mood.name == "night" { mood.sun } else { real }
 }
 
 /// One band's slices of the frame's buffers: scenery pixels, canvas rows, terrain depth and
@@ -1454,6 +1471,23 @@ impl Compose<'_> {
 mod tests {
     use super::{palette::luma_stats, *};
 
+    #[test]
+    fn the_night_land_keeps_the_moods_light_and_twilight_takes_the_real_bearing() {
+        for mood in [&mood::NIGHT, &mood::DAWN, &mood::GLOAMING] {
+            let real = Sun {
+                azimuth: mood.sun.azimuth + 2.5,
+                ..mood.sun
+            };
+            let got = land_sun(mood, real).azimuth;
+            let want = if mood.name == "night" {
+                mood.sun.azimuth
+            } else {
+                real.azimuth
+            };
+            assert_eq!(got, want, "{}", mood.name);
+        }
+    }
+
     fn scene_at(seed: u64, seconds: f64, threads: usize) -> Scene {
         let mut scene = Scene::new(seed);
         scene.set_threads(threads);
@@ -1651,6 +1685,7 @@ mod tests {
                     tan_el: rng.range(0.0, 3.0),
                     colour: [1.0; 3],
                     cross: false,
+                    glow: false,
                     period: 5.0,
                     phase: 0.0,
                     depth: 0.1,

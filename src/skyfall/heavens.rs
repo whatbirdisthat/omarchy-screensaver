@@ -79,7 +79,14 @@ const MAX_TAN_EL: f32 = 3.0;
 const VALUE: (f32, f32) = (8.0, 46.0);
 const FAINT_VALUE: (f32, f32) = (5.0, 12.0);
 /// Stars brighter than this magnitude are drawn as small crosses.
-const CROSS_MAGNITUDE: f32 = 1.5;
+const CROSS_MAGNITUDE: f32 = 2.0;
+/// Stars brighter than this (about twenty: Sirius, Canopus, the Pointers, Acrux and the
+/// rest) are small soft points instead, with these sRGB values from magnitude 1.5 to
+/// -1.5: a little over the old field's brightest (46), and well under the night's object
+/// cap. They twinkle a quarter as deep, so they never strobe.
+const GLOW_MAGNITUDE: f32 = 1.5;
+const GLOW_VALUE: (f32, f32) = (52.0, 72.0);
+const GLOW_TWINKLE: f32 = 0.25;
 /// How much of a star's blackbody hue shows: the eye sees star colours faintly.
 const HUE: f32 = 0.45;
 const TWINKLE_PERIOD: (f32, f32) = (4.0, 11.0);
@@ -90,6 +97,7 @@ const TWINKLE_DEPTH: (f32, f32) = (0.10, 0.40);
 struct Look {
     colour: [f32; 3],
     cross: bool,
+    glow: bool,
     period: f32,
     phase: f32,
     depth: f32,
@@ -131,16 +139,23 @@ impl Heavens {
         for i in 0..STAR_COUNT {
             let s = star(i);
             let bright = ((5.5 - s.magnitude) / 7.0).clamp(0.0, 1.0).powf(1.1);
-            let value = VALUE.0 + (VALUE.1 - VALUE.0) * bright;
+            let glow = s.magnitude < GLOW_MAGNITUDE;
+            let value = if glow {
+                let up = ((GLOW_MAGNITUDE - s.magnitude) / 3.0).clamp(0.0, 1.0);
+                GLOW_VALUE.0 + (GLOW_VALUE.1 - GLOW_VALUE.0) * up
+            } else {
+                VALUE.0 + (VALUE.1 - VALUE.0) * bright
+            };
             let hue = tint(s.colour).map(|c| 1.0 - HUE + HUE * c);
             let top = hue.iter().fold(0.0f32, |a, &b| a.max(b));
             let (period, phase, depth) = twinkle(&mut rng);
             looks.push(Look {
                 colour: hue.map(|c| c / top * value),
-                cross: s.magnitude < CROSS_MAGNITUDE,
+                cross: !glow && s.magnitude < CROSS_MAGNITUDE,
+                glow,
                 period,
                 phase,
-                depth,
+                depth: if glow { depth * GLOW_TWINKLE } else { depth },
             });
         }
         let mut faint = Vec::with_capacity(FAINT);
@@ -162,6 +177,7 @@ impl Heavens {
             looks.push(Look {
                 colour: [1.0 + 0.10 * warmth, 1.0, 1.0 - 0.12 * warmth].map(|t| t * value),
                 cross: false,
+                glow: false,
                 period,
                 phase,
                 depth,
@@ -193,6 +209,7 @@ impl Heavens {
                 tan_el: -1.0,
                 colour: look.colour,
                 cross: look.cross,
+                glow: look.glow,
                 period: look.period,
                 phase: look.phase,
                 depth: look.depth,
@@ -397,7 +414,7 @@ mod tests {
             let s = h
                 .stars
                 .iter()
-                .find(|s| s.tan_el > 0.0 && s.cross && s.colour.iter().sum::<f32>() > 3.0 * 40.0)
+                .find(|s| s.tan_el > 0.0 && s.glow && s.colour.iter().sum::<f32>() > 3.0 * 66.0)
                 .copied();
             s.map(|s| (s.azimuth, s.tan_el))
         };
@@ -455,8 +472,13 @@ mod tests {
             assert!((got_alt - altitude).abs() < 0.5, "HR {hr}: {got_alt} up");
             assert!((got_az - azimuth).abs() < 0.6, "HR {hr}: bearing {got_az}");
         }
-        // Acrux is bright enough to be drawn as a cross.
-        assert!(find(4730).cross);
+        // Acrux is bright enough to glow; Gacrux, the Cross's head, is a cross.
+        assert!(find(4730).glow && !find(4730).cross);
+        assert!(find(4763).cross && !find(4763).glow);
+        // About twenty stars glow, all of them catalogue stars.
+        let glowing = heavens.looks.iter().filter(|l| l.glow).count();
+        assert!((18..=24).contains(&glowing), "{glowing}");
+        assert!(heavens.looks[STAR_COUNT..].iter().all(|l| !l.glow));
     }
 
     #[test]
