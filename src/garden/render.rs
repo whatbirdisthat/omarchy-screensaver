@@ -8,12 +8,14 @@ use std::f32::consts::TAU;
 
 use super::{
     camera::{Drift, Pose},
+    clouds,
     flora::Segment,
     scene::{Ground, Stone, Wall},
     sky::Light,
 };
 use crate::skyfall::{
-    fb::Fb,
+    clouds::QuarterRow,
+    fb::{Fb, MAX_BANDS, costed_starts},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     vector::{Band, End, line},
 };
@@ -153,8 +155,6 @@ pub const FIELD: f32 = 1.31; // 75 degrees
 pub(super) const NEAR: f32 = 0.15;
 /// How far the land is marched, metres.
 const FAR: f32 = 1200.0;
-/// Haze: the fraction of the way to the horizon's colour a thing this far off has gone.
-const HAZE: f32 = 420.0;
 /// The most threads the land march uses.
 pub const MAX_THREADS: usize = 4;
 /// Contours further than this are not drawn.
@@ -202,6 +202,8 @@ pub struct Buffers {
     glow_columns: Vec<f32>,
     /// Per half-resolution column, the rows above this one are left to the sky by the land.
     open: Vec<usize>,
+    /// Per half-resolution row, about what the sky costs to fill: its open pixels and a little.
+    sky_cost: Vec<f32>,
     /// Column-major scratch for the threaded land march: pixels and depths.
     columns: Vec<u32>,
     column_depth: Vec<f32>,
@@ -217,6 +219,7 @@ impl Buffers {
             glow_rows: Vec::new(),
             glow_columns: Vec::new(),
             open: Vec::new(),
+            sky_cost: Vec::new(),
             columns: Vec::new(),
             column_depth: Vec::new(),
             size: (0, 0),
@@ -235,9 +238,17 @@ impl Buffers {
         self.glow_rows = vec![0.0; h];
         self.glow_columns = vec![0.0; w];
         self.open = vec![h; w];
+        self.sky_cost = vec![0.0; h + 1];
         self.columns = vec![0; w * h];
         self.column_depth = vec![f32::INFINITY; w * h];
         self.size = (width, height);
+    }
+}
+
+impl Buffers {
+    /// How far down the sky shows anywhere: the rows below are all land.
+    pub fn sky_extent(&self) -> usize {
+        self.open.iter().copied().max().unwrap_or(0)
     }
 }
 
@@ -304,13 +315,19 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 pub(super) fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
-    let t = 1.0 - (-distance / HAZE).exp();
-    mix(colour, light.horizon, t * 0.85)
+    let t = 1.0 - (-distance / light.haze).exp();
+    mix(colour, light.haze_colour, t * light.haze_most)
 }
 
 /// The sky over the whole half-resolution buffer: a dithered gradient from the horizon's colour
 /// to the zenith's, the sun's glow on its side, and its disc when it is up.
-pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
+pub fn sky(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    clouds: Option<&clouds::Sky>,
+    threads: usize,
+) {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     let sun_elevation = light.altitude.to_radians();
     for y in 0..h {
@@ -351,42 +368,137 @@ pub fn sky(buffers: &mut Buffers, view: &View, light: &Light) {
         mix(light.horizon, [255.0, 236.0, 200.0], 0.8),
         light.peak.min(DISC_CEILING),
     );
+    let Buffers {
+        fb,
+        depth,
+        sky_rows,
+        glow_rows,
+        glow_columns,
+        open,
+        sky_cost,
+        ..
+    } = buffers;
+    let pass = SkyPass {
+        width: w,
+        sky_rows,
+        glow_rows,
+        glow_columns,
+        open,
+        glow: light.glow,
+        disc,
+        disc_colour,
+        clouds,
+        fog: light.fog,
+    };
+    if threads <= 1 {
+        pass.band(&mut fb.pixels[..w * h], &mut depth[..w * h], 0);
+        return;
+    }
+    // A row costs its open pixels: columns whose land starts below it.
+    sky_cost.fill(0.0);
+    for &o in pass.open {
+        sky_cost[o.min(h)] += 1.0;
+    }
+    let mut closed = 0.0;
     for y in 0..h {
-        let row = buffers.sky_rows[y];
-        let glow_row = buffers.glow_rows[y];
-        let base = y * w;
-        // The row's brightest is its colour with the whole glow: if even that is under the
-        // knee, nothing on the row needs easing.
-        // Luma is linear in the glow: the row's own, and the glow's at full strength.
-        let (row_luma, glow_luma) = (luma(row), luma(light.glow));
-        let eases = row_luma + glow_luma * glow_row > SKY_KNEE;
-        for x in 0..w {
-            if y >= buffers.open[x] {
+        closed += sky_cost[y];
+        sky_cost[y] = (w as f32 - closed) + 8.0;
+    }
+    let sky_cost = &sky_cost[..h];
+    let starts = costed_starts(h, threads, |y| sky_cost[y]);
+    let pass = &pass;
+    std::thread::scope(|scope| {
+        let (mut pixels, mut depths) = (&mut fb.pixels[..w * h], &mut depth[..w * h]);
+        for b in 0..MAX_BANDS {
+            let (first, end) = (starts[b], starts[b + 1]);
+            if end <= first {
                 continue;
             }
-            let g = glow_row * buffers.glow_columns[x];
-            // The low sun's glow, and a golden horizon, stay under the sky's ceiling.
-            let k = if eases {
-                sky_ease(row_luma + glow_luma * g)
-            } else {
-                1.0
-            };
-            let mut rgb = [
-                (row[0] + light.glow[0] * g) * k,
-                (row[1] + light.glow[1] * g) * k,
-                (row[2] + light.glow[2] * g) * k,
-            ];
-            if let Some((sx, sy, r)) = disc {
-                let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
-                let d2 = (dx * dx + dy * dy) / (r * r);
-                if d2 < 64.0 {
-                    let halo = 0.35 * (-d2 / 10.0).exp();
-                    let core = (1.5 - d2.sqrt()).clamp(0.0, 1.0);
-                    rgb = mix(rgb, disc_colour, (core + halo).min(1.0));
+            let (these, rest) = std::mem::take(&mut pixels).split_at_mut((end - first) * w);
+            let (these_depths, rest_depths) =
+                std::mem::take(&mut depths).split_at_mut((end - first) * w);
+            (pixels, depths) = (rest, rest_depths);
+            scope.spawn(move || pass.band(these, these_depths, first));
+        }
+    });
+}
+
+/// What the sky's rows share in one frame.
+struct SkyPass<'a> {
+    width: usize,
+    sky_rows: &'a [[f32; 3]],
+    glow_rows: &'a [f32],
+    glow_columns: &'a [f32],
+    open: &'a [usize],
+    glow: [f32; 3],
+    /// The sun's disc on the buffer, centre and radius, if it is in view.
+    disc: Option<(f32, f32, f32)>,
+    disc_colour: [f32; 3],
+    clouds: Option<&'a clouds::Sky>,
+    fog: f32,
+}
+
+impl SkyPass<'_> {
+    /// Fills the open pixels of `pixels` and `depths`, whole rows from `first_row`.
+    fn band(&self, pixels: &mut [u32], depths: &mut [f32], first_row: usize) {
+        let w = self.width;
+        let rows = pixels.len() / w.max(1);
+        let (glow, disc, disc_colour) = (self.glow, self.disc, self.disc_colour);
+        // Luma is linear in the glow: the row's own, and the glow's at full strength.
+        let glow_luma = luma(glow);
+        let clear = 1.0 - self.fog.powf(0.6);
+        for offset in 0..rows {
+            let y = first_row + offset;
+            let row = self.sky_rows[y];
+            let glow_row = self.glow_rows[y];
+            let base = offset * w;
+            let row_luma = luma(row);
+            // The row's brightest is its colour with the whole glow: if even that is under
+            // the knee, nothing on the row needs easing.
+            let eases = row_luma + glow_luma * glow_row > SKY_KNEE;
+            let cloud_row = self
+                .clouds
+                .map(|c| QuarterRow::new(|q| c.row(q), c.size().1, y));
+            for x in 0..w {
+                if y >= self.open[x] {
+                    continue;
                 }
+                let g = glow_row * self.glow_columns[x];
+                // The low sun's glow, and a golden horizon, stay under the sky's ceiling.
+                let k = if eases {
+                    sky_ease(row_luma + glow_luma * g)
+                } else {
+                    1.0
+                };
+                let mut rgb = [
+                    (row[0] + glow[0] * g) * k,
+                    (row[1] + glow[1] * g) * k,
+                    (row[2] + glow[2] * g) * k,
+                ];
+                let mut through = 1.0;
+                if let Some(row) = &cloud_row {
+                    // Fog veils the clouds as it does the sky behind them.
+                    let [cr, cg, cb, t] = row.at(x);
+                    let t = 1.0 - (1.0 - t) * clear;
+                    rgb = [
+                        rgb[0] * t + cr * clear,
+                        rgb[1] * t + cg * clear,
+                        rgb[2] * t + cb * clear,
+                    ];
+                    through = t;
+                }
+                if let Some((sx, sy, r)) = disc {
+                    let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
+                    let d2 = (dx * dx + dy * dy) / (r * r);
+                    if d2 < 64.0 {
+                        let halo = 0.35 * (-d2 / 10.0).exp();
+                        let core = (1.5 - d2.sqrt()).clamp(0.0, 1.0);
+                        rgb = mix(rgb, disc_colour, (core + halo).min(1.0) * through);
+                    }
+                }
+                pixels[base + x] = dither_pixel(rgb, bayer_threshold(x, y));
+                depths[base + x] = f32::INFINITY;
             }
-            buffers.fb.pixels[base + x] = dither_pixel(rgb, bayer_threshold(x, y));
-            buffers.depth[base + x] = f32::INFINITY;
         }
     }
 }
@@ -779,7 +891,7 @@ pub fn lines(
             let near = (1.0 - z / range).clamp(0.0, 1.0);
             mix(
                 haze(colour, light, z),
-                light.horizon,
+                light.haze_colour,
                 1.0 - near * near.sqrt(),
             )
         }
@@ -859,7 +971,8 @@ pub fn lines(
     for segment in segments {
         let at = |z: f32| {
             let out = ((segment.range - z) / (0.25 * segment.range)).clamp(0.0, 1.0);
-            mix(light.horizon, haze(segment.colour, light, z), out).map(|c| c * (0.4 + 0.6 * out))
+            mix(light.haze_colour, haze(segment.colour, light, z), out)
+                .map(|c| c * (0.4 + 0.6 * out))
         };
         draw(
             &mut band,
@@ -909,7 +1022,7 @@ mod tests {
             // sun's core is under its 0.01 %, the sky's wash is not.
             buffers.fit(1920, 1080);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-            sky(&mut buffers, &view, &light);
+            sky(&mut buffers, &view, &light, None, 1);
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let stats = luma_stats(&canvas);
@@ -923,6 +1036,101 @@ mod tests {
                 max <= DISC_CEILING.min(light.peak) + 0.015,
                 "sun at {altitude}: max luma {max} over the disc's ceiling"
             );
+        }
+    }
+
+    #[test]
+    fn fog_swallows_the_far_ash_first_and_clear_air_is_as_before() {
+        use super::super::sky::{CLEAR_HAZE, light};
+        let clear = light(30.0, 0.0);
+        // Clear air hazes toward the horizon as it always has.
+        assert_eq!(clear.fogged(0.0), clear);
+        assert_eq!(clear.haze_colour, clear.horizon);
+        assert_eq!(clear.haze, CLEAR_HAZE);
+        let bark = [60.0, 50.0, 40.0];
+        let gone = |light: &Light, d: f32| {
+            let c = haze(bark, light, d);
+            let all = light.haze_colour;
+            // How far bark at `d` has gone toward the fog's colour.
+            (c[0] - bark[0]) / (all[0] - bark[0])
+        };
+        let (mist, thick) = (clear.fogged(0.3), clear.fogged(0.95));
+        // Near things stay; far ash goes, and further in thick fog than in mist.
+        assert!(gone(&thick, 3.0) < 0.2, "{}", gone(&thick, 3.0));
+        assert!(gone(&thick, 120.0) > 0.95, "{}", gone(&thick, 120.0));
+        assert!(gone(&mist, 120.0) < gone(&thick, 120.0));
+        assert!(gone(&mist, 120.0) > gone(&clear, 120.0) + 0.1);
+        // Mist and fog veil the sky's glow too.
+        assert!(thick.glow.iter().sum::<f32>() < clear.glow.iter().sum::<f32>() * 0.2);
+    }
+
+    #[test]
+    fn clouds_veil_the_sky_and_only_its_rows_are_drawn() {
+        use super::super::{camera::Pose, clouds::Sky, sky::light};
+        let light = light(25.0, 300.0);
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 300f32.to_radians(),
+            pitch: 0.2,
+        };
+        let mut buffers = Buffers::new();
+        buffers.fit(640, 360);
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        let view = View::new(&pose, w, h);
+        let mut clouds = Sky::new(5);
+        // Sky down to row 60 only: the clouds draw quarter rows to 31 and leave the rest.
+        clouds.draw(&view, &light, 40.0, (w, h), 60, 1);
+        let (qw, qh) = clouds.size();
+        assert_eq!((qw, qh), (w / 2, h / 2));
+        let untouched = |q: usize| clouds.row(q).iter().all(|&p| p == [0.0, 0.0, 0.0, 1.0]);
+        assert!((32..qh).all(untouched), "clouds drawn below the sky");
+        let veiled = (0..30)
+            .flat_map(|q| clouds.row(q).iter())
+            .filter(|p| p[3] < 0.9)
+            .count();
+        assert!(veiled > qw * 2, "only {veiled} quarter pixels clouded");
+        // The sky they veil differs from a clear one.
+        let mut clear = Buffers::new();
+        clear.fit(640, 360);
+        sky(&mut clear, &view, &light, None, 1);
+        sky(&mut buffers, &view, &light, Some(&clouds), 1);
+        let differs = (0..w * 50)
+            .filter(|&i| clear.fb.pixels[i] != buffers.fb.pixels[i])
+            .count();
+        assert!(differs > w * 5, "clouds changed {differs} sky pixels");
+    }
+
+    #[test]
+    fn the_sky_is_the_same_on_any_number_of_threads() {
+        use super::super::{camera::Pose, sky::light};
+        // Golden hour into the sun, over a ragged skyline, so the bands are uneven.
+        let light = light(4.0, 290.0);
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 290f32.to_radians(),
+            pitch: 0.05,
+        };
+        let frame = |threads: usize| {
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let (w, h) = (buffers.fb.width, buffers.fb.height);
+            for (x, open) in buffers.open.iter_mut().enumerate() {
+                *open = (h / 3 + (x * 37 % 90)).min(h);
+            }
+            buffers.fb.pixels.fill(7);
+            let view = View::new(&pose, w, h);
+            sky(&mut buffers, &view, &light, None, threads);
+            (buffers.fb.pixels.clone(), buffers.depth.clone())
+        };
+        let one = frame(1);
+        let drew = one.0.iter().filter(|&&p| p != 7).count();
+        assert!(drew > 20_000, "the sky drew {drew} pixels");
+        for threads in [2, 3, 4] {
+            assert!(frame(threads) == one, "{threads} threads drew another sky");
         }
     }
 
