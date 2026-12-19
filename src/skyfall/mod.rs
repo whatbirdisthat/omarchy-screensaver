@@ -495,11 +495,13 @@ impl Scene {
 
     /// Plays the sea reel (`SKYFALL_SHOWCASE=sea`): the run's swell and round in a fresh
     /// breeze, and a king wave from the south whose leading crest lifts the ship a few seconds
-    /// in, then runs on to break on the cliffs the eye rests on. Nothing turns the eye.
+    /// in, then runs on to break on the cliffs the eye rests on. Nothing turns the eye: the
+    /// shower's meteors, which take the eye where they strike, stay away.
     pub fn sea_reel(&mut self) {
         let sea =
             world::Sea::for_run(self.seed).with_wind(SEA_REEL_WIND.0.to_radians(), SEA_REEL_WIND.1);
         self.set_sea(sea);
+        self.shower.scheduled = false;
         let now = self.time;
         self.shower
             .kings
@@ -4371,6 +4373,50 @@ mod tests {
         assert!(sea > w * 20, "{sea}");
         assert_eq!(sky, 0);
         assert!(stats.peak <= 0.55 && stats.max <= 0.55, "{stats:?}");
+    }
+
+    #[test]
+    fn the_sea_reel_lifts_the_ship_then_breaks_in_view_without_turning_the_eye() {
+        for seed in [1u64, 3] {
+            let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+            scene.sea_reel();
+            let (mut heave, mut worst_off, mut highest) = (0.0f32, 0.0f32, 0.0f32);
+            let mut in_view: Option<f64> = None;
+            for _ in 0..(60 * 30) {
+                let before = scene.shower.surf.king_breaks;
+                scene.step(1.0 / 30.0);
+                let view = scene.view();
+                if scene.time < 8.0 {
+                    heave = heave.max(scene.ship.heave);
+                }
+                worst_off = worst_off
+                    .max(camera::wrap_angle(view.yaw - world::rest_azimuth(scene.time)).abs());
+                highest = highest.max(view.pitch);
+                if scene.shower.surf.king_breaks > before && in_view.is_none() {
+                    let (sx, sz) = scene.sea().ship_position(scene.time);
+                    if scene.shower.surf.surges(scene.time).any(|p| {
+                        let bearing = ((p.x - sx) as f32).atan2((p.z - sz) as f32);
+                        camera::wrap_angle(bearing - view.yaw).abs() < 0.55
+                    }) {
+                        in_view = Some(scene.time);
+                    }
+                }
+            }
+            eprintln!(
+                "SEAREEL seed {seed}: heave {heave:.2} m by 8 s, eye at most {:.1} deg off its rest and {:.1} up, first break in view {in_view:?}",
+                worst_off.to_degrees(),
+                highest.to_degrees()
+            );
+            assert!(heave > 2.0, "seed {seed}: {heave}");
+            assert!(
+                worst_off < 0.25 && highest < 0.2,
+                "seed {seed}: {worst_off} {highest}"
+            );
+            assert!(
+                in_view.is_some_and(|t| t < 45.0),
+                "seed {seed}: {in_view:?}"
+            );
+        }
     }
 
     /// `cargo test --release --lib sea_reel_probe -- --ignored --nocapture`: the sea reel's
