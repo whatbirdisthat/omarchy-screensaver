@@ -1102,6 +1102,14 @@ impl Glass {
         }
     }
 
+    /// Where the plants stand on the ground (x, z), but for the vines, which hang.
+    pub fn plant_spots(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.plants
+            .iter()
+            .filter(|p| p.kind != Kind::Vine)
+            .map(|p| [p.x, p.z])
+    }
+
     /// The colour of plant `k`'s sap, sRGB at full glow: its pollen floats in it.
     pub fn sap_of(&self, k: usize) -> [f32; 3] {
         let p = &self.plants[k];

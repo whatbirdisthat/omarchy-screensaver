@@ -3,11 +3,14 @@
 //! dry-stone wall across it, the sky lit by the real sun at the station, the camera drifting
 //! round at eye height, and the clock. Weather is read and smoothed, not yet drawn.
 
+pub mod bloom;
 pub mod camera;
 pub mod clock;
 pub mod clouds;
 pub mod config;
+pub mod cracks;
 pub mod flora;
+pub mod fog;
 pub mod gaze;
 pub mod glass;
 pub mod heavens;
@@ -19,6 +22,7 @@ pub mod pool;
 pub mod rain;
 pub mod render;
 pub mod scene;
+pub mod shafts;
 pub mod sky;
 pub mod weather;
 pub mod wind;
@@ -66,7 +70,19 @@ pub struct Garden {
     /// The faerie garden's glass plants.
     glass: glass::Glass,
     mycelium: mycelium::Mycelium,
+    /// The mycelium's cracks in view this frame.
+    cracks: cracks::Cracks,
     lights: lights::Lights,
+    /// The faerie fog, the light shafts through it and the bloom round what glows.
+    fog: fog::Fog,
+    shafts: shafts::Shafts,
+    bloom: bloom::Bloom,
+    /// The time in those three over the frames profiled, for the report: fog, shafts, bloom;
+    /// and how many frames.
+    atmosphere_ms: [f64; 3],
+    atmosphere_frames: u32,
+    /// Frames the atmosphere has been worked out for: its passes alternate rows.
+    atmosphere_tick: u64,
     clouds: clouds::Sky,
     heavens: heavens::Heavens,
     /// The eye's slow looks up at the night sky.
@@ -208,6 +224,7 @@ impl Garden {
         let flora = Flora::new(seed, &ground);
         let glass = glass::Glass::new(seed, &ground, &drift, &wall, &flora.ash);
         let mycelium = mycelium::Mycelium::new(seed, &ground);
+        let fog = fog::Fog::new(seed, &ground, glass.plant_spots());
         let heavens =
             heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
         let real = system_time();
@@ -237,8 +254,15 @@ impl Garden {
             wall,
             flora,
             glass,
+            cracks: cracks::Cracks::new(&mycelium),
             mycelium,
             lights: lights::Lights::new(seed),
+            fog,
+            shafts: shafts::Shafts::new(),
+            bloom: bloom::Bloom::new(),
+            atmosphere_ms: [0.0; 3],
+            atmosphere_frames: 0,
+            atmosphere_tick: 0,
             clouds: clouds::Sky::new(seed),
             heavens,
             gaze: {
@@ -372,6 +396,13 @@ impl Garden {
     }
 
     /// How many floating lights are aloft now: embers, pollen and fireflies together.
+    /// The fog's mean veil over the last frame, and how much glow its bloom gathered: for
+    /// tests.
+    pub fn atmosphere(&self) -> (f32, f32) {
+        let glow = self.bloom.glow.iter().map(|g| g[0] + g[1] + g[2]).sum();
+        (self.fog.mean_veil(), glow)
+    }
+
     pub fn lights_aloft(&self) -> usize {
         self.lights.alive().iter().sum()
     }
@@ -469,6 +500,11 @@ impl Garden {
         sample[stage_index(Stage::Clouds)] += clouds_ms;
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
         mark(Stage::TerrainVertices, &mut sample);
+        // The cracks in the earth, before anything stands over them.
+        self.cracks
+            .prepare(&view, &light, &self.mycelium, self.time);
+        self.cracks.fill(&mut self.buffers, &light, &self.pool);
+        mark(Stage::ComposeThreads, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
         mark(Stage::LayerLow, &mut sample);
@@ -494,6 +530,41 @@ impl Garden {
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
+        // The bloom round what glows, the shafts toward the moon or the low sun, and the fog,
+        // laid over the frame together before it is doubled.
+        // Each pass works half its rows a frame, alternately: all of them on the first.
+        let parity = (self.atmosphere_tick > 0).then_some((self.atmosphere_tick & 1) as usize);
+        self.atmosphere_tick += 1;
+        let started = Instant::now();
+        let shafts_due = shafts::strength(&light, self.time) > 0.0;
+        self.bloom
+            .gather(&self.buffers, (&light, shafts_due), parity, &self.pool);
+        let bloom_ms = ms(started);
+        let started = Instant::now();
+        self.shafts
+            .render((&view, &light), self.time, &self.bloom, parity, &self.pool);
+        let shafts_ms = ms(started);
+        let started = Instant::now();
+        self.fog.advance(self.time, &wind);
+        self.fog.render(
+            (&self.buffers, &view, &light),
+            (&self.bloom, &self.shafts),
+            &self.ground,
+            parity,
+            &self.pool,
+        );
+        self.fog.compose(&mut self.buffers, &light, &self.pool);
+        let fog_ms = ms(started);
+        if self.profile.is_some() {
+            self.atmosphere_frames += 1;
+            for (total, t) in self
+                .atmosphere_ms
+                .iter_mut()
+                .zip([fog_ms, shafts_ms, bloom_ms])
+            {
+                *total += f64::from(t);
+            }
+        }
         render::upscale(&self.buffers.fb, canvas, width, height, &self.pool);
         mark(Stage::Compose, &mut sample);
         // The stars, the planets, the figures and the moon, where the sky shows.
@@ -518,16 +589,8 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::TerrainLines, &mut sample);
-        render::mycelium(
-            canvas,
-            (width, height),
-            &self.buffers,
-            &view,
-            &light,
-            &self.mycelium,
-            self.time,
-            &self.pool,
-        );
+        self.cracks
+            .lips(canvas, (width, height), &self.buffers, &self.pool);
         mark(Stage::ComposeThreads, &mut sample);
         rain::draw(
             canvas,
@@ -568,13 +631,26 @@ impl Garden {
     }
 }
 
+impl Drop for Garden {
+    /// With the profile on, the faerie atmosphere's share of each frame, which the profile's
+    /// sixteen stages have no room for: they all count in compose+upscale.
+    fn drop(&mut self) {
+        if self.profile.is_some() {
+            let frames = f64::from(self.atmosphere_frames.max(1));
+            for (name, total) in ["fog", "shafts", "bloom"].iter().zip(self.atmosphere_ms) {
+                eprintln!("profile stage=garden.{name} avg_ms={:.3}", total / frames);
+            }
+        }
+    }
+}
+
 /// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
 /// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
 /// terrain.vertices the wall's stones, layer.low the ash trunks, layer.mid the crowns,
 /// layer.high the glass plants, objects.draw the ash limbs made ready, compose+upscale the
 /// doubling into the canvas, sun the night sky's points and the moon, terrain.lines the stone
 /// outlines and the limbs, stars the rain, objects.list the clock, clouds the clouds,
-/// clouds.threads the floating lights and compose.threads the mycelium's threads.
+/// clouds.threads the floating lights and compose.threads the mycelium's cracks.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
