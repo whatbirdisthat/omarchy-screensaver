@@ -76,7 +76,8 @@ fn glow_table(rng: &mut Rng) -> Vec<[u8; 2]> {
             let wide = 1.0 - noise.noise2(x / 2.4, z / 2.4).abs();
             let fine = 1.0 - noise.noise2(x / 1.1 + 31.0, z / 1.1 - 17.0).abs();
             let patches = smoothstep(-0.25, 0.35, noise.noise2(x / 9.0 + 100.0, z / 9.0));
-            let vein = (smoothstep(0.9, 0.985, wide) + 0.5 * smoothstep(0.93, 0.99, fine)).min(1.0)
+            let vein = (smoothstep(0.95, 0.995, wide) + 0.5 * smoothstep(0.97, 0.997, fine))
+                .min(1.0)
                 * patches;
             let moss: f32 = pools
                 .iter()
@@ -157,8 +158,19 @@ impl Ground {
         if !(gx >= 0.0 && gz >= 0.0 && gx < VEIN_GRID as f32 && gz < VEIN_GRID as f32) {
             return (0.0, 0.0);
         }
-        let [v, m] = self.glow[gz as usize * VEIN_GRID + gx as usize];
-        (f32::from(v) / 255.0, f32::from(m) / 255.0)
+        // Bilinear between the four texels round the point, so near veins stay smooth.
+        let (fx, fz) = ((gx - 0.5).max(0.0), (gz - 0.5).max(0.0));
+        let (i, j) = (fx as usize, fz as usize);
+        let (i1, j1) = ((i + 1).min(VEIN_GRID - 1), (j + 1).min(VEIN_GRID - 1));
+        let (tx, tz) = (fx - i as f32, fz - j as f32);
+        let at = |i: usize, j: usize| self.glow[j * VEIN_GRID + i].map(f32::from);
+        let (a, b, c, d) = (at(i, j), at(i1, j), at(i, j1), at(i1, j1));
+        let lerp = |k: usize| {
+            let top = a[k] + (b[k] - a[k]) * tx;
+            let bottom = c[k] + (d[k] - c[k]) * tx;
+            (top + (bottom - top) * tz) / 255.0
+        };
+        (lerp(0), lerp(1))
     }
 
     fn grid_point(i: usize, j: usize) -> (f32, f32) {
