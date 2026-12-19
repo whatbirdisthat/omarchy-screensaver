@@ -156,6 +156,40 @@ pub fn bubbles(along: f32, across: f32) -> f32 {
     (skin * skin + inside).min(1.0)
 }
 
+/// Raindrops on wet glass, at a point `along` the tube in tube radii and `across` it from -1
+/// to 1, on a tube of `seed`, at `time` seconds, with the glass `wet` (0..=1): 0..=1, a soft
+/// bright bead at each drop. Measured in radii, a bead is a bead on a thin stem or a thick
+/// trunk alike. The drops sit in cells, three across the tube and one each one and a half
+/// radii along it, more of them filled the wetter it is; each column of cells slides slowly
+/// down the tube at its own pace, and each drop catches the light a little more or less over
+/// several seconds.
+#[inline]
+pub fn droplets(along: f32, across: f32, seed: f32, time: f32, wet: f32) -> f32 {
+    const ALONG: f32 = 1.0 / 1.5;
+    const ACROSS: f32 = 3.0;
+    let x = ((across + 1.0) * 0.5 * ACROSS).clamp(0.0, ACROSS - 1e-3);
+    let column = x.floor();
+    let h = hash2(column as i32, (seed * 4096.0) as i32);
+    // Down the tube, radii a second: along it grows from the root up.
+    let slide = 0.3 + 0.7 * unit(h);
+    let y = (along + slide * time) * ALONG;
+    let cell = y.floor();
+    let k = hash2(cell as i32, h as i32);
+    if unit(k) >= 0.5 * wet {
+        return 0.0;
+    }
+    let (cx, cy) = (0.3 + 0.4 * unit(k >> 11), 0.3 + 0.4 * unit(k >> 21));
+    // Longer down the tube than across it, as a drop clings.
+    let (dx, dy) = ((x - column - cx) / 0.3, (y - cell - cy) / 0.24);
+    let d2 = dx * dx + dy * dy;
+    if d2 >= 1.0 {
+        return 0.0;
+    }
+    let rate = 0.6 + 1.2 * unit(hash2(k as i32, 7));
+    let twinkle = 0.7 + 0.3 * (time * rate + std::f32::consts::TAU * unit(k >> 5)).sin();
+    (1.0 - d2) * twinkle
+}
+
 #[inline]
 fn hash2(x: i32, y: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841);

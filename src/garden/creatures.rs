@@ -231,6 +231,10 @@ pub struct Creatures {
     happening: Option<Happening>,
     flock_goals: [[f32; 3]; FLOCKS],
     lines: Vec<Line>,
+    /// How much rain and wind keep each kind in shelter: the share of them that stay out.
+    out: [f32; 5],
+    /// Whether it rains enough that no spores fall.
+    raining: bool,
 }
 
 fn ease(x: f32) -> f32 {
@@ -302,7 +306,20 @@ impl Creatures {
             happening: None,
             flock_goals: [[0.0; 3]; FLOCKS],
             lines: Vec::with_capacity(MOST_LINES),
+            out: [1.0; 5],
+            raining: false,
         }
+    }
+
+    /// Keeps some of them in shelter from `rain` (mm an hour) and `wind` (km an hour): the moths
+    /// and the drifters most, the hoppers hardly at all.
+    pub fn shelter(&mut self, rain: f32, wind: f32) {
+        let r = 1.0 - (-rain.max(0.0) / 1.2).exp();
+        let w = ((wind - 15.0) / 30.0).clamp(0.0, 1.0);
+        // Glimmers, hoppers, drifters, wisps, moths.
+        let (by_rain, by_wind) = ([0.3, 0.2, 0.6, 0.3, 0.7], [0.3, 0.0, 0.5, 0.6, 0.6]);
+        self.out = std::array::from_fn(|k| (1.0 - by_rain[k] * r - by_wind[k] * w).max(0.1));
+        self.raining = rain > 0.3;
     }
 
     /// Runs every event in turn from `time`, as a showcase does from its start.
@@ -362,7 +379,9 @@ impl Creatures {
         self.glow = glass::emission(light.altitude);
         // A few by day, all of them at night.
         let presence = 0.2 + 0.8 * share;
-        self.allowed = COUNTS.map(|n| (n as f32 * presence).round() as usize);
+        let out = self.out;
+        self.allowed =
+            std::array::from_fn(|k| (COUNTS[k] as f32 * presence * out[k]).round() as usize);
         self.schedule(time, view, ground, (share, gazing));
         let tw = time.rem_euclid(10_000.0) as f32;
         for f in 0..FLOCKS {
@@ -515,6 +534,9 @@ impl Creatures {
         let shown: u32 = self.begun.iter().sum();
         let k = if self.showcase && (shown as usize) < EVENTS.len() {
             shown as usize
+        } else if self.raining {
+            // No spores fall in the rain.
+            self.rng.below(EVENTS.len() - 1)
         } else {
             self.rng.below(EVENTS.len())
         };
@@ -1288,6 +1310,60 @@ mod tests {
             day.glow,
             night.glow
         );
+    }
+
+    /// Runs the creatures for `seconds` at night in `rain` and `wind`, `steps` updates a second.
+    fn sheltering(rain: f32, wind: f32, seconds: f32, steps: f32) -> Creatures {
+        let (ground, glass) = world();
+        let view = view_over(&ground);
+        let mut creatures = Creatures::new(5, false);
+        let light = sky::light(-25.0, 90.0);
+        let mut t = 0.0;
+        while t < f64::from(seconds) {
+            creatures.shelter(rain, wind);
+            creatures.update(t, &view, &light, &Wind::still(), (&ground, &glass, false));
+            t += f64::from(1.0 / steps);
+        }
+        creatures
+    }
+
+    #[test]
+    fn rain_and_wind_send_the_moths_and_drifters_to_shelter_and_keep_the_spores_away() {
+        let fair = sheltering(0.0, 5.0, 20.0, 30.0).alive();
+        let wet = sheltering(4.0, 5.0, 20.0, 30.0).alive();
+        let windy = sheltering(0.0, 45.0, 20.0, 30.0).alive();
+        let (moths, drifters, hoppers) = (
+            Kind::Moth as usize,
+            Kind::Drifter as usize,
+            Kind::Hopper as usize,
+        );
+        for (name, out) in [("rain", wet), ("wind", windy)] {
+            assert!(
+                2 * out[moths] < fair[moths],
+                "{name}: moths {} of {}",
+                out[moths],
+                fair[moths]
+            );
+            assert!(
+                3 * out[drifters] < 2 * fair[drifters],
+                "{name}: drifters {} of {}",
+                out[drifters],
+                fair[drifters]
+            );
+        }
+        // The hoppers hardly mind.
+        assert!(
+            10 * wet[hoppers] >= 7 * fair[hoppers] && windy[hoppers] + 1 >= fair[hoppers],
+            "hoppers {fair:?} {wet:?} {windy:?}"
+        );
+        // Over an hour of rain, events come but never the spores.
+        let hour = sheltering(4.0, 5.0, 3600.0, 4.0);
+        let begun = hour.begun();
+        assert!(begun.iter().sum::<u32>() >= 10, "{begun:?}");
+        assert_eq!(begun[Event::Spores as usize], 0, "{begun:?}");
+        // And in fair weather they do come.
+        let fair_hour = sheltering(0.0, 5.0, 3600.0, 4.0).begun();
+        assert!(fair_hour[Event::Spores as usize] > 0, "{fair_hour:?}");
     }
 
     #[test]
