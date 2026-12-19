@@ -1470,16 +1470,28 @@ impl Frame<'_> {
         let mut sap = core * (0.15 + 0.85 * pulse) * sh.emit * m.sap;
         let mut body = (0.15 + 0.35 * t) * sh.emit * m.body;
         // Rain beads on wet glass and catches its own glow and the sky's light.
-        let mut bead = 0.0;
-        if sh.wet > 0.0 {
+        let (mut bead, mut rim_dark) = (0.0, 0.0);
+        // Not on a segment's round ends, where across runs round the end rather than over it.
+        if sh.wet > 0.0 && along > 0.0 && along < 1.0 {
             let side = if qx * seg.ab[1] - qy * seg.ab[0] >= 0.0 {
                 1.0
             } else {
                 -1.0
             };
             let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along).max(0.005);
-            bead = materials::droplets(s / radius, side * u, seg.phase, sh.drip, sh.wet)
-                * (1.0 * sh.emit + 0.5 * sh.ambient + 1.5 * sh.glint);
+            let pixels = seg.r[0] + (seg.r[1] - seg.r[0]) * along;
+            // On a wide tube the drops keep to about a near stem's size on the screen.
+            let fine = (pixels / 8.0).max(1.0);
+            let drop = materials::droplets(
+                s / radius * fine,
+                side * u * fine,
+                seg.phase,
+                sh.drip,
+                sh.wet,
+            );
+            bead = drop.max(0.0) * (1.0 * sh.emit + 0.5 * sh.ambient + 1.5 * sh.glint);
+            // The dark rims only where a drop spans pixels enough to show one: on a near tube.
+            rim_dark = (-drop).max(0.0) * ((pixels - 3.0) / 4.0).clamp(0.0, 1.0);
         }
         if sh.cascade[1] > 0.0 {
             // The cascade's bright front, half a metre deep, lighting the sap and the glass.
@@ -1519,6 +1531,11 @@ impl Frame<'_> {
                     + BEAD[k] * bead
                     + glint);
         }
+        let c = if rim_dark > 0.0 {
+            c.map(|v| v * (1.0 - 0.6 * rim_dark))
+        } else {
+            c
+        };
         let c = cap_luma(c, sh.cap);
         // The edge, anti-aliased over what was there; a soft material fades out over its
         // whole radius, like a puff of glowing fog.
@@ -1834,14 +1851,35 @@ mod tests {
             damp.len(),
             soaked.len()
         );
-        // Two seconds on, the beads have moved.
-        let (later, _) = beads(1.0, 7.0);
+        // Three seconds on, the beads have moved.
+        let (later, _) = beads(1.0, 8.0);
         let kept = later.iter().filter(|i| soaked.contains(i)).count();
         assert!(
             kept * 10 < later.len() * 7,
             "{kept} of {} in place",
             later.len()
         );
+    }
+
+    #[test]
+    fn near_beads_have_dark_rims_and_far_ones_do_not() {
+        // A wide tube's drops each sit in a darker ring, so they read as beads; on a thin far
+        // tube a ring would be under a pixel, so it is left out and nothing darkens.
+        let behind = 0xff08_0a10;
+        let darkened = |radius: f32| {
+            let seg = || Seg {
+                own: 0.4,
+                ..lone_segment(Material::Glass, radius)
+            };
+            let dry = draw_alone(seg(), behind);
+            let wet = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 5.0));
+            (0..dry.len())
+                .filter(|&i| luma(unpack(wet[i])) < luma(unpack(dry[i])) - 0.02)
+                .count()
+        };
+        let near = darkened(12.0);
+        assert!(near >= 20, "{near} rim pixels on a near tube");
+        assert_eq!(darkened(2.5), 0);
     }
 
     #[test]
