@@ -1610,7 +1610,7 @@ impl Shower {
                 if let (Some(a), Some(b)) = (place(from), place(to)) {
                     push(
                         out,
-                        Draw::Line(
+                        Draw::Streak(
                             End {
                                 x: a.0,
                                 y: a.1,
@@ -1899,7 +1899,7 @@ impl Shower {
                 if let Some(q) = place(back) {
                     push(
                         out,
-                        Draw::Line(
+                        Draw::Streak(
                             End {
                                 x: q.0,
                                 y: q.1,
@@ -2216,7 +2216,7 @@ fn approach(
     if let Some(a) = place(tail) {
         push(
             out,
-            Draw::Line(
+            Draw::Streak(
                 End {
                     x: a.0,
                     y: a.1,
@@ -3393,7 +3393,7 @@ mod tests {
     }
 
     /// The darkest a meteor of `kind`, spawned at `now` over seed `seed`'s shower and drawn
-    /// every 1/15 s for `seconds` over a plain sky of `sky` (red, green, blue) under `mood`,
+    /// every 1/10 s for `seconds` over a plain sky of `sky` (red, green, blue) under `mood`,
     /// leaves any pixel against the same frame drawn by the same shower without it: the most
     /// luma it takes away (0 if it never does), when, and how many pixels it lit at all.
     fn darkest(
@@ -3411,15 +3411,18 @@ mod tests {
         let mut without = Shower::new(seed);
         without.scheduled = false;
         // Straight ahead at rest, so it is in view.
-        shower.inject(kind, Some((0.0, -1.0)), now + kind.lead());
-        let (w, h) = (960usize, 540usize);
-        let focal = 685.0f32;
-        let horizon = 0.7 * h as f32;
+        // An airburst takes its distance as given; the rest choose their own for none.
+        let place = (kind != Kind::Airburst).then_some((0.0, -1.0));
+        shower.inject(kind, place, now + kind.lead());
+        // Tall, to the zenith's half-way: a burn-up can be high.
+        let (w, h) = (480usize, 480usize);
+        let focal = 342.0f32;
+        let horizon = 0.9 * h as f32;
         let (mut out, mut out_without) = (Vec::new(), Vec::new());
         let mut pixels = vec![0u8; w * h * 4];
         let mut behind = vec![0u8; w * h * 4];
         let (mut worst, mut when, mut lit) = (0.0f32, 0.0, 0);
-        let dt = 1.0 / 15.0;
+        let dt = 1.0 / 10.0;
         let mut time = now - 0.5;
         while time < now + seconds {
             shower.step(time, dt, &terrain, 0.0, 0.0);
@@ -3441,8 +3444,8 @@ mod tests {
                     )
                 })
             };
-            shower.draw_list(time, mood, 0.5, 1.0, &place, &mut out);
-            without.draw_list(time, mood, 0.5, 1.0, &place, &mut out_without);
+            shower.draw_list(time, mood, 0.25, 1.0, &place, &mut out);
+            without.draw_list(time, mood, 0.25, 1.0, &place, &mut out_without);
             for (canvas, items) in [(&mut pixels, &out), (&mut behind, &out_without)] {
                 for px in canvas.chunks_exact_mut(4) {
                     px.copy_from_slice(&[sky[2], sky[1], sky[0], 255]);
@@ -3468,14 +3471,22 @@ mod tests {
     }
 
     #[test]
-    fn a_skips_or_a_breakups_trains_never_draw_darker_than_the_sky_behind_them() {
+    fn a_meteors_train_never_draws_darker_than_the_sky_behind_it() {
         use super::super::mood::{GLOAMING, NIGHT};
         for (mood, sky) in [(&NIGHT, [30u8, 25, 55]), (&GLOAMING, [120, 105, 170])] {
-            for (kind, seconds) in [(Kind::Skip, 6.0 + 3.5), (Kind::Breakup, 2.6 + 9.0)] {
+            for (kind, seconds) in [
+                (Kind::Skip, 6.0 + 3.5),
+                (Kind::Breakup, 2.6 + 9.0),
+                (Kind::BurnUp, 1.5),
+                (Kind::Airburst, 1.6 + 2.0),
+                // (A low grazer's and a ground strike's approach draw through the same
+                // streak as these.)
+                (Kind::Earthgrazer, 9.5),
+            ] {
                 for seed in [1, 4, 9] {
                     let (worst, when, lit) = darkest(kind, seed, 40.0, seconds, mood, sky);
                     // Shown (it lit pixels), and never darker than the sky, at any age.
-                    assert!(lit > 200, "{kind:?} seed {seed}: lit {lit}");
+                    assert!(lit > 40, "{kind:?} seed {seed}: lit {lit}");
                     assert!(
                         worst <= 1.0 / 255.0,
                         "{kind:?} seed {seed} at {when:.2}: {worst}"
