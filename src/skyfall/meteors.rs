@@ -6,6 +6,7 @@
 //! in fixed pools, and drawn each frame from a list of lines, squares and glows.
 
 use super::{
+    breakup::{self, Fragments, Landing, Ripples},
     camera::wrap_angle,
     clouds::{CloudLight, MAX_LIGHTS},
     king::Kings,
@@ -213,6 +214,11 @@ pub enum Kind {
     Earthgrazer,
     /// A meteor skimming low, through the clouds, lighting them as it goes.
     LowGrazer,
+    /// A meteor grazing the upper air far off, swelling at its lowest, climbing back out.
+    Skip,
+    /// A meteor coming in low over the cove, breaking into fragments that burn out or fall
+    /// into the water.
+    Breakup,
 }
 
 impl Kind {
@@ -226,6 +232,8 @@ impl Kind {
             "coast" => Self::Coast,
             "earthgrazer" => Self::Earthgrazer,
             "lowgrazer" => Self::LowGrazer,
+            "skip" => Self::Skip,
+            "breakup" => Self::Breakup,
             _ => return None,
         })
     }
@@ -246,6 +254,8 @@ impl Kind {
     fn aftermath(self) -> f64 {
         match self {
             Self::BurnUp | Self::Earthgrazer | Self::LowGrazer => 0.0,
+            Self::Skip => f64::from(breakup::TRAIN_LIFE),
+            Self::Breakup => f64::from(breakup::HANDOVER),
             Self::Airburst => 3.0,
             Self::Mountain | Self::Prairie => 16.0,
             Self::Ocean | Self::Coast => 12.0,
@@ -261,6 +271,8 @@ impl Kind {
             Self::Ocean | Self::Coast => APPROACH,
             Self::Earthgrazer => GRAZER_TIME,
             Self::LowGrazer => LOW_GRAZER_TIME,
+            Self::Skip => breakup::SKIP_TIME,
+            Self::Breakup => breakup::BREAKUP_TIME,
         }
     }
 }
@@ -321,7 +333,16 @@ impl Event {
 
     /// Where the meteor's head is at `time`.
     pub fn head(&self, time: f64) -> Point {
-        self.from.lerp(self.to, self.progress(time))
+        let s = self.progress(time);
+        let point = self.from.lerp(self.to, s);
+        if self.kind == Kind::Skip {
+            Point {
+                y: breakup::skip_height(s),
+                ..point
+            }
+        } else {
+            point
+        }
     }
 
     /// Its travel over the ground, a unit vector east and north.
@@ -485,6 +506,15 @@ pub struct Shower {
     /// King waves rolling in now and then, and whether they come by themselves.
     pub kings: Kings,
     pub kings_scheduled: bool,
+    /// A breakup's fragments in flight, and the fallers' splashes on the water.
+    pub fragments: Fragments,
+    pub ripples: Ripples,
+    /// Skips and breakups come on their own clock and from their own stream of chances, so
+    /// the notable events and the eye's following of them are as they were: when the next
+    /// comes, and how many of each (skip, breakup) have come.
+    next_shallow: f64,
+    shallow_rng: Rng,
+    pub shallow: [u32; 2],
 }
 
 /// The unit vector a meteor comes from: one of the radiants, turned a little; the south's
@@ -529,6 +559,9 @@ impl Shower {
         let next_burn = f64::from(rng.range(2.0, 8.0));
         let next_notable = f64::from(rng.range(FIRST_NOTABLE.0, FIRST_NOTABLE.1));
         let swell = (f64::from(rng.unit()), f64::from(rng.unit()));
+        let mut shallow_rng = Rng::new(seed ^ 0x534b_4950);
+        let next_shallow =
+            f64::from(shallow_rng.range(breakup::SHALLOW_FIRST.0, breakup::SHALLOW_FIRST.1));
         Self {
             rng,
             events: [None; MAX_EVENTS],
@@ -552,6 +585,11 @@ impl Shower {
             sea: TODAY,
             kings: Kings::new(seed),
             kings_scheduled: true,
+            fragments: Fragments::default(),
+            ripples: Ripples::default(),
+            next_shallow,
+            shallow_rng,
+            shallow: [0; 2],
         }
     }
 
@@ -644,6 +682,12 @@ impl Shower {
             self.splash.king_breaker(point, seaward, height, cliff);
         }
         self.move_particles(dt as f32);
+        let mut landed: [Option<Landing>; 4] = [None; 4];
+        self.fragments.step(dt as f32, terrain, &mut landed);
+        for landing in landed.into_iter().flatten() {
+            self.ripples.start(landing, now);
+        }
+        self.ripples.step(now);
         self.splash.step(now, dt as f32, at);
     }
 
@@ -719,6 +763,18 @@ impl Shower {
     }
 
     fn schedule(&mut self, now: f64, terrain: &Terrain, heave: f32) {
+        if now >= self.next_shallow {
+            // From its own stream: the shower's own draws, and so all else, are untouched.
+            let breaks = self.shallow_rng.unit() < breakup::BREAKUP_SHARE;
+            let kind = if breaks { Kind::Breakup } else { Kind::Skip };
+            let u = self.shallow_rng.unit().max(1e-6);
+            let gap = (-u.ln() * breakup::SHALLOW_MEAN)
+                .clamp(breakup::SHALLOW_CLAMP.0, breakup::SHALLOW_CLAMP.1);
+            if self.spawn(kind, now, None, terrain, heave) {
+                self.shallow[usize::from(breaks)] += 1;
+            }
+            self.next_shallow = now + f64::from(gap);
+        }
         let rate = self.swell_rate(now);
         if now >= self.next_burn {
             self.spawn(Kind::BurnUp, now, None, terrain, heave);
@@ -841,7 +897,14 @@ impl Shower {
         terrain: &Terrain,
         heave: f32,
     ) -> bool {
-        let Some(slot) = self.events.iter().position(Option::is_none) else {
+        // A skip or a breakup takes the last free slot: it never moves another event's place
+        // in the order they are stepped and struck.
+        let free = if matches!(kind, Kind::Skip | Kind::Breakup) {
+            self.events.iter().rposition(Option::is_none)
+        } else {
+            self.events.iter().position(Option::is_none)
+        };
+        let Some(slot) = free else {
             return false;
         };
         if kind.is_ocean() {
@@ -856,7 +919,13 @@ impl Shower {
         }
         let at = eye(&self.sea, now, heave);
         let rest = ship::rest_azimuth(now);
-        let mut rng = Rng::new(self.rng.next_u64());
+        // A skip's or a breakup's chances are its own (the reel's and the hook's too), so the
+        // shower's stream, and every other event, is as it would have been without it.
+        let mut rng = Rng::new(if matches!(kind, Kind::Skip | Kind::Breakup) {
+            self.shallow_rng.next_u64()
+        } else {
+            self.rng.next_u64()
+        });
         let r = radiant(&mut rng, None);
         let azimuth = rest + place.map_or_else(|| rng.range(-0.55, 0.55), |p| p.0);
         let (sa, ca) = azimuth.sin_cos();
@@ -941,6 +1010,92 @@ impl Shower {
                     struck: false,
                 }
             }
+            Kind::Skip => {
+                // Across the sky far off, square to the line of sight, either way.
+                let distance = place.map(|p| p.1).filter(|&d| d > 0.0).unwrap_or_else(|| {
+                    rng.range(breakup::SKIP_DISTANCE.0, breakup::SKIP_DISTANCE.1)
+                });
+                // Centred near the eye's rest, so most of its sweep is in view.
+                let bearing = match place {
+                    Some(_) => azimuth,
+                    None => rest + 0.35 * wrap_angle(azimuth - rest),
+                };
+                let (sa, ca) = bearing.sin_cos();
+                let centre = Point {
+                    x: at.x + f64::from(sa * distance),
+                    y: 0.0,
+                    z: at.z + f64::from(ca * distance),
+                };
+                let side = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+                let half = distance * breakup::SKIP_SWEEP.tan() * side;
+                Event {
+                    kind,
+                    start: now,
+                    strike: now + breakup::SKIP_TIME,
+                    from: centre.offset([-ca * half, breakup::skip_height(0.0), sa * half]),
+                    to: centre.offset([ca * half, breakup::skip_height(1.0), -sa * half]),
+                    size: size.max(0.75),
+                    struck: false,
+                }
+            }
+            Kind::Breakup => {
+                // Its fragments aim at open water in the cove, on this bearing or near it,
+                // near the eye's rest.
+                let azimuth = rest
+                    + wrap_angle(azimuth - rest)
+                        .clamp(-breakup::BREAKUP_BEARING, breakup::BREAKUP_BEARING)
+                        * if place.is_some() { 1.0 } else { 0.35 };
+                // Which way it crosses the view (its water lies back along it), how steeply,
+                // and how high it breaks.
+                let side = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+                let (cross, angle, height) = (
+                    rng.range(breakup::BREAKUP_CROSS.0, breakup::BREAKUP_CROSS.1) * side,
+                    rng.range(breakup::BREAKUP_ANGLE.0, breakup::BREAKUP_ANGLE.1),
+                    rng.range(breakup::BREAKUP_HEIGHT.0, breakup::BREAKUP_HEIGHT.1),
+                );
+                let (sg, cg) = angle.sin_cos();
+                // The first bearing near this one with water for its fallers and its break in
+                // view, over low ground.
+                let found = (0..=2 * TARGET_STEPS).find_map(|k| {
+                    let step = if k % 2 == 1 { 1.0 } else { -1.0 };
+                    let bearing = azimuth + step * TARGET_STEP * k.div_ceil(2) as f32;
+                    if k > 0 && wrap_angle(bearing - rest).abs() > breakup::BREAKUP_BEARING {
+                        return None;
+                    }
+                    let (s, c) = (bearing - side * breakup::BREAKUP_LEAD).sin_cos();
+                    let water = match place {
+                        Some((_, d)) if d > 0.0 => at.offset([s * d, -at.y, c * d]),
+                        _ => breakup::aim(at, s, c, terrain, &mut rng)?,
+                    };
+                    // Over the ground: across the view, a little towards the eye, towards
+                    // its water.
+                    let (sx, cx) = (direction(water, at).0 + cross).sin_cos();
+                    let burst = water.offset([
+                        -sx * breakup::BREAKUP_REACH,
+                        height,
+                        -cx * breakup::BREAKUP_REACH,
+                    ]);
+                    let low = terrain.ground_at(burst.x, burst.z)[0] < breakup::BREAKUP_GROUND;
+                    let seen =
+                        wrap_angle(direction(at, burst).0 - azimuth).abs() < breakup::BREAKUP_SEEN;
+                    // Its fallers' water in view too.
+                    let wet = wrap_angle(direction(at, water).0 - azimuth).abs()
+                        < breakup::BREAKUP_WATER_SEEN;
+                    (low && seen && wet).then_some((burst, [sx * cg, -sg, cx * cg]))
+                });
+                let Some((burst, along)) = found else {
+                    return false;
+                };
+                Event {
+                    kind,
+                    start: now,
+                    strike: now + breakup::BREAKUP_TIME,
+                    from: burst.offset(along.map(|c| -c * breakup::BREAKUP_RUN)),
+                    to: burst,
+                    size: size.max(0.8),
+                    struck: false,
+                }
+            }
             Kind::Mountain | Kind::Prairie | Kind::Ocean | Kind::Coast => {
                 let target = match place {
                     // A distance of zero or less: find somewhere along this bearing.
@@ -990,6 +1145,8 @@ impl Shower {
         // earthgrazer at the middle of its run.
         let notable = match kind {
             Kind::BurnUp => size > 0.9 && direction(at, event.to).1 > 0.8,
+            // Seen where they are, the eye left where it is.
+            Kind::Skip | Kind::Breakup => false,
             _ => true,
         };
         if notable && now - self.last_look >= LOOK_GAP {
@@ -1029,6 +1186,11 @@ impl Shower {
                 Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer => {
                     (s * std::f32::consts::PI).sin()
                 }
+                Kind::Skip => 0.0,
+                Kind::Breakup => breakup::breakup_brightness(
+                    (time - event.start) as f32,
+                    (event.strike - event.start) as f32,
+                ),
                 _ => 0.35 + 0.65 * s,
             };
             lights[n] = Some(CloudLight {
@@ -1046,7 +1208,9 @@ impl Shower {
     }
 
     /// The showcase reel (`SKYFALL_SHOWCASE=1`), `from` seconds on: a low grazer across
-    /// the rest bearing from 5 s, an ocean strike 450 m out at 20 s (its approach from 9 s), a coast strike at the
+    /// the rest bearing from 5 s, a skip high over the land from 13 s and a breakup over the
+    /// cove at 27 s, both where the eye already is (it rests a little west of its rest while
+    /// it watches the ocean strike), an ocean strike 450 m out at 20 s (its approach from 9 s), a coast strike at the
     /// north cliffs at 50 s, a mountain hit at 70 s and a double ocean strike from 90 s. The
     /// shower's own notable events wait until `SHOWCASE_END`; burn-ups go on throughout.
     pub fn showcase(&mut self, from: f64) {
@@ -1054,6 +1218,8 @@ impl Shower {
         let reel = [
             (Kind::LowGrazer, Some((0.0, 6000.0)), 5.0 + LOW_GRAZER_TIME),
             (Kind::Ocean, Some((0.0, 450.0)), 20.0),
+            (Kind::Skip, Some((-0.21, 0.0)), 13.0 + breakup::SKIP_TIME),
+            (Kind::Breakup, Some((-0.17, 0.0)), 27.0),
             (Kind::Coast, Some((north(50.0), 1.0)), 50.0),
             (Kind::Mountain, Some((0.0, 0.0)), 70.0),
             (Kind::Ocean, Some((0.25, 450.0)), 90.0),
@@ -1063,6 +1229,7 @@ impl Shower {
             self.queue(kind, place, strike + from);
         }
         self.next_notable = self.next_notable.max(SHOWCASE_END + from);
+        self.next_shallow = self.next_shallow.max(SHOWCASE_END + from);
     }
 
     /// Asks for an event of `kind` that strikes at `strike` (place: azimuth off the eye's
@@ -1205,10 +1372,25 @@ impl Shower {
         {
             self.strikes[slot] = Some((event.kind, event.to));
         }
-        let mut rng = Rng::new(self.rng.next_u64());
+        // A skip's or a breakup's chances are its own, so the shower's stream is untouched.
+        let mut rng = Rng::new(if matches!(event.kind, Kind::Skip | Kind::Breakup) {
+            self.shallow_rng.next_u64()
+        } else {
+            self.rng.next_u64()
+        });
         let at = event.to;
         match event.kind {
-            Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer => {}
+            Kind::BurnUp | Kind::Earthgrazer | Kind::LowGrazer | Kind::Skip => {}
+            Kind::Breakup => {
+                let along = [
+                    (event.to.x - event.from.x) as f32,
+                    event.to.y - event.from.y,
+                    (event.to.z - event.from.z) as f32,
+                ];
+                let norm = along.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+                self.fragments
+                    .burst(&mut rng, at, along.map(|v| v / norm), event.size);
+            }
             Kind::Airburst => {
                 // Fragments rush on along the meteor's line, spreading.
                 let along = [
@@ -1405,6 +1587,10 @@ impl Shower {
         for event in self.events() {
             let t = (time - event.start) as f32;
             let span = (event.strike - event.start) as f32;
+            if matches!(event.kind, Kind::Skip | Kind::Breakup) {
+                shallow(event, time, head, trail, scale, place, out, &push);
+                continue;
+            }
             if event.kind.is_ocean() && t >= 0.0 && t < span {
                 approach(event, time, eye_now, mood, scale, place, out, &push);
             } else if t >= 0.0 && t < span {
@@ -1744,6 +1930,256 @@ impl Shower {
                     depth: p.2,
                 },
             );
+        }
+        fragments_and_ripples(self, time, head, trail, water, scale, place, out, &push);
+    }
+}
+
+/// A skip or a breakup, drawn: its head and trail as a streak's, a skip's head riding its arc
+/// and leaving a train that fades over `TRAIN_LIFE`, a breakup's glow swelling to its break,
+/// then ebbing as its fragments take over.
+#[allow(clippy::too_many_arguments)]
+fn shallow(
+    event: &Event,
+    time: f64,
+    head: [f32; 3],
+    trail: [f32; 3],
+    scale: f32,
+    place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
+    out: &mut Vec<Draw>,
+    push: &impl Fn(&mut Vec<Draw>, Draw),
+) {
+    let t = (time - event.start) as f32;
+    let span = (event.strike - event.start) as f32;
+    if t < 0.0 {
+        return;
+    }
+    let at = |s: f32| {
+        let point = event.from.lerp(event.to, s);
+        if event.kind == Kind::Skip {
+            Point {
+                y: breakup::skip_height(s),
+                ..point
+            }
+        } else {
+            point
+        }
+    };
+    let line = |out: &mut Vec<Draw>, a: Point, b: Point, ca: [f32; 3], cb: [f32; 3]| {
+        if let (Some(a), Some(b)) = (place(a), place(b)) {
+            push(
+                out,
+                Draw::Line(
+                    End {
+                        x: a.0,
+                        y: a.1,
+                        depth: a.2,
+                        colour: ca,
+                    },
+                    End {
+                        x: b.0,
+                        y: b.1,
+                        depth: b.2,
+                        colour: cb,
+                    },
+                ),
+            );
+        }
+    };
+    let s = (t / span).min(1.0);
+    if event.kind == Kind::Skip {
+        // The train: where the head has been, each piece fading from when it passed.
+        const PIECES: usize = 16;
+        let lit = |u: f32| {
+            let passed = u * span;
+            let age = t - passed;
+            let fade = (1.0 - age / breakup::TRAIN_LIFE).max(0.0);
+            0.3 * breakup::skip_brightness(passed, span) * fade * fade * event.size
+        };
+        for k in 0..PIECES {
+            let (u0, u1) = (k as f32 / PIECES as f32, (k + 1) as f32 / PIECES as f32);
+            if u0 >= s {
+                break;
+            }
+            let u1 = u1.min(s);
+            let (l0, l1) = (lit(u0), lit(u1));
+            if l0.max(l1) > 0.01 {
+                line(
+                    out,
+                    at(u0),
+                    at(u1),
+                    trail.map(|c| c * l0),
+                    trail.map(|c| c * l1),
+                );
+            }
+        }
+    }
+    let bright = match event.kind {
+        Kind::Skip if t < span => breakup::skip_brightness(t, span),
+        Kind::Breakup => breakup::breakup_brightness(t, span),
+        _ => 0.0,
+    } * event.size;
+    if bright <= 0.005 {
+        return;
+    }
+    let b = at(s);
+    // The streak behind the head, along its path (a skip's curves).
+    const STREAK: usize = 4;
+    for k in 0..STREAK {
+        let (f0, f1) = (k as f32 / STREAK as f32, (k + 1) as f32 / STREAK as f32);
+        let (u0, u1) = (
+            (s - 0.3 * (1.0 - f0)).max(0.0),
+            (s - 0.3 * (1.0 - f1)).max(0.0),
+        );
+        if u1 > u0 {
+            let lit = |f: f32| trail.map(|c| c * (0.1 + 0.9 * f) * bright);
+            line(out, at(u0), at(u1), lit(f0), lit(f1));
+        }
+    }
+    if let Some(p) = place(b) {
+        push(
+            out,
+            Draw::Square {
+                x: p.0,
+                y: p.1,
+                size: 4.0 * scale,
+                colour: head,
+                alpha: bright.min(1.0),
+                depth: p.2,
+            },
+        );
+        push(
+            out,
+            Draw::Glow {
+                x: p.0,
+                y: p.1,
+                core: 2.5 * scale,
+                radius: 12.0 * scale,
+                colour: head,
+                strength: 0.35 * bright,
+                depth: p.2,
+            },
+        );
+    }
+}
+
+/// A breakup's fragments, each a short streak with a glowing head, and the fallers' little
+/// splashes and rings on the water.
+#[allow(clippy::too_many_arguments)]
+fn fragments_and_ripples(
+    shower: &Shower,
+    time: f64,
+    head: [f32; 3],
+    trail: [f32; 3],
+    water: [f32; 3],
+    scale: f32,
+    place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
+    out: &mut Vec<Draw>,
+    push: &impl Fn(&mut Vec<Draw>, Draw),
+) {
+    for f in shower.fragments.iter() {
+        let bright = f.brightness();
+        if bright <= 0.005 {
+            continue;
+        }
+        let (Some(p), Some(q)) = (place(f.pos), place(f.pos.offset(f.vel.map(|v| v * -0.12))))
+        else {
+            continue;
+        };
+        push(
+            out,
+            Draw::Line(
+                End {
+                    x: q.0,
+                    y: q.1,
+                    depth: q.2,
+                    colour: trail.map(|c| c * 0.15 * bright),
+                },
+                End {
+                    x: p.0,
+                    y: p.1,
+                    depth: p.2,
+                    colour: trail.map(|c| c * bright),
+                },
+            ),
+        );
+        push(
+            out,
+            Draw::Square {
+                x: p.0,
+                y: p.1,
+                size: 3.0 * scale,
+                colour: head,
+                alpha: bright.min(1.0),
+                depth: p.2,
+            },
+        );
+        push(
+            out,
+            Draw::Glow {
+                x: p.0,
+                y: p.1,
+                core: 1.5 * scale,
+                radius: 7.0 * scale,
+                colour: head,
+                strength: 0.25 * bright,
+                depth: p.2,
+            },
+        );
+    }
+    let foam = water.map(|c| (c * 1.25).min(255.0));
+    for ripple in shower.ripples.iter() {
+        let age = (time - ripple.time) as f32;
+        if age < 0.0 {
+            continue;
+        }
+        let (top, opaque) = breakup::ripple_spray(age, ripple.size);
+        if opaque > 0.01 && top > 0.5 {
+            for (k, f) in [0.3f32, 0.7].into_iter().enumerate() {
+                if let Some(p) = place(ripple.at.offset([0.0, top * f, 0.0])) {
+                    let r = (top * (0.6 - 0.2 * k as f32)) * 1371.0 * scale / p.2.max(1.0);
+                    push(
+                        out,
+                        Draw::Puff {
+                            x: p.0,
+                            y: p.1,
+                            radius: r.clamp(1.5, 18.0 * scale),
+                            colour: foam,
+                            alpha: 0.45 * opaque,
+                            depth: p.2,
+                        },
+                    );
+                }
+            }
+        }
+        let (r, lit) = breakup::ripple_ring(age);
+        if lit <= 0.01 {
+            continue;
+        }
+        let colour = water.map(|c| c * 0.8 * lit);
+        let mut last = place(breakup::ripple_point(ripple, r, 0));
+        for k in 1..=breakup::RING_POINTS {
+            let next = place(breakup::ripple_point(ripple, r, k));
+            if let (Some(a), Some(b)) = (last, next) {
+                push(
+                    out,
+                    Draw::Line(
+                        End {
+                            x: a.0,
+                            y: a.1,
+                            depth: a.2,
+                            colour,
+                        },
+                        End {
+                            x: b.0,
+                            y: b.1,
+                            depth: b.2,
+                            colour,
+                        },
+                    ),
+                );
+            }
+            last = next;
         }
     }
 }
@@ -2263,6 +2699,7 @@ fn blend(pixel: &mut [u8], colour: [f32; 3], alpha: f32, add: f32, cap: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skyfall::breakup::Ripple;
 
     #[test]
     fn ring_waves_spread_crest_and_fade_within_their_cap() {
@@ -2654,7 +3091,9 @@ mod tests {
             for i in 0..(6.0 * 60.0 * 20.0) as usize {
                 shower.step(i as f64 * dt, dt, &terrain, 0.0, 0.0);
                 for event in shower.events() {
-                    if event.kind == Kind::Earthgrazer || seen.contains(event) {
+                    if matches!(event.kind, Kind::Earthgrazer | Kind::Skip | Kind::Breakup)
+                        || seen.contains(event)
+                    {
                         continue;
                     }
                     seen.push(*event);
@@ -2715,6 +3154,271 @@ mod tests {
             let time = 50.0 + f64::from(step) * 0.08;
             let lights = shower.cloud_lights(time, eye(&TODAY, time, 0.0), colour);
             assert!(lights.iter().all(Option::is_none), "{lights:?}");
+        }
+    }
+
+    /// What [`shallow_run`] saw: the event, each frame's head (azimuth off rest, elevation),
+    /// the ripples started (where, when), the most fragments at once, and the eye's look.
+    type ShallowRun = (
+        Event,
+        Vec<(f32, f32)>,
+        Vec<(Point, f64)>,
+        usize,
+        Option<(f32, f32, f64)>,
+    );
+
+    /// A skip or breakup spawned at `now` over seed `seed`'s shower, stepped at 30 Hz for
+    /// `seconds`: the event, each frame's head (azimuth off rest, elevation, both degrees), and
+    /// the ripples started (where, when).
+    fn shallow_run(
+        kind: Kind,
+        seed: u64,
+        now: f64,
+        seconds: f64,
+        terrain: &Terrain,
+    ) -> Option<ShallowRun> {
+        let mut shower = Shower::new(seed);
+        shower.scheduled = false;
+        if !shower.spawn(kind, now, None, terrain, 0.0) {
+            return None;
+        }
+        let look = shower.look;
+        let event = *shower.events().find(|e| e.kind == kind)?;
+        let dt = 1.0 / 30.0;
+        let (mut heads, mut ripples, mut most) = (Vec::new(), Vec::new(), 0);
+        for i in 0..(seconds * 30.0) as usize {
+            let time = now + i as f64 * dt;
+            shower.step(time, dt, terrain, 0.0, 0.0);
+            let at = eye(&TODAY, time + dt, 0.0);
+            if time + dt < event.strike {
+                let (az, el) = direction(at, event.head(time + dt));
+                heads.push((
+                    wrap_angle(az - ship::rest_azimuth(time + dt)).to_degrees(),
+                    el.to_degrees(),
+                ));
+            }
+            most = most.max(shower.fragments.iter().count());
+            for r in shower.ripples.iter() {
+                if !ripples.iter().any(|(p, _): &(Point, f64)| *p == r.at) {
+                    ripples.push((r.at, r.time));
+                }
+            }
+        }
+        Some((event, heads, ripples, most, look))
+    }
+
+    #[test]
+    fn a_skip_and_a_breakup_show_in_view_of_the_eye_at_rest_without_turning_it() {
+        let terrain = Terrain::new(1);
+        for seed in 0..40 {
+            let now = 30.0 + seed as f64 * 13.0;
+            for kind in [Kind::Skip, Kind::Breakup] {
+                let (event, heads, _, _, look) =
+                    shallow_run(kind, seed, now, 7.0, &terrain).expect("somewhere to happen");
+                assert_eq!(look, None, "{kind:?} seed {seed} turned the eye");
+                // Low over the land and the cove in a 70-degree view: in it most of the way,
+                // never above its top (29 degrees up at rest).
+                let shown = heads
+                    .iter()
+                    .filter(|(az, el)| az.abs() < 35.0 && (5.0..29.0).contains(el))
+                    .count();
+                assert!(
+                    heads.iter().all(|h| h.1 < 29.0),
+                    "{kind:?} seed {seed}: {heads:?}"
+                );
+                let share = shown as f32 / heads.len() as f32;
+                match kind {
+                    Kind::Skip => {
+                        assert!(share > 0.6, "skip seed {seed}: {share}");
+                        // Far off and high: the upper air, 60-110 km.
+                        assert!(
+                            heads.iter().all(|h| h.1 > 10.0),
+                            "skip seed {seed}: {heads:?}"
+                        );
+                    }
+                    _ => {
+                        // It breaks in view, 260-360 m up.
+                        let at = eye(&TODAY, event.strike, 0.0);
+                        let (az, el) = direction(at, event.to);
+                        let off = wrap_angle(az - ship::rest_azimuth(event.strike)).to_degrees();
+                        assert!(
+                            off.abs() < 32.0 && (8.0..25.0).contains(&el.to_degrees()),
+                            "breakup seed {seed}: {off} {}",
+                            el.to_degrees()
+                        );
+                        assert!((260.0..=360.0).contains(&event.to.y), "{}", event.to.y);
+                        // Its swell, the last second before it breaks, all in view.
+                        let last = &heads[heads.len() - 30..];
+                        assert!(
+                            last.iter()
+                                .all(|(az, el)| az.abs() < 35.0 && (5.0..29.0).contains(el)),
+                            "breakup seed {seed}: {last:?}"
+                        );
+                        let _ = share;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_breakups_fallers_splash_in_view_on_open_water_clear_of_the_shore_and_the_strikes() {
+        let terrain = Terrain::new(1);
+        let mut splashes = 0;
+        for seed in 0..40 {
+            let now = 30.0 + seed as f64 * 13.0;
+            let mut shower = Shower::new(seed);
+            shower.scheduled = false;
+            assert!(shower.spawn(Kind::Breakup, now, None, &terrain, 0.0));
+            let strike = shower.events().next().unwrap().strike;
+            let dt = 1.0 / 30.0;
+            let mut seen: Vec<Ripple> = Vec::new();
+            for i in 0..(14.0 * 30.0) as usize {
+                let time = now + i as f64 * dt;
+                shower.step(time, dt, &terrain, 0.0, 0.0);
+                for r in shower.ripples.iter() {
+                    if !seen.contains(r) {
+                        seen.push(*r);
+                    }
+                }
+                // Its splashes are its own: no ring for the ship and the surf, no strike's
+                // splash.
+                assert!(shower.rings.iter().all(Option::is_none), "seed {seed}");
+                assert!(shower.strikes.iter().all(Option::is_none), "seed {seed}");
+            }
+            for r in &seen {
+                let off_shore = -super::super::world::inland(r.at.x, r.at.z).0;
+                assert!(
+                    breakup::is_open_water(r.at.x, r.at.z, &terrain) && off_shore >= 150.0,
+                    "seed {seed}: {off_shore} m off the shore"
+                );
+                // Coming down a few seconds after the break, in view.
+                let after = r.time - strike;
+                assert!((1.5..8.0).contains(&after), "seed {seed}: {after}");
+                let (az, _) = direction(eye(&TODAY, r.time, 0.0), r.at);
+                let off = wrap_angle(az - ship::rest_azimuth(r.time)).to_degrees();
+                assert!(off.abs() < 35.0, "seed {seed}: {off}");
+            }
+            assert!(seen.len() <= breakup::FALLERS_MOST as usize);
+            splashes += seen.len();
+        }
+        // Most breakups put something in the water.
+        assert!(splashes >= 40, "{splashes}");
+    }
+
+    #[test]
+    fn a_skip_and_a_breakup_repeat_with_their_seed_and_differ_without_it() {
+        let terrain = Terrain::new(1);
+        let run = |kind, seed| {
+            let (event, heads, ripples, most, _) =
+                shallow_run(kind, seed, 40.0, 12.0, &terrain).unwrap();
+            (event, heads, ripples, most)
+        };
+        for kind in [Kind::Skip, Kind::Breakup] {
+            assert_eq!(run(kind, 5), run(kind, 5), "{kind:?}");
+            assert_ne!(run(kind, 5).0, run(kind, 6).0, "{kind:?}");
+        }
+        assert_ne!(run(Kind::Breakup, 5).2, run(Kind::Breakup, 6).2);
+    }
+
+    #[test]
+    fn the_shower_brings_a_skip_or_a_breakup_now_and_then_and_leaves_the_rest_as_it_was() {
+        let terrain = Terrain::new(1);
+        let (mut skips, mut breakups) = (0, 0);
+        let minutes = 12.0;
+        for seed in 0..12 {
+            let mut shower = Shower::new(seed);
+            let mut without = Shower::new(seed);
+            without.next_shallow = f64::MAX;
+            let dt = 1.0 / 20.0;
+            for i in 0..(minutes * 60.0 * 20.0) as usize {
+                let time = i as f64 * dt;
+                shower.step(time, dt, &terrain, 0.0, 0.0);
+                without.step(time, dt, &terrain, 0.0, 0.0);
+                // Everything else as it would have been: the same notable events, the same
+                // looks.
+                assert_eq!(shower.picked, without.picked, "seed {seed} at {time}");
+                assert_eq!(shower.look, without.look, "seed {seed} at {time}");
+            }
+            skips += shower.shallow[0];
+            breakups += shower.shallow[1];
+        }
+        // Now and then: one every few minutes, about as many of each.
+        let per_minute = f64::from(skips + breakups) / (12.0 * minutes);
+        assert!(skips > 5 && breakups > 5, "{skips} {breakups}");
+        assert!((0.12..0.5).contains(&per_minute), "{per_minute}");
+    }
+
+    #[test]
+    fn the_reels_skip_and_breakup_leave_its_other_events_as_they_were() {
+        let terrain = Terrain::new(1);
+        let mut with = Shower::new(1);
+        with.showcase(0.0);
+        let mut without = Shower::new(1);
+        without.showcase(0.0);
+        for slot in &mut without.pending {
+            if slot.is_some_and(|(k, _, _)| matches!(k, Kind::Skip | Kind::Breakup)) {
+                *slot = None;
+            }
+        }
+        let others = |s: &Shower| -> Vec<Event> {
+            s.events()
+                .filter(|e| !matches!(e.kind, Kind::Skip | Kind::Breakup))
+                .copied()
+                .collect()
+        };
+        let (mut skip, mut breakup) = (false, false);
+        let dt = 1.0 / 20.0;
+        for i in 0..(130 * 20) {
+            let time = i as f64 * dt;
+            with.step(time, dt, &terrain, 0.0, 0.0);
+            without.step(time, dt, &terrain, 0.0, 0.0);
+            let mut a = others(&with);
+            let mut b = others(&without);
+            a.sort_by(|x, y| x.start.total_cmp(&y.start));
+            b.sort_by(|x, y| x.start.total_cmp(&y.start));
+            assert_eq!(a, b, "at {time}");
+            assert_eq!(with.look, without.look, "at {time}");
+            skip |= with.events().any(|e| e.kind == Kind::Skip);
+            breakup |= with.events().any(|e| e.kind == Kind::Breakup);
+        }
+        assert!(skip && breakup);
+    }
+
+    #[test]
+    #[ignore = "probe"]
+    fn shallow_probe() {
+        let terrain = Terrain::new(1);
+        for kind in [Kind::Skip, Kind::Breakup] {
+            for seed in 0..12 {
+                let now = 30.0 + seed as f64 * 17.0;
+                let Some((event, heads, ripples, most, look)) =
+                    shallow_run(kind, seed, now, 16.0, &terrain)
+                else {
+                    eprintln!("SHALLOW {kind:?} seed {seed}: none");
+                    continue;
+                };
+                let (az0, az1) = heads
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |a, h| (a.0.min(h.0), a.1.max(h.0)));
+                let (el0, el1) = heads
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |a, h| (a.0.min(h.1), a.1.max(h.1)));
+                let lands: Vec<String> = ripples
+                    .iter()
+                    .map(|(p, t)| {
+                        format!(
+                            "{:.1}s@{:.0}m",
+                            t - event.strike,
+                            super::super::world::inland(p.x, p.z).0
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "SHALLOW {kind:?} seed {seed}: az {az0:.0}..{az1:.0} el {el0:.1}..{el1:.1} burst y {:.0} frags {most} ripples {lands:?} look {look:?}",
+                    event.to.y
+                );
+            }
         }
     }
 

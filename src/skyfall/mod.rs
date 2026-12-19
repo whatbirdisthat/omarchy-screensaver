@@ -6,6 +6,7 @@
 //! bilinearly. All per-size storage is made the first time a size is rendered, so frame data
 //! never allocates.
 
+pub mod breakup;
 pub mod camera;
 pub mod clouds;
 pub mod fb;
@@ -2355,6 +2356,33 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_and_a_breakup_stay_within_the_luma_limits() {
+        // Night: the brightest 0.01% under 35%, every pixel under 50%; gloaming under 55%.
+        for (mood, peak, max) in [(&NIGHT, 0.35, 0.50), (&mood::GLOAMING, 0.55, 0.55)] {
+            for (kind, ages) in [
+                (Kind::Skip, [-4.5, -3.6, -3.0, -2.4, -1.2, 1.0]),
+                (Kind::Breakup, [-1.0, -0.1, 0.3, 1.0, 2.4, 3.6]),
+            ] {
+                let mut scene = Scene::with_mood(4, mood);
+                let strike = 20.0;
+                scene.inject(kind, Some((0.0, -1.0)), strike);
+                let mut canvas = vec![0u8; 1920 * 1080 * 4];
+                for age in ages {
+                    while scene.time < strike + age {
+                        scene.step(1.0 / 30.0);
+                    }
+                    scene.render(&mut canvas, 1920, 1080, 1).unwrap();
+                    let stats = luma_stats(&canvas);
+                    assert!(
+                        stats.peak <= peak && stats.max <= max,
+                        "{kind:?} {age}: {stats:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn frames_stay_within_the_luma_limits() {
         // The scenery's own limits. Meteors are off: a flash at this small size covers far
         // more than the brightest 0.01% of pixels, and objects are held to their own cap
@@ -4630,6 +4658,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "probe"]
+    fn reel_rest_probe() {
+        let mut scene = Scene::with_mood(1, &NIGHT);
+        scene.showcase();
+        let mut line = String::new();
+        for i in 0..(50 * 30) {
+            scene.step(1.0 / 30.0);
+            if i % 15 == 0 {
+                let off = camera::wrap_angle(
+                    scene.gaze.yaw - ship::rest_yaw(&scene.terrain.sea.round, scene.time),
+                );
+                line += &format!(
+                    " {:.1}:{:.0}/{:.0}",
+                    scene.time,
+                    off.to_degrees(),
+                    scene.gaze.pitch.to_degrees()
+                );
+            }
+        }
+        eprintln!("REELREST{line}");
+    }
+
+    #[test]
     fn the_reel_opens_on_the_cross_and_the_moon_under_a_clear_sky() {
         let mut scene = Scene::with_mood(1, &NIGHT);
         scene.showcase();
@@ -4822,6 +4873,8 @@ mod tests {
             (Kind::Mountain, 70.0),
             (Kind::Ocean, 90.0),
             (Kind::Ocean, 98.0),
+            (Kind::Skip, 19.0),
+            (Kind::Breakup, 27.0),
         ] {
             assert!(near(kind, strike), "no {kind:?} at {strike}: {seen:?}");
         }
@@ -4841,7 +4894,7 @@ mod tests {
             seen.iter()
                 .filter(|&&(_, start, strike)| {
                     range.contains(&start)
-                        && ![5.0 + 8.0, 20.0, 50.0, 70.0, 90.0, 98.0]
+                        && ![5.0 + 8.0, 19.0, 20.0, 27.0, 50.0, 70.0, 90.0, 98.0]
                             .iter()
                             .any(|&s| (strike - s).abs() < 0.6)
                 })

@@ -173,8 +173,9 @@ fn render_times(times: &mut [Duration]) -> (f64, f64) {
 }
 
 /// `SKYFALL_EVENT=kind,azimuth,distance,age`: a development hook showing one meteor event in a
-/// headless dump: `kind` is burnup, airburst, mountain, prairie, ocean, coast, earthgrazer or
-/// lowgrazer (`distance` its nearest point), struck `age` seconds before the last frame, `azimuth` degrees off the eye's
+/// headless dump: `kind` is burnup, airburst, mountain, prairie, ocean, coast, earthgrazer,
+/// lowgrazer (`distance` its nearest point), skip (`distance` how far off it passes) or breakup
+/// (`distance` the water its fragments aim at; zero or less finds open water), struck `age` seconds before the last frame, `azimuth` degrees off the eye's
 /// resting direction (a world bearing towards the cove's land, about 25 degrees east of north
 /// at the start) and `distance` metres out (zero or negative lets the shower choose). A
 /// negative `age` shows the meteor still on its way: an ocean meteor's approach starts 11 s
