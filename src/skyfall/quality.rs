@@ -743,7 +743,9 @@ mod tests {
         for (mode, level) in [(Mode::Off, 0), (Mode::Fixed(2), 2), (Mode::Fixed(9), 3)] {
             let mut q = Quality::new(mode);
             for frame in 0..3600 {
-                q.observe(frame as f64 / 30.0, 50.0, heavy);
+                // Just over the budget, every frame, with costly cuts to make: a watching
+                // controller would cut.
+                q.observe(frame as f64 / 30.0, BUDGET_MS + 0.6, heavy);
                 // Not once, on any frame.
                 assert_eq!(q.level(), level, "{mode:?} at frame {frame}");
             }
