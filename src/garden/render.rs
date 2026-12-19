@@ -171,8 +171,8 @@ const FAR: f32 = 1200.0;
 const CLOUD_CHUNK: usize = 128;
 /// The veins on the ground glow out to VEIN_REACH metres, fully within VEIN_FULL; their light
 /// and the moss pools', sRGB at full glow.
-const VEIN_REACH: f32 = 30.0;
-const VEIN_FULL: f32 = 10.0;
+const VEIN_REACH: f32 = 18.0;
+const VEIN_FULL: f32 = 6.0;
 const VEIN: [f32; 3] = [14.0, 52.0, 50.0];
 const MOSS: [f32; 3] = [12.0, 34.0, 16.0];
 /// The most threads the land march uses.
@@ -777,7 +777,7 @@ impl March<'_> {
     fn column(&self, x: usize, mut put: impl FnMut(usize, u32, f32)) -> (usize, u32) {
         let (view, light, ground, h) = (self.view, self.light, self.ground, self.h);
         // Dark earth in the clearing, the bush beyond near-silhouette.
-        let clearing = [34.0f32, 27.0, 24.0].map(|c| c / 128.0);
+        let clearing = [64.0f32, 53.0, 44.0].map(|c| c / 128.0);
         let bush = [16.0f32, 20.0, 19.0].map(|c| c / 128.0);
         let emit = glass::emission(light.altitude);
         let u = view.across(x as f32 + 0.5);
