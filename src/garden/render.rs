@@ -231,13 +231,55 @@ pub struct Buffers {
     /// elevation shrinks off the middle: for looking up the Milky Way.
     sky_azimuth: Vec<u16>,
     sky_slant: Vec<f32>,
-    /// Column-major scratch for the threaded land march: pixels and depths.
-    columns: Vec<u32>,
-    column_depth: Vec<f32>,
     size: (usize, usize),
+    /// This frame's stone faces on the screen, for the shares to fill.
+    faces: Vec<Face>,
+}
+
+/// Rows `first..last` of the half-resolution frame, `width` pixels wide and `height` rows
+/// high in all, with their depths: what one share draws in.
+pub(super) struct Rows<'a> {
+    pub pixels: &'a mut [u32],
+    pub depth: &'a mut [f32],
+    pub width: usize,
+    pub height: usize,
+    pub first: usize,
+    pub last: usize,
+}
+
+impl Rows<'_> {
+    /// The index of frame pixel (x, y), a row of these rows.
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> usize {
+        (y - self.first) * self.width + x
+    }
+}
+
+/// A stone face on the half-resolution screen, ready to fill: its corners (column, row and
+/// inverse depth), how many, its own light, and the rows it spans.
+#[derive(Clone, Copy, Debug)]
+struct Face {
+    poly: [(f32, f32, f32); MAX_CORNERS],
+    n: usize,
+    own: [f32; 3],
+    rows: (usize, usize),
 }
 
 impl Buffers {
+    /// All the half-resolution frame's rows, to draw in on one thread.
+    #[cfg(test)]
+    pub(super) fn rows(&mut self) -> Rows<'_> {
+        let (w, h) = (self.fb.width, self.fb.height);
+        Rows {
+            pixels: &mut self.fb.pixels[..w * h],
+            depth: &mut self.depth[..w * h],
+            width: w,
+            height: h,
+            first: 0,
+            last: h,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             fb: Fb::for_canvas(1, 1),
@@ -249,9 +291,8 @@ impl Buffers {
             sky_cost: Vec::new(),
             sky_azimuth: Vec::new(),
             sky_slant: Vec::new(),
-            columns: Vec::new(),
-            column_depth: Vec::new(),
             size: (0, 0),
+            faces: Vec::new(),
         }
     }
 
@@ -270,8 +311,6 @@ impl Buffers {
         self.sky_cost = vec![0.0; h + 1];
         self.sky_azimuth = vec![0; w];
         self.sky_slant = vec![1.0; w];
-        self.columns = vec![0; w * h];
-        self.column_depth = vec![f32::INFINITY; w * h];
         self.size = (width, height);
     }
 }
@@ -838,6 +877,32 @@ impl March<'_> {
     }
 }
 
+/// The frame's pixels and depths as the land's runs of columns write them, each run its own
+/// columns, at once.
+struct Columns {
+    pixels: *mut u32,
+    depth: *mut f32,
+    len: usize,
+}
+
+// SAFETY: the runs write disjoint columns: no pixel is written by two shares, nor read while
+// the land is marched.
+unsafe impl Sync for Columns {}
+
+impl Columns {
+    /// # Safety
+    /// No other share may write pixel `i` at the same time.
+    #[inline]
+    unsafe fn put(&self, i: usize, pixel: u32, z: f32) {
+        assert!(i < self.len, "pixel {i} outside the frame");
+        // SAFETY: in bounds, and this share's alone by the caller's word.
+        unsafe {
+            *self.pixels.add(i) = pixel;
+            *self.depth.add(i) = z;
+        }
+    }
+}
+
 /// The land on one thread; see `land_threaded`.
 pub fn land(
     buffers: &mut Buffers,
@@ -849,15 +914,14 @@ pub fn land(
     land_threaded(buffers, view, light, ground, skyline, &Pool::new(1))
 }
 
-/// The land's columns, and rows, a chunk at the least, and the most chunks of either.
-const LAND_COLUMNS: usize = 24;
-const LAND_ROWS: usize = 16;
+/// The land's columns a run at the least, a whole number of cache lines of a row, so that runs
+/// side by side seldom share one; and the most runs.
+const LAND_COLUMNS: usize = 32;
 const MOST_LAND: usize = 64;
 
 /// The land, marched out from the eye along each half-resolution column, nearest first. With
-/// more than one share in the pool, the shares march runs of columns into a column-major
-/// scratch, then fill the frame's rows from it, taking runs and chunks of rows as they come
-/// free: the same pixels either way. Allocates nothing.
+/// more than one share in the pool, the shares take runs of columns as they come free, each
+/// writing its own columns of the frame: the same pixels either way. Allocates nothing.
 pub fn land_threaded(
     buffers: &mut Buffers,
     view: &View,
@@ -900,61 +964,36 @@ pub fn land_threaded(
         return samples;
     }
     // Columns: runs of a few dozen dealt to the shares as they come free, so a heavy stretch
-    // of the land, or a share started late, holds up no other.
+    // of the land, or a share started late, holds up no other. Each run writes its own columns
+    // of the frame straight in: a run's columns are written row after row, a few cache lines
+    // a row, which stay at hand from one column to the next.
     let per = LAND_COLUMNS.max(w.div_ceil(MOST_LAND));
     let counts: [AtomicU32; MAX_THREADS] = std::array::from_fn(|_| AtomicU32::new(0));
-    {
-        let mut runs = buffers
-            .columns
-            .chunks_mut(per * h)
-            .zip(buffers.column_depth.chunks_mut(per * h))
-            .zip(buffers.open.chunks_mut(per));
-        let runs: [_; MOST_LAND] = std::array::from_fn(|_| Mutex::new(runs.next()));
-        let march = &march;
-        pool.deal(w.div_ceil(per), &|share, c| {
-            let Some(((pixels, depth), open)) = take(&runs, c) else {
-                return;
-            };
-            let mut count = 0;
-            for (i, open) in open.iter_mut().enumerate() {
-                let column = i * h;
-                let (o, steps) = march.column(c * per + i, |y, pixel, z| {
-                    pixels[column + y] = pixel;
-                    depth[column + y] = z;
-                });
-                *open = o;
-                count += steps;
-            }
-            counts[share].fetch_add(count, Ordering::Relaxed);
-        });
-    }
-    // Rows: chunks of them dealt likewise, copied from the columns in tiles that stay in the
-    // cache. Rows above a column's open row are the sky's, and left alone.
-    let band = LAND_ROWS.max(h.div_ceil(MOST_LAND));
-    let (columns, column_depth, open) = (&buffers.columns, &buffers.column_depth, &buffers.open);
-    let mut bands = buffers
-        .fb
-        .pixels
-        .chunks_mut(band * w)
-        .zip(buffers.depth.chunks_mut(band * w));
-    let bands: [_; MOST_LAND] = std::array::from_fn(|_| Mutex::new(bands.next()));
-    pool.deal(h.div_ceil(band), &|_, k| {
-        let Some((pixels, depth)) = take(&bands, k) else {
+    let frame = Columns {
+        pixels: buffers.fb.pixels.as_mut_ptr(),
+        depth: buffers.depth.as_mut_ptr(),
+        len: (w * h)
+            .min(buffers.fb.pixels.len())
+            .min(buffers.depth.len()),
+    };
+    let mut runs = buffers.open.chunks_mut(per);
+    let runs: [_; MOST_LAND] = std::array::from_fn(|_| Mutex::new(runs.next()));
+    let (march, frame) = (&march, &frame);
+    pool.deal(w.div_ceil(per), &|share, c| {
+        let Some(open) = take(&runs, c) else {
             return;
         };
-        let first = k * band;
-        let rows = pixels.len() / w;
-        for x0 in (0..w).step_by(32) {
-            for r in 0..rows {
-                let y = first + r;
-                for x in x0..(x0 + 32).min(w) {
-                    if y >= open[x] {
-                        pixels[r * w + x] = columns[x * h + y];
-                        depth[r * w + x] = column_depth[x * h + y];
-                    }
-                }
-            }
+        let mut count = 0;
+        for (i, open) in open.iter_mut().enumerate() {
+            let x = c * per + i;
+            let (o, steps) = march.column(x, |y, pixel, z| {
+                // SAFETY: only this run writes column `x`, and (x, y) lies in the frame.
+                unsafe { frame.put(y * w + x, pixel, z) }
+            });
+            *open = o;
+            count += steps;
         }
+        counts[share].fetch_add(count, Ordering::Relaxed);
     });
     counts.iter().map(|c| c.load(Ordering::Relaxed)).sum()
 }
@@ -1100,19 +1139,10 @@ fn ruin_glow(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [
 
 /// Fills a convex face of smoky glass: what is behind shows through it, darkened and tinted,
 /// with the face's own light over it; depth tested and written like `fill`.
-fn fill_glass(
-    buffers: &mut Buffers,
-    (w, h): (usize, usize),
-    poly: &[(f32, f32, f32)],
-    own: [f32; 3],
-) {
-    let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
-    let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
-    let (y0, y1) = (
-        (top - 0.5).ceil().max(0.0) as usize,
-        ((bottom - 0.5).floor() + 1.0).clamp(0.0, h as f32) as usize,
-    );
-    for y in y0..y1 {
+fn fill_glass(rows: &mut Rows, poly: &[(f32, f32, f32)], own: [f32; 3]) {
+    let w = rows.width;
+    let (y0, y1) = poly_rows(poly, rows.height);
+    for y in y0.max(rows.first)..y1.min(rows.last) {
         let cy = y as f32 + 0.5;
         let (mut left, mut right) = (f32::MAX, f32::MIN);
         let (mut inv_left, mut inv_right) = (0.0, 0.0);
@@ -1144,13 +1174,13 @@ fn fill_glass(
         for x in x0..x1 {
             let t = (x as f32 + 0.5 - left) / span;
             let depth = 1.0 / (inv_left + (inv_right - inv_left) * t).max(1e-6);
-            let i = y * w + x;
-            if depth < buffers.depth[i] {
-                buffers.depth[i] = depth;
-                let p = buffers.fb.pixels[i];
+            let i = rows.at(x, y);
+            if depth < rows.depth[i] {
+                rows.depth[i] = depth;
+                let p = rows.pixels[i];
                 let was = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
                 let c = std::array::from_fn(|k| was[k] * RUIN_TINT[k] + own[k]);
-                buffers.fb.pixels[i] = dither_pixel(c, bayer_threshold(x, y));
+                rows.pixels[i] = dither_pixel(c, bayer_threshold(x, y));
             }
         }
     }
@@ -1158,8 +1188,12 @@ fn fill_glass(
 
 /// The wall's stones: each face the eye sees, filled at half resolution with its depth tested
 /// against the land and the other stones.
-pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone]) {
-    let (w, h) = (buffers.fb.width, buffers.fb.height);
+pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone], pool: &Pool) {
+    let h = buffers.fb.height;
+    let mut faces = std::mem::take(&mut buffers.faces);
+    faces.clear();
+    // Once, the first time: every face of every stone at the most.
+    faces.reserve(stones.len() * Stone::FACE_COUNT);
     for stone in stones {
         if !ahead(view, stone) {
             continue;
@@ -1177,34 +1211,84 @@ pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone
             if n < 3 {
                 continue;
             }
-            let mut screen = [(0.0f32, 0.0f32, 0.0f32); MAX_CORNERS];
+            let mut poly = [(0.0f32, 0.0f32, 0.0f32); MAX_CORNERS];
             for k in 0..n {
                 let (sx, sy) = view.screen(clipped[k]);
-                screen[k] = (sx, sy, 1.0 / clipped[k][2]);
+                poly[k] = (sx, sy, 1.0 / clipped[k][2]);
+            }
+            let rows = poly_rows(&poly[..n], h);
+            if rows.0 >= rows.1 {
+                continue;
             }
             let distance = clipped[..n].iter().map(|c| c[2]).fold(f32::MAX, f32::min);
             let own = ruin_glow(stone, normal, light, distance);
-            fill_glass(buffers, (w, h), &screen[..n], own);
+            faces.push(Face { poly, n, own, rows });
         }
     }
+    // The faces in order, each share its own rows of them: the same pixels however shared.
+    rows_dealt(buffers, pool, &|rows| {
+        for face in &faces {
+            if face.rows.1 > rows.first && face.rows.0 < rows.last {
+                fill_glass(rows, &face.poly[..face.n], face.own);
+            }
+        }
+    });
+    buffers.faces = faces;
+}
+
+/// The half-resolution rows a polygon covers, of `h`: those whose middles it spans.
+pub(super) fn poly_rows(poly: &[(f32, f32, f32)], h: usize) -> (usize, usize) {
+    let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+    let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+    (
+        (top - 0.5).ceil().max(0.0) as usize,
+        ((bottom - 0.5).floor() + 1.0).clamp(0.0, h as f32) as usize,
+    )
+}
+
+/// The least rows of the half-resolution frame a share of [`rows_dealt`] takes.
+const DEALT_ROWS: usize = 16;
+
+/// Runs `draw` over chunks of the half-resolution frame's rows, dealt to the shares as they
+/// come free: each chunk its own rows, so what is drawn row by row comes out the same however
+/// many share the work.
+pub(super) fn rows_dealt(buffers: &mut Buffers, pool: &Pool, draw: &(dyn Fn(&mut Rows) + Sync)) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // On one share, the whole frame at once: what any chunking must match.
+    let rows = if pool.shares() == 1 {
+        h
+    } else {
+        DEALT_ROWS.max(h.div_ceil(MOST_DEALT))
+    };
+    let mut chunks = buffers.fb.pixels[..w * h]
+        .chunks_mut(rows * w)
+        .zip(buffers.depth[..w * h].chunks_mut(rows * w))
+        .enumerate()
+        .map(|(k, (pixels, depth))| Rows {
+            first: k * rows,
+            last: k * rows + pixels.len() / w,
+            pixels,
+            depth,
+            width: w,
+            height: h,
+        });
+    let chunks: [_; MOST_DEALT] = std::array::from_fn(|_| Mutex::new(chunks.next()));
+    pool.deal(h.div_ceil(rows).min(MOST_DEALT), &|_, c| {
+        if let Some(mut rows) = take(&chunks, c) {
+            draw(&mut rows);
+        }
+    });
 }
 
 /// Fills a convex polygon given by its half-resolution corners (column, row, 1/depth), testing
 /// and writing depth. 1/depth is affine across the screen for a flat face.
-pub(super) fn fill(
-    buffers: &mut Buffers,
-    w: usize,
-    h: usize,
-    poly: &[(f32, f32, f32)],
-    colour: [f32; 3],
-) {
-    let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
-    let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
-    let (y0, y1) = (
-        (top - 0.5).ceil().max(0.0) as usize,
-        ((bottom - 0.5).floor() + 1.0).clamp(0.0, h as f32) as usize,
-    );
-    for y in y0..y1 {
+pub(super) fn fill(rows: &mut Rows, poly: &[(f32, f32, f32)], colour: [f32; 3]) {
+    let w = rows.width;
+    let (y0, y1) = poly_rows(poly, rows.height);
+    for y in y0.max(rows.first)..y1.min(rows.last) {
         let cy = y as f32 + 0.5;
         let (mut left, mut right) = (f32::MAX, f32::MIN);
         let (mut inv_left, mut inv_right) = (0.0, 0.0);
@@ -1236,10 +1320,10 @@ pub(super) fn fill(
         for x in x0..x1 {
             let t = (x as f32 + 0.5 - left) / span;
             let depth = 1.0 / (inv_left + (inv_right - inv_left) * t).max(1e-6);
-            let i = y * w + x;
-            if depth < buffers.depth[i] {
-                buffers.depth[i] = depth;
-                buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x, y));
+            let i = rows.at(x, y);
+            if depth < rows.depth[i] {
+                rows.depth[i] = depth;
+                rows.pixels[i] = dither_pixel(colour, bayer_threshold(x, y));
             }
         }
     }
@@ -1257,15 +1341,21 @@ pub fn lines(
     things: (&Wall, &[Segment]),
     pool: &Pool,
 ) {
-    banded(canvas, (width, height), pool, &|band| {
+    // A few chunks more than shares, dealt as they come free: each projects every line again,
+    // so not many.
+    let rows = height.div_ceil(LINE_CHUNKS);
+    dealt_by(canvas, (width, height), pool, rows, &|band| {
         lines_in(band, buffers, view, light, things);
     });
 }
 
+/// The chunks [`lines`] deals out.
+const LINE_CHUNKS: usize = 8;
+
 /// The most canvas chunks [`dealt`] hands out.
 const MOST_DEALT: usize = 96;
 
-/// As [`banded`], but in chunks of a few dozen canvas rows dealt to the shares as they come
+/// Runs `draw` over chunks of a few dozen canvas rows dealt to the shares as they come
 /// free, so that lines crowded low in the frame (on the ground, near the eye) are shared out
 /// evenly.
 pub(super) fn dealt(
@@ -1275,7 +1365,29 @@ pub(super) fn dealt(
     draw: &(dyn Fn(&mut Band) + Sync),
 ) {
     // Tall enough that a line crossing a chunk's edge is not walked twice over much of it.
-    let rows = 48.max(height.div_ceil(MOST_DEALT));
+    dealt_by(
+        canvas,
+        (width, height),
+        pool,
+        48.max(height.div_ceil(MOST_DEALT)),
+        draw,
+    );
+}
+
+/// As [`dealt`], in chunks of `rows` canvas rows.
+fn dealt_by(
+    canvas: &mut [u8],
+    (width, height): (usize, usize),
+    pool: &Pool,
+    rows: usize,
+    draw: &(dyn Fn(&mut Band) + Sync),
+) {
+    // On one share, the whole canvas at once: what any chunking must match.
+    let rows = if pool.shares() == 1 {
+        height.max(1)
+    } else {
+        rows.max(height.div_ceil(MOST_DEALT)).max(1)
+    };
     let mut bands = canvas[..width * height * 4]
         .chunks_mut(rows * width * 4)
         .enumerate()
@@ -1288,33 +1400,6 @@ pub(super) fn dealt(
     let bands: [_; MOST_DEALT] = std::array::from_fn(|_| Mutex::new(bands.next()));
     pool.deal(height.div_ceil(rows).min(MOST_DEALT), &|_, c| {
         if let Some(mut band) = take(&bands, c) {
-            draw(&mut band);
-        }
-    });
-}
-
-/// Runs `draw` over bands of canvas rows, a share each: every share draws every line, clipped
-/// to its rows, so the pixels are the same however many share the work.
-pub(super) fn banded(
-    canvas: &mut [u8],
-    (width, height): (usize, usize),
-    pool: &Pool,
-    draw: &(dyn Fn(&mut Band) + Sync),
-) {
-    let shares = pool.shares().clamp(1, MAX_THREADS);
-    let rows = height.div_ceil(shares);
-    let mut bands = canvas[..width * height * 4]
-        .chunks_mut(rows * width * 4)
-        .enumerate()
-        .map(|(k, pixels)| Band {
-            rows: pixels.len() / (width * 4),
-            pixels,
-            width,
-            first_row: k * rows,
-        });
-    let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
-    pool.run(&|k| {
-        if let Some(mut band) = take(&bands, k) {
             draw(&mut band);
         }
     });
@@ -1838,7 +1923,7 @@ mod tests {
                     buffers.fb.pixels.fill(behind);
                     buffers.depth.fill(f32::INFINITY);
                     let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-                    stones(&mut buffers, &view, &light, &wall.stones);
+                    stones(&mut buffers, &view, &light, &wall.stones, &Pool::new(1));
                     (buffers, view)
                 };
                 // What is behind shows through the glass, darkened.
@@ -1934,7 +2019,7 @@ mod tests {
             buffers.fit(width, height);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
             land(&mut buffers, &view, &light, &ground, None);
-            stones(&mut buffers, &view, &light, &wall.stones);
+            stones(&mut buffers, &view, &light, &wall.stones, &Pool::new(1));
             let mut alone = vec![0u8; width * height * 4];
             buffers.fb.upscale_into(&mut alone, width, height, 1);
             let ahead = lines_ahead(&pose, &ground, [200.0; 3]);
@@ -2047,6 +2132,40 @@ mod tests {
     }
 
     #[test]
+    fn the_stones_are_the_same_on_any_number_of_threads() {
+        use super::super::{camera::Drift, scene::Wall, sky::light};
+        let ground = Ground::new(3);
+        let drift = Drift::along(3, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(3, &ground, &drift);
+        let light = light(-20.0, 120.0);
+        let mut drew = 0;
+        for k in 0..12 {
+            let pose = drift.pose(f64::from(k) * 37.0, |x, z| ground.land(x, z));
+            let frame = |threads: usize| {
+                let mut buffers = Buffers::new();
+                buffers.fit(640, 360);
+                buffers.fb.pixels.fill(0xff40_3020);
+                buffers.depth.fill(f32::INFINITY);
+                let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+                stones(
+                    &mut buffers,
+                    &view,
+                    &light,
+                    &wall.stones,
+                    &Pool::new(threads),
+                );
+                (buffers.fb.pixels.clone(), buffers.depth.clone())
+            };
+            let one = frame(1);
+            drew += one.1.iter().filter(|d| d.is_finite()).count();
+            for threads in [2, 3, 4] {
+                assert!(frame(threads) == one, "{threads} threads drew other stones");
+            }
+        }
+        assert!(drew > 1000, "the stones drew {drew} pixels");
+    }
+
+    #[test]
     fn the_skyline_saves_samples_and_changes_no_pixel() {
         use super::super::{camera::Drift, sky::light};
         for seed in [1u64, 4, 9] {
@@ -2155,8 +2274,8 @@ mod tests {
                 (2.0, 18.0, 1.0 / z),
             ]
         };
-        fill(&mut buffers, 20, 20, &square(5.0), [200.0, 0.0, 0.0]);
-        fill(&mut buffers, 20, 20, &square(9.0), [0.0, 200.0, 0.0]);
+        fill(&mut buffers.rows(), &square(5.0), [200.0, 0.0, 0.0]);
+        fill(&mut buffers.rows(), &square(9.0), [0.0, 200.0, 0.0]);
         let p = buffers.fb.pixels[10 * 20 + 10];
         assert!((p >> 16) & 0xff > 150 && (p >> 8) & 0xff < 10, "{p:08x}");
         assert!((buffers.depth[10 * 20 + 10] - 5.0).abs() < 1e-3);

@@ -3,13 +3,14 @@
 //! kept between frames and a drop moves on smoothly rather than flickering.
 
 use super::{
-    render::{Buffers, View},
+    pool::Pool,
+    render::{self, Buffers, View},
     sky::Light,
     weather::Reading,
 };
 use crate::skyfall::{
     palette::cap_luma,
-    vector::{Band, End, line},
+    vector::{End, line},
 };
 
 /// The most drops on screen, in the heaviest rain.
@@ -48,7 +49,7 @@ fn unit(h: u32) -> f32 {
 
 /// Draws the rain on the `width` x `height` canvas, behind whatever is nearer than each drop.
 pub fn draw(
-    canvas: &mut [u8],
+    (canvas, pool): (&mut [u8], &Pool),
     (width, height): (usize, usize),
     buffers: &Buffers,
     view: &View,
@@ -56,21 +57,17 @@ pub fn draw(
     reading: &Reading,
     time: f64,
 ) {
-    let count = drops(reading.rain_mm_h);
+    let count = drops(reading.rain_mm_h).min(MAX_DROPS);
     if count == 0 {
         return;
     }
-    let (hw, depth) = (buffers.fb.width, &buffers.depth);
-    let visible = |x: usize, y: usize, d: f32| {
-        let i = (y / 2) * hw + x / 2;
-        d <= depth.get(i).copied().unwrap_or(f32::INFINITY)
+    let none = End {
+        x: 0.0,
+        y: 0.0,
+        depth: 0.0,
+        colour: [0.0; 3],
     };
-    let mut band = Band {
-        pixels: canvas,
-        width,
-        first_row: 0,
-        rows: height,
-    };
+    let mut streaks = [(none, none); MAX_DROPS];
     // The wind across the view, m/s: drops drift with it as they fall.
     let [east, north] = reading.wind_from;
     let wind = reading.wind_kmh.max(0.0) / 3.6;
@@ -109,8 +106,19 @@ pub fn draw(
             depth: d,
             colour,
         };
-        line(&mut band, end(x, y), end(x + dx, y + dy), &visible);
+        streaks[i as usize] = (end(x, y), end(x + dx, y + dy));
     }
+    // The streaks in order, a band of rows a share: the same pixels however shared.
+    let (hw, depth, streaks) = (buffers.fb.width, &buffers.depth, &streaks[..count]);
+    render::dealt(canvas, (width, height), pool, &|band| {
+        let visible = |x: usize, y: usize, d: f32| {
+            let i = (y / 2) * hw + x / 2;
+            d <= depth.get(i).copied().unwrap_or(f32::INFINITY)
+        };
+        for &(a, b) in streaks {
+            line(band, a, b, &visible);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -118,6 +126,17 @@ mod tests {
     use super::*;
 
     fn frame(rain_mm_h: f32, wind_kmh: f32, time: f64, near_wall: bool) -> Vec<u8> {
+        frame_on(rain_mm_h, wind_kmh, time, near_wall, 1)
+    }
+
+    /// As `frame`, drawn by `threads`.
+    fn frame_on(
+        rain_mm_h: f32,
+        wind_kmh: f32,
+        time: f64,
+        near_wall: bool,
+        threads: usize,
+    ) -> Vec<u8> {
         use super::super::{camera::Pose, sky::light};
         let light = light(30.0, 0.0);
         let mut buffers = Buffers::new();
@@ -145,7 +164,7 @@ mod tests {
         };
         let mut canvas = vec![0u8; 640 * 360 * 4];
         draw(
-            &mut canvas,
+            (&mut canvas, &crate::garden::pool::Pool::new(threads)),
             (640, 360),
             &buffers,
             &view,
@@ -160,6 +179,24 @@ mod tests {
         (0..canvas.len() / 4)
             .filter(|&i| canvas[i * 4..i * 4 + 3] != [0, 0, 0])
             .collect()
+    }
+
+    #[test]
+    fn the_rain_is_the_same_on_any_number_of_threads() {
+        for (time, wall) in [(5.0, false), (8.5, true)] {
+            let one = frame_on(10.0, 30.0, time, wall, 1);
+            assert!(
+                lit(&one).len() > 1000,
+                "only {} pixels of rain",
+                lit(&one).len()
+            );
+            for threads in [2, 3, 4] {
+                assert!(
+                    frame_on(10.0, 30.0, time, wall, threads) == one,
+                    "{threads} threads drew other rain"
+                );
+            }
+        }
     }
 
     #[test]

@@ -509,14 +509,27 @@ impl Garden {
         mark(Stage::Gradient, &mut sample);
         sample[stage_index(Stage::Gradient)] -= clouds_ms;
         sample[stage_index(Stage::Clouds)] += clouds_ms;
-        render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
+        render::stones(
+            &mut self.buffers,
+            &view,
+            &light,
+            &self.wall.stones,
+            &self.pool,
+        );
         mark(Stage::TerrainVertices, &mut sample);
         // The cracks in the earth in view, drawn once the frame is doubled.
         self.cracks
             .prepare(&view, &light, &self.mycelium, self.time);
         mark(Stage::ComposeThreads, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
-        flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
+        flora::fills(
+            &mut self.buffers,
+            &view,
+            &light,
+            &wind,
+            &mut self.flora,
+            &self.pool,
+        );
         mark(Stage::LayerLow, &mut sample);
         flora::crowns(
             &mut self.buffers,
@@ -642,7 +655,7 @@ impl Garden {
         );
         mark(Stage::TerrainLines, &mut sample);
         rain::draw(
-            canvas,
+            (canvas, &self.pool),
             (width, height),
             &self.buffers,
             &view,
