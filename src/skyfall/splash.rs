@@ -1306,15 +1306,28 @@ mod tests {
         for (i, k) in s.kings.iter_mut().enumerate() {
             k.age = 1.0 + i as f32;
         }
-        let standing: Vec<Point> = s.kings[KING_MOST_LOW_TEST..].iter().map(|k| k.at).collect();
+        // The last place beyond the cap has finished: a new break must not take it either.
+        let last = MAX_KING_BREAKS - 1;
+        s.kings[last].alive = false;
+        let standing: Vec<Point> = s.kings[KING_MOST_LOW_TEST..last]
+            .iter()
+            .map(|k| k.at)
+            .collect();
         s.king_most = KING_MOST_LOW_TEST;
         for i in 0..KING_MOST_LOW_TEST {
             s.king_breaker(at(100 + i), [0.0, -1.0], 3.0, 1.0);
         }
         // The breaks beyond the cap are untouched; new ones only take the first places.
-        let after: Vec<Point> = s.kings[KING_MOST_LOW_TEST..].iter().map(|k| k.at).collect();
+        let after: Vec<Point> = s.kings[KING_MOST_LOW_TEST..last]
+            .iter()
+            .map(|k| k.at)
+            .collect();
         assert_eq!(standing, after);
-        assert!(s.kings[KING_MOST_LOW_TEST..].iter().all(|k| k.alive));
+        assert!(s.kings[KING_MOST_LOW_TEST..last].iter().all(|k| k.alive));
+        assert!(
+            !s.kings[last].alive,
+            "a new break took a place beyond the cap"
+        );
         assert!(
             s.kings[..KING_MOST_LOW_TEST]
                 .iter()
