@@ -1034,6 +1034,77 @@ mod tests {
     }
 
     #[test]
+    fn no_seam_rings_a_joint() {
+        // One tapering tube drawn as two segments looks the same as drawn as one: the second
+        // segment's start cap must not paint a dark rim over the first at the knuckle.
+        let look = Look {
+            rim: [90.0, 50.0, 150.0],
+            sap: [230.0, 150.0, 50.0],
+            tint: [0.8, 0.7, 0.9],
+            body: [18.0, 8.0, 28.0],
+            heart: [0.0; 3],
+        };
+        let seg = |a: [f32; 2], b: [f32; 2], r: [f32; 2], s: [f32; 2]| {
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            Seg {
+                a,
+                ab,
+                inv: 1.0 / (ab[0] * ab[0] + ab[1] * ab[1]),
+                r,
+                wr: [0.01, 0.01],
+                z: [5.0, 5.0],
+                s,
+                v: s,
+                bounds: [0, 0, 80, 40],
+                look,
+                phase: 0.0,
+                own: 1.0,
+            }
+        };
+        let shading = Shading {
+            emit: 1.0,
+            ambient: 0.1,
+            glint: 0.0,
+            half: [0.0, 0.0, 1.0],
+            cap: 0.35,
+            flow: 0.0,
+            pulses: [0.5; PULSES],
+        };
+        let (w, h) = (80, 40);
+        let behind = vec![0xff10_1420u32; w * h];
+        let draw = |segs: &[Seg]| {
+            let frame = Frame {
+                segs,
+                behind: &behind,
+                shading: &shading,
+                width: w,
+                height: h,
+            };
+            let mut pixels = behind.clone();
+            let mut depth = vec![f32::INFINITY; w * h];
+            frame.band(&mut pixels, &mut depth, 0);
+            pixels
+        };
+        let one = draw(&[seg([10.0, 20.0], [70.0, 20.0], [8.0, 4.0], [0.0, 1.0])]);
+        let two = draw(&[
+            seg([10.0, 20.0], [40.0, 20.0], [8.0, 6.0], [0.0, 0.5]),
+            seg([40.0, 20.0], [70.0, 20.0], [6.0, 4.0], [0.5, 1.0]),
+        ]);
+        let mut worst = 0.0f32;
+        for y in 10..30 {
+            for x in 25..55 {
+                let (a, b) = (unpack(one[y * w + x]), unpack(two[y * w + x]));
+                worst = worst.max((luma(a) - luma(b)).abs() * 255.0);
+            }
+        }
+        // The anti-aliased silhouette is blended twice where the segments meet, a few levels
+        // at most; a start cap's rim across the knuckle is tens of levels.
+        assert!(worst <= 8.0, "the joint differs by {worst} levels");
+        // Control: the tube was drawn at all.
+        assert!(one.iter().filter(|&&p| p != 0xff10_1420).count() > 300);
+    }
+
+    #[test]
     fn the_sap_flows_on_from_a_limb_into_its_branches() {
         // A branch starts its distance where its limb is at the joint, so the pulses climb on
         // into it without a step in the glow.
