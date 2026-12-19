@@ -4,17 +4,18 @@
 //! trunks, crowns and tufts as half-resolution fills, fronds and limbs as full-resolution Wu
 //! lines. Nothing allocates per frame: the line segments go into a buffer made at build time.
 
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, sync::Mutex};
 
 use super::{
     camera::Drift,
+    pool::Pool,
     render::{self, Buffers, NEAR, View},
     scene::{self, Ground, Stone, Wall},
     sky::Light,
     wind::Wind,
 };
 use crate::skyfall::{
-    fb::{MAX_BANDS, costed_starts},
+    fb::{MAX_BANDS, costed_starts, split_bands},
     noise::{Perlin, Rng},
     palette::{bayer_threshold, dither_pixel},
 };
@@ -803,20 +804,20 @@ struct Puff {
 }
 
 /// The ash crowns, drawn after `fills`. Their puffs are gathered first, then drawn in bands
-/// of rows of about equal cost, one a thread (the crowns crowd the top of the frame), or
-/// inline on one thread, so a single-threaded frame allocates nothing.
+/// of rows of about equal cost, one a share of the pool (the crowns crowd the top of the
+/// frame). Allocates nothing.
 pub fn crowns(
     buffers: &mut Buffers,
     view: &View,
     light: &Light,
     wind: &Wind,
     flora: &mut Flora,
-    threads: usize,
+    pool: &Pool,
 ) {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     flora.gather_puffs(view, light, wind, h);
     let (puffs, row_cost) = (&flora.puffs, &flora.row_cost);
-    if threads <= 1 {
+    if pool.shares() <= 1 {
         let mut band = Band {
             pixels: &mut buffers.fb.pixels,
             depth: &mut buffers.depth,
@@ -826,28 +827,21 @@ pub fn crowns(
         draw_puffs(&mut band, puffs);
         return;
     }
-    let starts = costed_starts(h, threads, |y| row_cost[y]);
-    std::thread::scope(|scope| {
-        let (mut pixels, mut depth) =
-            (&mut buffers.fb.pixels[..w * h], &mut buffers.depth[..w * h]);
-        for b in 0..MAX_BANDS {
-            let (first, end) = (starts[b], starts[b + 1]);
-            if end <= first {
-                continue;
-            }
-            let (these, rest) = std::mem::take(&mut pixels).split_at_mut((end - first) * w);
-            let (these_depths, rest_depths) =
-                std::mem::take(&mut depth).split_at_mut((end - first) * w);
-            (pixels, depth) = (rest, rest_depths);
-            scope.spawn(move || {
-                let mut band = Band {
-                    pixels: these,
-                    depth: these_depths,
-                    width: w,
-                    first_row: first,
-                };
-                draw_puffs(&mut band, puffs);
-            });
+    let starts = costed_starts(h, pool.shares(), |y| row_cost[y]);
+    let mut bands = split_bands(&mut buffers.fb.pixels[..w * h], w, &starts)
+        .into_iter()
+        .zip(split_bands(&mut buffers.depth[..w * h], w, &starts))
+        .enumerate()
+        .map(|(b, (pixels, depth))| Band {
+            pixels,
+            depth,
+            width: w,
+            first_row: starts[b],
+        });
+    let bands: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.run(&|b| {
+        if let Some(mut band) = render::take(&bands, b).filter(|band| !band.pixels.is_empty()) {
+            draw_puffs(&mut band, puffs);
         }
     });
 }
@@ -1187,7 +1181,14 @@ mod tests {
                 let mut buffers = Buffers::new();
                 buffers.fit(640, 360);
                 let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-                crowns(&mut buffers, &view, &light, &wind, &mut flora, threads);
+                crowns(
+                    &mut buffers,
+                    &view,
+                    &light,
+                    &wind,
+                    &mut flora,
+                    &Pool::new(threads),
+                );
                 (buffers.fb.pixels.clone(), buffers.depth.clone())
             };
             let one = frame(1);
