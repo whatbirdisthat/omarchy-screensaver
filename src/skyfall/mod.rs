@@ -575,7 +575,7 @@ impl Scene {
         self.gaze.look(azimuth, elevation, self.time + SKY_HOLD);
     }
 
-    /// Carries the quality level's asks to the work it lightens, gently: the deck dissolves
+    /// Carries quality's cuts to the work they lighten, gently: the deck dissolves
     /// and comes back over `DECK_RAMP` seconds, whitecaps thin over `CAP_RAMP`, and the king
     /// breaks' cap and spray apply to breaks yet to come.
     fn apply_quality(&mut self, dt: f32) {
@@ -584,26 +584,31 @@ impl Scene {
             self.quality
                 .observe(self.time, std::mem::take(&mut self.frame_work));
         }
-        let level = self.quality.level();
+        let cut = |c: quality::Cut| self.quality.cut(c);
+        let (deck, caps, kings) = (
+            cut(quality::Cut::Deck),
+            cut(quality::Cut::Caps),
+            cut(quality::Cut::Kings),
+        );
         let clear = -clouds::MAX_COVER_SHIFT;
         self.deck_shift = quality::ramp(
             self.deck_shift,
-            if level >= 3 { clear } else { 0.0 },
+            if deck { clear } else { 0.0 },
             clouds::MAX_COVER_SHIFT / quality::DECK_RAMP,
             dt,
         );
         self.shower.cap_scale = quality::ramp(
             self.shower.cap_scale,
-            if level >= 2 { quality::CAP_LOW } else { 1.0 },
+            if caps { quality::CAP_LOW } else { 1.0 },
             (1.0 - quality::CAP_LOW) / quality::CAP_RAMP,
             dt,
         );
-        self.shower.splash.king_most = if level >= 1 {
+        self.shower.splash.king_most = if kings {
             quality::KING_MOST_LOW
         } else {
             splash::MAX_KING_BREAKS
         };
-        self.shower.splash.king_drops_half = level >= 1;
+        self.shower.splash.king_drops_half = kings;
     }
 
     /// Each cloud layer's cover offset: the reel's, and the deck's as quality dissolves it.
