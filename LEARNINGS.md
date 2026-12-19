@@ -311,6 +311,86 @@ between north and east-north-east. Facing open sea fell from 24% of the time to 
 - With the moon at full value plus its halo and the glow, the reel's peak luma reached the
   night cap (35.045%, the dither's half step over): objects belong under the cap, not on it.
 
+## skyfall: the deck's cost (M5.8)
+
+- The cirrocumulus deck costs +0.2 to +0.5 ms of clouds on the development box and +0.4 to
+  +1.25 ms on the iMac (seed 3, gloaming, three views). Its time is not in its lookups or its
+  shading: looking it up every fourth quarter column, shading only even columns, or halving
+  lookups at every mip level each moved the development box by about 0.1 ms at most.
+- Nor is it the deck texture's size in cache: building the deck from its own half and quarter
+  mip levels (512 to 128 and 32 KB) saved nothing on the iMac. The deck stays as it is.
+
+## skyfall: the cove, the glade and the cache line (M5.9, M5.10)
+
+- Facing the cove to the low sun, the moon's glade on the night sea and keeping a terrain
+  vertex to one cache line moved the iMac's frame by under 0.3 ms between them (bisected,
+  medians of three, 21.2 to 21.5 ms): the glade is skipped where the view cannot reach it.
+
+## skyfall: the run's sea and its king waves (M5.11)
+
+- Each run has its own wind (2-10 m/s, weighted gentle), swell and course. That cost the
+  iMac about +0.6 ms at seed 3 (bisected to that one commit: terrain lines +0.3, compose
+  +0.3, objects.list +0.27), and nothing with SKYFALL_WIND=default: a fresher sea's content,
+  not a regression. The objects.list part was waste, and M6 took it back (below).
+- The king wave first cost the iMac about six times what it cost the development box. The
+  cause was per-vertex maths, not fill: two cosh/tanh passes per sea vertex across a 490 m
+  band. One exp per crest for sech-squared and tanh, half the reach and a height-only path
+  took terrain.vertices from 0.61 to 0.56 ms on the development box.
+- A king wave's hit on the cliffs read as confetti while it was many small drops; it read as
+  pounders once it was a few large soft puffs in a column that surges in under a second,
+  hangs, then sinks and drifts. Fewer, larger puffs drew in 0.40 ms (development box) against
+  0.27 for the drops. Puff fill scales about 3.3 times onto the iMac (1.31 ms).
+- Everything a break draws takes the foam's grey, held under 0.92 of the mood's luma cap, so
+  overlapping layers cannot pass it. The shore's foam surge under a king wave had run at the
+  full foam's 39% at night before it got the same grey.
+- Delivery builds must be x86-64-v2 from a clean worktree at the exact commit, each in its
+  own target directory: a baseline build once cost a false +0.4 ms on the iMac, and two
+  worktrees sharing a target directory once gave two builds the same bytes. Built this way
+  the binaries are reproducible (the same commit gave the same sha days apart), which is
+  what made the iMac bisect trustworthy.
+
+## skyfall: shallow meteors and their trains (M6)
+
+- A skip (grazing the upper air 200-280 km off, swelling for about a second at its lowest,
+  climbing back out) and a breakup (5-15 fragments over the cove, a few falling to the
+  water). The eye rests towards the land with the open sea behind it, so in view "into the
+  sea" is the cove's water; fallers splash only 150 m or more out from the shore, in their
+  own pool, never the strikes' splashes or rings.
+- Put into the notable events' mix, they displaced events that turn the eye, and the low
+  sun's share on screen rose past the test's 40% cap, to 45%. They come on their own clock and draw on their
+  own random stream (also when the reel or the hook spawns them), and take the last free
+  event slot, so every other event, and every look, is as it was: tested event for event.
+- A Wu line blends towards its colour by coverage, so a train fading towards black drew
+  darker than the sky. Meteors' streaks are now a lighten-only line: a channel moves towards
+  the line's only where that is brighter. Tested: drawn every tenth of a second, no meteor
+  leaves a pixel darker than the same frame without it. The ocean meteor's glint dashes and
+  wake, and the rings' crests, still fade towards dark over the water; left for review.
+
+## skyfall: frame time, quality and monitors (M6)
+
+- Whitecaps are hashed from a grid all round the eye, and every live cap worked out the
+  sea's slope before being placed; most were behind the eye. A point is not placed only when
+  it is behind the eye, and its depth is linear in height, so a cap behind the eye at 0.5 m
+  and at 50 m is behind at every height between, and now skips its slope: the same list item
+  for item, objects.list 1.12 to 0.67 ms on the iMac.
+- The iMac's slow frames are whole-machine stalls (every stage slower at once, at no
+  frame-index pattern) and, in long back-to-back runs, its own heat: 80-83 C within a minute,
+  clocks about a fifth down. Thinning the sky saves about 0.2 ms there and cures nothing.
+- So adaptive quality treats each cut (the deck, whitecaps, king breaks) as a trial: kept only
+  if, once in full effect, the overrun rate fell to two thirds or less and the mean frame work
+  by 0.5 ms or more; otherwise undone, backed off and held. It runs only live; headless runs
+  stay the same on any machine unless SKYFALL_QUALITY asks.
+- SKYFALL_PACE=30 paces a headless run like a live one (each frame sleeps out its slot; the
+  scene keeps wall time). On the development box, paced frames took 19 ms against 7 ms back
+  to back: sleeping between frames costs warm caches, thread wake-ups and clocks. A paced run,
+  not a back-to-back one, is the test of what live will see.
+- One scene draws on every monitor, each at its own size: each size has its own target (its
+  buffers and the clouds' rows kept between frames), so outputs never disturb each other.
+  Quality judges a tick's work over every output together. SKYFALL_OUTPUTS=WxH,WxH tests it
+  headless: each output's frame is byte for byte that size drawn alone.
+- rustfmt on an upstream file (wayland.rs, main.rs) rewraps upstream code; only skyfall's
+  files are formatted, and upstream hunks are written formatted by hand.
+
 ## skyfall: toward 60 fps on the i5-2400S (ideas, none measured)
 
 The i5-2400S runs skyfall at an even 30 fps through the pacer (about 17 ms a frame after M3.5;

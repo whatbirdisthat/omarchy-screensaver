@@ -327,7 +327,7 @@ impl App {
             None => {
                 let mut animation =
                     Animation::new(self.input.clone(), self.options.clone(), cols, rows)?;
-                // Live, adaptive quality watches the frames unless SKYFALL_QUALITY says.
+                // Adaptive quality: off unless SKYFALL_QUALITY asks for it.
                 if let Some(scene) = animation.scene_mut() {
                     scene.quality = crate::skyfall::quality::Quality::from_env(true);
                 }

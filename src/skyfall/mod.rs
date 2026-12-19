@@ -146,6 +146,12 @@ pub struct Scene {
     /// This tick's render work so far, over every output it was drawn on (ms): what quality
     /// judges, once a step, as one frame's.
     frame_work: f32,
+    /// This tick's optional work's own costs, over every output, for quality; the last
+    /// render's frame work (ms, the profiler's extras apart); and the deck probe's next
+    /// sliver of rows.
+    frame_costs: quality::Costs,
+    last_frame_ms: f32,
+    deck_phase: usize,
     /// Renders so far, to tell which size targets an output still uses.
     renders: u64,
     /// A view to draw instead of the provisional camera's: tests sweep the horizon with it.
@@ -205,6 +211,10 @@ struct Lights {
 /// A size's target is let go after this many renders at other sizes: a few seconds of every
 /// output drawing, so an output that is still there never loses its own.
 const TARGET_IDLE: u64 = 600;
+/// The deck probe draws the clouds over one row in `DECK_PROBE`, with the deck and without, every
+/// `DECK_EVERY` frames (see `render`).
+const DECK_PROBE: usize = 32;
+const DECK_EVERY: usize = 4;
 
 struct Target {
     canvas: (usize, usize),
@@ -483,6 +493,9 @@ impl Scene {
             quality: quality::Quality::new(quality::Mode::Off),
             deck_shift: 0.0,
             frame_work: 0.0,
+            frame_costs: quality::Costs::default(),
+            last_frame_ms: 0.0,
+            deck_phase: 0,
             renders: 0,
             fixed_view: None,
             terrain_on: true,
@@ -581,8 +594,11 @@ impl Scene {
     fn apply_quality(&mut self, dt: f32) {
         // Last tick's work, every output's together, as one frame's.
         if self.frame_work > 0.0 {
-            self.quality
-                .observe(self.time, std::mem::take(&mut self.frame_work));
+            self.quality.observe(
+                self.time,
+                std::mem::take(&mut self.frame_work),
+                std::mem::take(&mut self.frame_costs),
+            );
         }
         let cut = |c: quality::Cut| self.quality.cut(c);
         let (deck, caps, kings) = (
@@ -821,6 +837,8 @@ impl Scene {
         }
         let frame_started = Instant::now();
         let profiling = self.profile.is_some();
+        // Quality's measuring: the objects' drawing timed, and the cuts' own costs.
+        let watching = self.quality.watching();
         let mut sample = [0.0f32; STAGES];
         let gain = self.fade_gain();
         let threads = self.threads;
@@ -912,6 +930,10 @@ impl Scene {
             );
         }
         sample[Stage::ObjectsStep as usize] = ms(listing) + std::mem::take(&mut self.shower_ms);
+        let (caps_ms, kings_standing) = (
+            self.shower.surf.caps_ms(),
+            self.shower.splash.kings_standing(),
+        );
         let draws = &self.draws;
         let object_cap = mood.object_cap;
         let target = &mut self.targets[index];
@@ -1027,7 +1049,7 @@ impl Scene {
         let roll_barrier = Barrier::new(bands);
         let colour_bands = split_bands(terrain_colour, fb_width, &half_starts);
         let barrier = Barrier::new(bands);
-        let objects_clock = BandClock::new(profiling);
+        let objects_clock = BandClock::new(profiling || watching);
         let (vertex_clock, fill_clock, line_clock) = (
             BandClock::new(profiling),
             BandClock::new(profiling),
@@ -1335,7 +1357,10 @@ impl Scene {
         sample[Stage::Compose as usize] = ms(clouds_done);
         sample[Stage::ComposeThreads as usize] =
             (sample[Stage::Compose as usize] - compose_clock.longest_ms()).max(0.0);
-        sample[Stage::Frame as usize] = ms(frame_started);
+        // The frame's own work: what quality judges and a headless run counts overruns by,
+        // never the profiler's re-timings below.
+        let frame_ms = ms(frame_started);
+        sample[Stage::Frame as usize] = frame_ms;
         sample[Stage::TerrainVertices as usize] = vertex_clock.longest_ms();
         sample[Stage::TerrainFills as usize] = fill_clock.longest_ms();
         sample[Stage::TerrainLines as usize] = line_clock.longest_ms();
@@ -1360,11 +1385,61 @@ impl Scene {
                 sample[stage as usize] = ms(started);
             }
         }
+        // The deck's own cost, for quality: every `DECK_EVERY` frames, the clouds over one row in
+        // `DECK_PROBE` (a different one each time) on one thread, with the deck and without:
+        // the difference, scaled to the rows this frame drew, its threads and the frames
+        // between probes, is the deck's share of the clouds. Its marginal cost, not the deck
+        // alone's (the nearer layers hide much of it).
+        let mut deck_ms = 0.0;
+        if watching
+            && cloud_layers & (1 << clouds::DECK) != 0
+            && self.deck_phase.is_multiple_of(DECK_EVERY)
+        {
+            let scratch =
+                profile_quarter.get_or_insert_with(|| vec![[0.0, 0.0, 0.0, 1.0]; qw * qh]);
+            let drawn = match cloud_frame.rows {
+                Rows::All => 1,
+                Rows::Phase { of, .. } => of.max(1),
+            };
+            let rows = Rows::Phase {
+                phase: (self.deck_phase / DECK_EVERY) % DECK_PROBE,
+                of: DECK_PROBE,
+            };
+            let mut time = |layers: u8| {
+                let probe = CloudFrame {
+                    layers,
+                    rows,
+                    ..cloud_frame
+                };
+                let started = Instant::now();
+                clouds.render(scratch, qw, qh, &probe, 1, &BandClock::new(false));
+                ms(started)
+            };
+            let with = time(cloud_layers);
+            let without = time(cloud_layers & !(1 << clouds::DECK));
+            deck_ms = (with - without) * (DECK_PROBE * DECK_EVERY) as f32
+                / drawn as f32
+                / threads.max(1) as f32;
+        }
         if let Some(profile) = &mut self.profile {
             profile.record(sample);
         }
-        self.frame_work += ms(frame_started);
+        self.frame_work += frame_ms;
+        self.last_frame_ms = frame_ms;
+        if watching {
+            let costs = &mut self.frame_costs;
+            costs.deck += deck_ms;
+            costs.caps += caps_ms;
+            costs.objects_draw += objects_clock.longest_ms();
+            costs.kings_standing |= kings_standing;
+        }
+        self.deck_phase = self.deck_phase.wrapping_add(1);
         Ok(())
+    }
+
+    /// The last render's own frame work (ms), the profiler's extras apart.
+    pub fn last_frame_ms(&self) -> f32 {
+        self.last_frame_ms
     }
 
     /// The factor on sRGB values that fades the frame in: a smoothstep from 0 to 1 over
@@ -2626,6 +2701,38 @@ mod tests {
         scene.render(&mut a, 64, 36, 1).unwrap();
         assert_eq!(scene.targets.len(), 1);
         assert_eq!(scene.targets[0].canvas, (64, 36));
+    }
+
+    #[test]
+    fn the_frame_work_judged_leaves_the_profilers_re_timings_out() {
+        // With the profiler on, each render re-times each cloud layer alone after the frame;
+        // the frame's own work, what quality and a headless run's overruns go by, leaves them
+        // out. Without it the render is the frame.
+        let gap = |profiled: bool| {
+            let mut scene = Scene::new(3);
+            if profiled {
+                scene.profile = Some(Profile::new());
+            }
+            let mut canvas = vec![0u8; 960 * 540 * 4];
+            let (mut wall, mut work) = (0.0, 0.0);
+            for _ in 0..30 {
+                scene.step(1.0 / 30.0);
+                let started = Instant::now();
+                scene.render(&mut canvas, 960, 540, 1).unwrap();
+                wall += ms(started);
+                work += scene.last_frame_ms();
+            }
+            (wall - work) / wall
+        };
+        let (with, without) = (gap(true), gap(false));
+        assert!(
+            with > 0.1,
+            "profiled: the re-timings are {with} of the render"
+        );
+        assert!(
+            without < 0.02,
+            "unprofiled: {without} of the render is not the frame"
+        );
     }
 
     #[test]

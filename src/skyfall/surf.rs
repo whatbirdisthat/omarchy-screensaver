@@ -73,9 +73,18 @@ pub struct Surf {
     pub king_cliff_breaks: u32,
     /// The time of the last step, for crests passing between steps.
     last: f64,
+    /// The last whitecap pass's time (ms), for adaptive quality.
+    caps_ms: std::cell::Cell<f32>,
     /// Whether whitecaps behind the eye skip their slope: always, but for a test that
     /// checks the skip changes nothing.
     cull_behind: bool,
+}
+
+impl Surf {
+    /// The last whitecap pass's time (ms): their share of the objects' listing.
+    pub fn caps_ms(&self) -> f32 {
+        self.caps_ms.get()
+    }
 }
 
 impl Default for Surf {
@@ -90,6 +99,7 @@ impl Default for Surf {
             king_cliff_breaks: 0,
             last: f64::NAN,
             cull_behind: true,
+            caps_ms: std::cell::Cell::new(0.0),
         }
     }
 }
@@ -248,6 +258,7 @@ impl Surf {
         push: &impl Fn(&mut Vec<Draw>, Draw),
     ) {
         // Whitecaps: each cell may break now and then, where the crest is steep enough.
+        let caps_started = std::time::Instant::now();
         let reach = (CAP_REACH / CAP_CELL) as i64;
         let (cx, cz) = ((eye.x / CAP_CELL) as i64, (eye.z / CAP_CELL) as i64);
         for iz in cz - reach..=cz + reach {
@@ -312,6 +323,8 @@ impl Surf {
                 );
             }
         }
+        self.caps_ms
+            .set(caps_started.elapsed().as_secs_f32() * 1000.0);
         // The shore's foam line, pulsing with the swell, brighter where cliffs meet the sea.
         let mut last: Option<((f32, f32, f32), [f32; 3])> = None;
         for index in 0..SHORES as i64 {
