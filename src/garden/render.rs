@@ -676,6 +676,22 @@ impl SkyPass<'_> {
         first_row: usize,
         clouds: Option<(&CloudRows, f32)>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        let fast = is_x86_feature_detected!("sse4.1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast = false;
+        self.band_with(pixels, depths, first_row, clouds, fast);
+    }
+
+    /// [`SkyPass::band`], with the fast path for plain rows if `fast` (SSE4.1 must be there).
+    fn band_with(
+        &self,
+        pixels: &mut [u32],
+        depths: &mut [f32],
+        first_row: usize,
+        clouds: Option<(&CloudRows, f32)>,
+        fast: bool,
+    ) {
         let w = self.width;
         let rows = pixels.len() / w.max(1);
         let (glow, disc, disc_colour) = (self.glow, self.disc, self.disc_colour);
@@ -683,12 +699,37 @@ impl SkyPass<'_> {
         let glow_luma = luma(glow);
         // Fog veils the clouds, and a nearly clear sky shows only some of them.
         let clear = (1.0 - self.fog.powf(0.6)) * clouds.map_or(1.0, |c| c.1);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = fast;
         for offset in 0..rows {
             let y = first_row + offset;
             let row = self.sky_rows[y];
             let glow_row = self.glow_rows[y];
             let base = offset * w;
             let row_luma = luma(row);
+            #[cfg(target_arch = "x86_64")]
+            if fast && self.plain_row(y) {
+                let plain = PlainRow {
+                    y,
+                    row,
+                    glow,
+                    glow_row,
+                    row_luma,
+                    glow_luma,
+                    clear,
+                };
+                let cloud_row = clouds.map(|(c, _)| QuarterRow::new(|q| c.row(q), c.height, y));
+                // SAFETY: SSE4.1 is present, checked above.
+                unsafe {
+                    self.row_sse(
+                        &plain,
+                        &mut pixels[base..base + w],
+                        &mut depths[base..base + w],
+                        cloud_row.as_ref(),
+                    );
+                }
+                continue;
+            }
             // The row's brightest is its colour with the whole glow: if even that is under
             // the knee, nothing on the row needs easing.
             let eases = row_luma + glow_luma * glow_row > SKY_KNEE;
@@ -789,6 +830,184 @@ impl SkyPass<'_> {
                 pixels[base + x] = dither_pixel(rgb, bayer_threshold(x, y));
                 depths[base + x] = f32::INFINITY;
             }
+        }
+    }
+}
+
+/// What a plain sky row shares along it, for the fast path.
+#[cfg(target_arch = "x86_64")]
+struct PlainRow {
+    y: usize,
+    row: [f32; 3],
+    glow: [f32; 3],
+    glow_row: f32,
+    row_luma: f32,
+    glow_luma: f32,
+    clear: f32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl SkyPass<'_> {
+    /// Whether row `y` is plain sky: no Milky Way across it and neither the moon's halo nor
+    /// the sun's disc near it, so each pixel is its gradient, glow and cloud alone.
+    fn plain_row(&self, y: usize) -> bool {
+        let centre = y as f32 + 0.5;
+        if let Some(s) = &self.stars {
+            if s.milky && s.view.rise(centre) > 0.0 {
+                return false;
+            }
+            if let Some(((_, hy), width, _)) = s.glow.halo
+                && (centre - hy).abs() < 4.0 * width + 1.0
+            {
+                return false;
+            }
+        }
+        !matches!(self.disc, Some((_, sy, r)) if (centre - sy).abs() < 8.0 * r + 1.0)
+    }
+
+    /// One plain pixel at column `x`, as [`SkyPass::band`] gives it, under `cloud` if any.
+    #[inline(always)]
+    fn plain_pixel(&self, p: &PlainRow, x: usize, cloud: Option<[f32; 4]>) -> u32 {
+        let g = p.glow_row * self.glow_columns[x];
+        let k = sky_ease(p.row_luma + p.glow_luma * g);
+        let mut rgb = [
+            (p.row[0] + p.glow[0] * g) * k,
+            (p.row[1] + p.glow[1] * g) * k,
+            (p.row[2] + p.glow[2] * g) * k,
+        ];
+        if let Some([cr, cg, cb, t]) = cloud {
+            let clear = p.clear;
+            let t = 1.0 - (1.0 - t) * clear;
+            rgb = [
+                rgb[0] * t + cr * clear,
+                rgb[1] * t + cg * clear,
+                rgb[2] * t + cb * clear,
+            ];
+            let k = sky_ease(luma(rgb));
+            rgb = rgb.map(|c| c * k);
+        }
+        dither_pixel(rgb, bayer_threshold(x, p.y))
+    }
+
+    /// Row `p.y`'s open pixels into `pixels` and `depths`, four at a time where four in a row
+    /// are open: the same bytes as the plain path. `sky_ease` is exactly 1 at and under the
+    /// knee, so easing every pixel matches easing only those over it.
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn row_sse(
+        &self,
+        p: &PlainRow,
+        pixels: &mut [u32],
+        depths: &mut [f32],
+        cloud_row: Option<&QuarterRow>,
+    ) {
+        use std::arch::x86_64::*;
+        let w = self.width;
+        let y = p.y;
+        let mut cloud = [[0.0f32, 0.0, 0.0, 1.0]; CLOUD_CHUNK];
+        // The dither thresholds along the row, twice over so any four in a row are together.
+        let thresholds: [f32; 12] = std::array::from_fn(|i| bayer_threshold(i & 7, y));
+        let set = _mm_set1_ps;
+        let (knee, inv, tiny, one) = (
+            set(SKY_KNEE),
+            set(1.0 / (SKY_CEILING - SKY_KNEE)),
+            set(1e-6),
+            set(1.0),
+        );
+        let ease = |v: __m128| {
+            let over = _mm_max_ps(_mm_sub_ps(v, knee), _mm_setzero_ps());
+            let eased = _mm_add_ps(
+                knee,
+                _mm_div_ps(over, _mm_add_ps(one, _mm_mul_ps(over, inv))),
+            );
+            _mm_min_ps(_mm_div_ps(eased, _mm_max_ps(v, tiny)), one)
+        };
+        let luma4 = |r: __m128, g: __m128, b: __m128| {
+            _mm_div_ps(
+                _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(set(0.299), r), _mm_mul_ps(set(0.587), g)),
+                    _mm_mul_ps(set(0.114), b),
+                ),
+                set(255.0),
+            )
+        };
+        let (zero, top, half, magic) = (_mm_setzero_ps(), set(255.0), set(0.5), set(8_388_608.0));
+        let byte = _mm_set1_epi32(0xff);
+        let dither = |v: __m128, t: __m128| {
+            let v = _mm_max_ps(
+                _mm_sub_ps(_mm_add_ps(_mm_min_ps(_mm_max_ps(v, zero), top), t), half),
+                zero,
+            );
+            _mm_and_si128(_mm_castps_si128(_mm_add_ps(v, magic)), byte)
+        };
+        let clear = set(p.clear);
+        let mut chunk_start = 0;
+        while chunk_start < w {
+            let chunk_end = (chunk_start + CLOUD_CHUNK).min(w);
+            let open = &self.open[chunk_start..chunk_end];
+            if open.iter().all(|&o| y >= o) {
+                chunk_start = chunk_end;
+                continue;
+            }
+            if let Some(row) = cloud_row {
+                row.fill(chunk_start, &mut cloud[..chunk_end - chunk_start]);
+            }
+            let mut x = chunk_start;
+            while x < chunk_end {
+                if x + 4 <= chunk_end && self.open[x..x + 4].iter().all(|&o| y < o) {
+                    let g = _mm_mul_ps(
+                        set(p.glow_row),
+                        // SAFETY: x + 4 <= w, the columns' length.
+                        unsafe { _mm_loadu_ps(self.glow_columns[x..x + 4].as_ptr()) },
+                    );
+                    let k = ease(_mm_add_ps(set(p.row_luma), _mm_mul_ps(set(p.glow_luma), g)));
+                    let channel = |c: usize| {
+                        _mm_mul_ps(_mm_add_ps(set(p.row[c]), _mm_mul_ps(set(p.glow[c]), g)), k)
+                    };
+                    let (mut r, mut gr, mut b) = (channel(0), channel(1), channel(2));
+                    if cloud_row.is_some() {
+                        let c = &cloud[x - chunk_start..x - chunk_start + 4];
+                        // SAFETY: four [f32; 4] in a row.
+                        let (mut c0, mut c1, mut c2, mut c3) = unsafe {
+                            (
+                                _mm_loadu_ps(c[0].as_ptr()),
+                                _mm_loadu_ps(c[1].as_ptr()),
+                                _mm_loadu_ps(c[2].as_ptr()),
+                                _mm_loadu_ps(c[3].as_ptr()),
+                            )
+                        };
+                        _MM_TRANSPOSE4_PS(&mut c0, &mut c1, &mut c2, &mut c3);
+                        let t = _mm_sub_ps(one, _mm_mul_ps(_mm_sub_ps(one, c3), clear));
+                        r = _mm_add_ps(_mm_mul_ps(r, t), _mm_mul_ps(c0, clear));
+                        gr = _mm_add_ps(_mm_mul_ps(gr, t), _mm_mul_ps(c1, clear));
+                        b = _mm_add_ps(_mm_mul_ps(b, t), _mm_mul_ps(c2, clear));
+                        let k = ease(luma4(r, gr, b));
+                        (r, gr, b) = (_mm_mul_ps(r, k), _mm_mul_ps(gr, k), _mm_mul_ps(b, k));
+                    }
+                    // SAFETY: the 12 thresholds hold any four from x & 7.
+                    let t = unsafe { _mm_loadu_ps(thresholds[(x & 7)..].as_ptr()) };
+                    let px = _mm_or_si128(
+                        _mm_or_si128(
+                            _mm_set1_epi32(0xff00_0000u32 as i32),
+                            _mm_slli_epi32::<16>(dither(r, t)),
+                        ),
+                        _mm_or_si128(_mm_slli_epi32::<8>(dither(gr, t)), dither(b, t)),
+                    );
+                    // SAFETY: x + 4 <= the row's length.
+                    unsafe {
+                        _mm_storeu_si128(pixels[x..x + 4].as_mut_ptr().cast(), px);
+                        _mm_storeu_ps(depths[x..x + 4].as_mut_ptr(), set(f32::INFINITY));
+                    }
+                    x += 4;
+                } else {
+                    if y < self.open[x] {
+                        let c = cloud_row.map(|_| cloud[x - chunk_start]);
+                        pixels[x] = self.plain_pixel(p, x, c);
+                        depths[x] = f32::INFINITY;
+                    }
+                    x += 1;
+                }
+            }
+            chunk_start = chunk_end;
         }
     }
 }
@@ -1530,6 +1749,118 @@ fn lines_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_fast_sky_lays_the_same_bytes_as_the_plain_one() {
+        if !is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        // Random skies, glows and clouds over a ragged skyline, with the sun's disc in some
+        // rows and the Milky Way and the moon's halo in others: every byte as the plain path
+        // lays it, and the rows the fast path took many.
+        let mut rng = crate::skyfall::noise::Rng::new(7);
+        let (w, h, qw, qh) = (203, 60, 102, 30);
+        // A night's glow: random brightness, cells and slants, under a level view, so the
+        // band covers the rows over the horizon and none under it.
+        let table: Vec<f32> = (0..heavens::ALT_CELLS * heavens::AZ_CELLS)
+            .map(|_| rng.unit())
+            .collect();
+        let tan_cells: Vec<u16> = (0..heavens::TAN_CELLS)
+            .map(|_| rng.below(heavens::ALT_CELLS * 16) as u16)
+            .collect();
+        let azimuth: Vec<u16> = (0..w)
+            .map(|_| rng.below(heavens::AZ_CELLS * 16) as u16)
+            .collect();
+        let slant: Vec<f32> = (0..w).map(|_| rng.range(0.7, 1.0)).collect();
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.3,
+            pitch: 0.0,
+        };
+        let view = View::new(&pose, w, h);
+        assert!(view.rise(0.5) > 0.0 && view.rise(h as f32 - 0.5) < 0.0);
+        let mut plain_rows = 0;
+        for trial in 0..36 {
+            let milky = if trial % 3 == 1 {
+                [
+                    rng.range(0.0, 30.0),
+                    rng.range(0.0, 30.0),
+                    rng.range(0.0, 40.0),
+                ]
+            } else {
+                [0.0; 3]
+            };
+            let halo = (trial % 4 == 2).then(|| {
+                let centre = (rng.range(0.0, w as f32), rng.range(0.0, h as f32));
+                (centre, 2.5, [20.0, 23.0, 30.0])
+            });
+            let glow = SkyGlow {
+                table: &table,
+                tan_cells: &tan_cells,
+                milky,
+                halo,
+            };
+            let sky_rows: Vec<[f32; 3]> = (0..h)
+                .map(|_| {
+                    [
+                        rng.range(0.0, 120.0),
+                        rng.range(0.0, 120.0),
+                        rng.range(0.0, 140.0),
+                    ]
+                })
+                .collect();
+            let glow_rows: Vec<f32> = (0..h).map(|_| rng.unit()).collect();
+            let glow_columns: Vec<f32> = (0..w).map(|_| rng.unit()).collect();
+            let open: Vec<usize> = (0..w).map(|_| rng.below(h + 10)).collect();
+            let quarter: Vec<[f32; 4]> = (0..qw * qh)
+                .map(|_| {
+                    let t = rng.unit();
+                    let lit = (1.0 - t) * rng.range(0.0, 200.0);
+                    [lit, lit * 0.9, lit * 1.1, t]
+                })
+                .collect();
+            let pass = SkyPass {
+                width: w,
+                sky_rows: &sky_rows,
+                glow_rows: &glow_rows,
+                glow_columns: &glow_columns,
+                open: &open,
+                glow: [
+                    rng.range(0.0, 160.0),
+                    rng.range(0.0, 110.0),
+                    rng.range(0.0, 60.0),
+                ],
+                disc: (trial % 3 == 0)
+                    .then(|| (rng.range(0.0, w as f32), rng.range(0.0, h as f32), 1.5)),
+                disc_colour: [250.0, 230.0, 200.0],
+                fog: if trial % 4 == 1 { 0.0 } else { rng.unit() },
+                stars: (milky != [0.0; 3] || halo.is_some()).then(|| Stars {
+                    glow: &glow,
+                    azimuth: &azimuth,
+                    slant: &slant,
+                    view: &view,
+                    milky: milky != [0.0; 3],
+                }),
+            };
+            let rows = CloudRows::whole(&quarter, qw, qh);
+            let clouds = (trial % 2 == 0).then_some((&rows, rng.unit()));
+            let lay = |fast: bool| {
+                let mut pixels = vec![0u32; w * h];
+                let mut depths = vec![0.0f32; w * h];
+                pass.band_with(&mut pixels, &mut depths, 0, clouds, fast);
+                (pixels, depths)
+            };
+            let (plain, fast) = (lay(false), lay(true));
+            let bad = (0..w * h)
+                .find(|&i| plain.0[i] != fast.0[i] || plain.1[i].to_bits() != fast.1[i].to_bits());
+            assert!(bad.is_none(), "trial {trial}: pixel {bad:?}");
+            plain_rows += (0..h).filter(|&y| pass.plain_row(y)).count();
+        }
+        assert!(plain_rows > 36 * h / 2, "{plain_rows} plain rows");
+    }
 
     #[test]
     fn the_finishing_upscale_finishes_each_row_once_then_doubles_it() {
