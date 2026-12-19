@@ -9,6 +9,7 @@ pub mod clock;
 pub mod clouds;
 pub mod config;
 pub mod cracks;
+pub mod creatures;
 pub mod flora;
 pub mod fog;
 pub mod framelog;
@@ -76,10 +77,13 @@ pub struct Garden {
     /// The mycelium's cracks in view this frame.
     cracks: cracks::Cracks,
     lights: lights::Lights,
+    creatures: creatures::Creatures,
     /// The faerie fog, the light shafts through it and the bloom round what glows.
     fog: fog::Fog,
     shafts: shafts::Shafts,
     bloom: bloom::Bloom,
+    /// The creatures' share of the profiled frames, milliseconds in all.
+    creatures_ms: f64,
     /// The time in those three over the frames profiled, for the report: fog, shafts, bloom;
     /// and how many frames.
     atmosphere_ms: [f64; 4],
@@ -241,6 +245,7 @@ impl Garden {
             (None, Some((h, m))) => sky::today_at(real, h, m),
             (None, None) => real,
         };
+        let showcase = std::env::var("GARDEN_SHOWCASE").is_ok_and(|v| v.trim() == "1");
         Self {
             seed,
             time: 0.0,
@@ -261,16 +266,23 @@ impl Garden {
             cracks: cracks::Cracks::new(&mycelium),
             mycelium,
             lights: lights::Lights::new(seed),
+            // `GARDEN_SHOWCASE=1`: every event within the first minute, for live showings.
+            creatures: creatures::Creatures::new(seed, showcase),
             fog,
             shafts: shafts::Shafts::new(),
             bloom: bloom::Bloom::new(),
             atmosphere_ms: [0.0; 4],
+            creatures_ms: 0.0,
             atmosphere_frames: 0,
             atmosphere_tick: 0,
             clouds: clouds::Sky::new(seed),
             heavens,
             gaze: {
                 let mut gaze = gaze::Gaze::default();
+                // In a showcase the eye stays on the garden while the events play.
+                if showcase {
+                    gaze.hold_off(creatures::SHOWCASE_LENGTH);
+                }
                 if let Some((elevation, azimuth, until)) = look_from_env() {
                     gaze.force(elevation, azimuth, until);
                 }
@@ -410,6 +422,19 @@ impl Garden {
         (self.fog.mean_veil(), glow)
     }
 
+    /// Runs the creatures' events in turn from now, as `GARDEN_SHOWCASE=1` does from the start.
+    pub fn showcase(&mut self) {
+        self.creatures.showcase_from(self.time);
+    }
+
+    /// How many creatures are out, and how many events have begun: for tests.
+    pub fn creatures(&self) -> (usize, u32) {
+        (
+            self.creatures.alive().iter().sum(),
+            self.creatures.begun().iter().sum(),
+        )
+    }
+
     pub fn lights_aloft(&self) -> usize {
         self.lights.alive().iter().sum()
     }
@@ -540,7 +565,9 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::LayerMid, &mut sample);
-        // The glass last of the half-resolution things: it shows what is behind it.
+        // The glass last of the half-resolution things: it shows what is behind it. A sap
+        // cascade, if the creatures' events have one under way, climbs it.
+        self.glass.cascade = self.creatures.cascade(self.time);
         self.glass.prepare(&view, &light, &wind, self.time, half);
         self.glass.draw(&mut self.buffers, &self.pool);
         mark(Stage::LayerHigh, &mut sample);
@@ -549,6 +576,21 @@ impl Garden {
             .update(self.time, &view, &light, &wind, (&self.ground, &self.glass));
         self.lights
             .draw(&mut self.buffers, &view, &light, self.time);
+        // The creatures among them: their glowing cores now, for the bloom; their shapes once
+        // the frame is doubled.
+        let creatures_started = Instant::now();
+        let gazing = self.gazing();
+        self.creatures.update(
+            self.time,
+            &view,
+            &light,
+            &wind,
+            (&self.ground, &self.glass, gazing),
+        );
+        self.creatures
+            .draw_cores(&mut self.buffers, &view, &light, self.time);
+        self.creatures.prepare(&view, (width, height), self.time);
+        let mut creatures_ms = ms(creatures_started);
         mark(Stage::CloudThreads, &mut sample);
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
@@ -643,6 +685,17 @@ impl Garden {
             (&self.buffers, &self.fog),
             &self.pool,
         );
+        let started = Instant::now();
+        self.creatures.draw(
+            canvas,
+            (width, height),
+            (&self.buffers, &self.fog),
+            &self.pool,
+        );
+        creatures_ms += ms(started);
+        if self.profile.is_some() {
+            self.creatures_ms += f64::from(creatures_ms);
+        }
         mark(Stage::ComposeThreads, &mut sample);
         render::lines(
             canvas,
@@ -712,6 +765,10 @@ impl Drop for Garden {
             {
                 eprintln!("profile stage=garden.{name} avg_ms={:.3}", total / frames);
             }
+            eprintln!(
+                "profile stage=garden.creatures avg_ms={:.3}",
+                self.creatures_ms / frames
+            );
         }
     }
 }

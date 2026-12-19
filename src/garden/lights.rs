@@ -202,7 +202,6 @@ impl Lights {
 
     /// Draws the floating lights into the half-resolution frame, behind what stands nearer.
     pub fn draw(&self, buffers: &mut Buffers, view: &View, light: &Light, time: f64) {
-        let (w, h) = (buffers.fb.width, buffers.fb.height);
         // Many dots, so even their cores keep near the frame's own peak.
         let ceiling = CORE.min(light.peak + 0.03).min(0.34);
         let time = time as f32;
@@ -217,44 +216,57 @@ impl Lights {
             }
             let (sx, sy) = view.screen(c);
             let r = (view.scale(c) * HALO).clamp(0.9, 3.5);
-            let (x0, x1) = (
-                (sx - r - 1.0).max(0.0) as usize,
-                ((sx + r + 1.0).max(0.0) as usize).min(w),
-            );
-            let (y0, y1) = (
-                (sy - r - 1.0).max(0.0) as usize,
-                ((sy + r + 1.0).max(0.0) as usize).min(h),
-            );
             // Further away, fainter; and the whole dot's light under the ceiling.
             let near = (1.0 - c[2] / FAR).clamp(0.0, 1.0);
             let colour = m.colour.map(|v| v * b * (0.35 + 0.65 * near));
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let i = y * w + x;
-                    if c[2] > buffers.depth[i] + 0.05 {
-                        continue;
-                    }
-                    let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
-                    let d2 = (dx * dx + dy * dy) / (r * r);
-                    if d2 >= 1.6 {
-                        continue;
-                    }
-                    let weight = (-2.5 * d2).exp();
-                    let p = buffers.fb.pixels[i];
-                    let was = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
-                    let mixed: [f32; 3] = std::array::from_fn(|k| was[k] + colour[k] * weight);
-                    let capped = if luma(mixed) > ceiling {
-                        cap_luma(mixed, ceiling)
-                    } else {
-                        mixed
-                    };
-                    let t = bayer_threshold(x, y);
-                    buffers.fb.pixels[i] = 0xff00_0000
-                        | u32::from(dither_channel(capped[0], t)) << 16
-                        | u32::from(dither_channel(capped[1], t)) << 8
-                        | u32::from(dither_channel(capped[2], t));
-                }
+            dot(buffers, (sx, sy, r, c[2]), colour, ceiling);
+        }
+    }
+}
+
+/// A soft dot of light `colour` round half-resolution point (`sx`, `sy`), `r` pixels across
+/// its halo, at distance `z` along the view: behind what stands nearer, and the light it adds
+/// under `ceiling`.
+pub(super) fn dot(
+    buffers: &mut Buffers,
+    (sx, sy, r, z): (f32, f32, f32, f32),
+    colour: [f32; 3],
+    ceiling: f32,
+) {
+    let (w, h) = (buffers.fb.width, buffers.fb.height);
+    let (x0, x1) = (
+        (sx - r - 1.0).max(0.0) as usize,
+        ((sx + r + 1.0).max(0.0) as usize).min(w),
+    );
+    let (y0, y1) = (
+        (sy - r - 1.0).max(0.0) as usize,
+        ((sy + r + 1.0).max(0.0) as usize).min(h),
+    );
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            if z > buffers.depth[i] + 0.05 {
+                continue;
             }
+            let (dx, dy) = (x as f32 + 0.5 - sx, y as f32 + 0.5 - sy);
+            let d2 = (dx * dx + dy * dy) / (r * r);
+            if d2 >= 1.6 {
+                continue;
+            }
+            let weight = (-2.5 * d2).exp();
+            let p = buffers.fb.pixels[i];
+            let was = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
+            let mixed: [f32; 3] = std::array::from_fn(|k| was[k] + colour[k] * weight);
+            let capped = if luma(mixed) > ceiling {
+                cap_luma(mixed, ceiling)
+            } else {
+                mixed
+            };
+            let t = bayer_threshold(x, y);
+            buffers.fb.pixels[i] = 0xff00_0000
+                | u32::from(dither_channel(capped[0], t)) << 16
+                | u32::from(dither_channel(capped[1], t)) << 8
+                | u32::from(dither_channel(capped[2], t));
         }
     }
 }

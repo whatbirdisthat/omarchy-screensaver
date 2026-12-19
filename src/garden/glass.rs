@@ -138,6 +138,9 @@ struct Shading {
     cap: f32,
     flow: f32,
     pulses: [f32; PULSES],
+    /// A sap cascade climbing the plants: how far up its front is, metres along the sap's
+    /// path, and how strong, 0 when none.
+    cascade: [f32; 2],
 }
 
 /// How strongly the glass glows with the sun at `altitude` degrees: DAY_EMIT by day, rising
@@ -151,6 +154,9 @@ pub fn emission(altitude: f32) -> f32 {
 
 pub struct Glass {
     pub plants: Vec<Plant>,
+    /// A sap cascade for the frames to come: its front, metres up the sap's path, and its
+    /// strength; strength 0 for none. Set by the creatures' events.
+    pub cascade: [f32; 2],
     tubes: Vec<Tube>,
     nodes: Vec<Node>,
     /// This frame's nodes on the screen: column, row, depth, pixels per metre; and whether
@@ -1083,6 +1089,7 @@ impl Glass {
             w * w * w
         });
         Self {
+            cascade: [0.0; 2],
             placed: vec![([0.0; 4], false); nodes.len()],
             plants,
             tubes,
@@ -1098,6 +1105,7 @@ impl Glass {
                 cap: 0.3,
                 flow: 0.0,
                 pulses,
+                cascade: [0.0; 2],
             },
         }
     }
@@ -1166,6 +1174,7 @@ impl Glass {
             cap: light.peak.min(GLASS_CEILING),
             flow: (time * PULSE_SPEED).rem_euclid(1.0) as f32,
             pulses: self.shading.pulses,
+            cascade: self.cascade,
         };
         let (w, h) = (columns as f32, rows as f32);
         for plant in &self.plants {
@@ -1418,8 +1427,16 @@ impl Frame<'_> {
         // The sap is a thin bright thread down the middle, not the whole body.
         let t2 = t * t;
         let core = t2 * t2 * t2 * t2;
-        let sap = core * (0.15 + 0.85 * pulse) * sh.emit * m.sap;
+        let mut sap = core * (0.15 + 0.85 * pulse) * sh.emit * m.sap;
         let mut body = (0.15 + 0.35 * t) * sh.emit * m.body;
+        if sh.cascade[1] > 0.0 {
+            // The cascade's bright front, half a metre deep, lighting the sap and the glass.
+            let d = (s - sh.cascade[0]) * 2.0;
+            let wave = sh.cascade[1] * (-(d * d)).exp();
+            // The thread swells to fill the tube as the front passes.
+            sap = sap * (1.0 + 2.0 * wave) + wave * t2 * t2 * sh.emit * m.sap * 0.8;
+            body *= 1.0 + 1.5 * wave;
+        }
         if m.foam > 0.0 {
             // Bubbles ride along the tube: which side of the axis, from the cross product.
             let side = if qx * seg.ab[1] - qy * seg.ab[0] >= 0.0 {
@@ -1620,6 +1637,11 @@ mod tests {
 
     /// `seg` drawn alone at night over a frame of `behind`.
     fn draw_alone(seg: Seg, behind: u32) -> Vec<u32> {
+        draw_alone_with(seg, behind, [0.0; 2])
+    }
+
+    /// `seg` drawn alone at night over a frame of `behind`, with a sap `cascade`.
+    fn draw_alone_with(seg: Seg, behind: u32, cascade: [f32; 2]) -> Vec<u32> {
         let shading = Shading {
             emit: 1.0,
             ambient: 0.1,
@@ -1628,6 +1650,7 @@ mod tests {
             cap: 0.33,
             flow: 0.0,
             pulses: [0.5; PULSES],
+            cascade,
         };
         let (w, h) = (80, 40);
         let back = vec![behind; w * h];
@@ -1642,6 +1665,38 @@ mod tests {
         let mut depth = vec![f32::INFINITY; w * h];
         frame.band(&mut pixels, &mut depth, 0);
         pixels
+    }
+
+    #[test]
+    fn a_cascade_lights_the_sap_at_its_front_and_nowhere_else() {
+        // Along a tube 3 m of sap long, a front 1.5 m up: the middle of the tube brightens
+        // well, its ends hardly at all, and nothing passes the ceiling.
+        let seg = || Seg {
+            own: 0.4,
+            ..lone_segment(Material::Glass, 8.0)
+        };
+        let (plain, lit) = (
+            draw_alone(seg(), 0xff08_0a10),
+            draw_alone_with(seg(), 0xff08_0a10, [1.5, 1.2]),
+        );
+        let mean = |px: &[u32], xs: std::ops::Range<usize>| {
+            let n = xs.len() as f32;
+            xs.map(|x| (12..29).map(|y| luma(unpack(px[y * 80 + x]))).sum::<f32>())
+                .sum::<f32>()
+                / n
+        };
+        let (front, front_plain) = (mean(&lit, 36..44), mean(&plain, 36..44));
+        let (end, end_plain) = (mean(&lit, 8..12), mean(&plain, 8..12));
+        assert!(
+            front > 1.4 * front_plain,
+            "front {front} against {front_plain}"
+        );
+        assert!(
+            end < 1.05 * end_plain + 0.5,
+            "end {end} against {end_plain}"
+        );
+        let most = lit.iter().map(|&p| luma(unpack(p))).fold(0.0, f32::max);
+        assert!(most <= 0.33 * 255.0 + 1.5, "{most}");
     }
 
     #[test]
@@ -1754,6 +1809,7 @@ mod tests {
             cap: 0.35,
             flow: 0.0,
             pulses: [0.5; PULSES],
+            cascade: [0.0; 2],
         };
         let (w, h) = (80, 40);
         let behind = vec![0xff10_1420u32; w * h];
