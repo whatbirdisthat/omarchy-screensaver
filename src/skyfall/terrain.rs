@@ -289,8 +289,6 @@ pub struct Vertex {
     pub sy: f32,
     /// Distance along the view.
     pub depth: f32,
-    /// Lambert light from the sun, 0 to 1.
-    pub shade: f32,
     /// Line brightness, 0 to 1, before fading.
     pub bright: f32,
     /// How much land rather than sea, 0 to 1.
@@ -371,14 +369,37 @@ const GLADE_WIDE: f32 = 2.0;
 /// Past this many squared spreads the glitter is under a thousandth: not worth an exp.
 const GLADE_REACH: f32 = 7.0;
 
-/// How brightly a sea vertex `to_vertex` from the eye (metres: x, up, z), its surface normal
-/// `normal` (not unit, length `normal_len`), mirrors the glade's moon into the eye, 0 to 1.
-#[inline(always)]
-fn glitter(glade: &Glade, to_vertex: [f32; 3], normal: [f32; 3], normal_len: f32) -> f32 {
-    let [x, up, z] = to_vertex;
+/// Room past the view wedge, radians, for the vertices a level walks just outside it.
+const GLADE_VIEW_MARGIN: f32 = 0.5;
+
+/// The frame's glade with the moon's horizontal direction (sine and cosine of its bearing),
+/// worked out once a frame, or None when no vertex the frame walks can catch it: the glade's
+/// facets lie within `atan(GLADE_WIDE)` of the moon's bearing, the vertices within the view's
+/// wedge (and a margin).
+fn frame_glade(frame: &TerrainFrame) -> Option<(Glade, (f32, f32))> {
+    let glade = frame.glade?;
     let m = glade.light;
     let horizontal = (m[0] * m[0] + m[2] * m[2]).sqrt().max(1e-6);
-    let (hs, hc) = (m[0] / horizontal, m[2] / horizontal);
+    let turn = std::f32::consts::TAU;
+    let off = (m[0].atan2(m[2]) - frame.sin_yaw.atan2(frame.cos_yaw)).rem_euclid(turn);
+    let off = off.min(turn - off);
+    let reach = frame.wedge_tan.atan() + GLADE_WIDE.atan() + GLADE_VIEW_MARGIN;
+    (off <= reach).then_some((glade, (m[0] / horizontal, m[2] / horizontal)))
+}
+
+/// How brightly a sea vertex `to_vertex` from the eye (metres: x, up, z), its surface normal
+/// `normal` (not unit, length `normal_len`), mirrors the glade's moon into the eye, 0 to 1.
+/// `(hs, hc)`: the moon's bearing's sine and cosine, from [`frame_glade`].
+#[inline(always)]
+fn glitter(
+    glade: &Glade,
+    (hs, hc): (f32, f32),
+    to_vertex: [f32; 3],
+    normal: [f32; 3],
+    normal_len: f32,
+) -> f32 {
+    let [x, up, z] = to_vertex;
+    let m = glade.light;
     // Only toward the moon's bearing, and not far off it.
     let ahead = x * hs + z * hc;
     let across = x * hc - z * hs;
@@ -995,6 +1016,7 @@ impl Terrain {
             }
         }
         let light = frame.sun.light();
+        let glade = frame_glade(frame);
         let last_level = l + 1 == LEVELS;
         let morph_range = (0.72 * data.half as f32, 0.9 * data.half as f32);
         let sun_tan = (frame.sun.azimuth - frame.sin_yaw.atan2(frame.cos_yaw)).tan();
@@ -1091,9 +1113,10 @@ impl Terrain {
                 // the moon's silver.
                 let mut glade_share = 0.0;
                 if land < 1.0
-                    && let Some(glade) = &frame.glade
+                    && visible
+                    && let Some((glade, facing)) = &glade
                 {
-                    let shine = glitter(glade, [x, up, z], n, len);
+                    let shine = glitter(glade, *facing, [x, up, z], n, len);
                     if shine > 0.0 {
                         let shimmer =
                             0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
@@ -1151,7 +1174,6 @@ impl Terrain {
                     sx: frame.cx + frame.focal * xc * inv,
                     sy,
                     depth: distance,
-                    shade,
                     bright: bright.clamp(0.0, 1.0),
                     land,
                     morph,
@@ -2377,6 +2399,37 @@ mod tests {
             })
             .sum();
         assert!(lifted > 0, "no vertex on the ring was lifted");
+    }
+
+    #[test]
+    fn a_vertex_fits_one_cache_line() {
+        // Every level walks thousands a frame; at 68 bytes they straddled lines and each
+        // terrain stage paid for it.
+        assert!(
+            std::mem::size_of::<Vertex>() <= 64,
+            "{}",
+            std::mem::size_of::<Vertex>()
+        );
+    }
+
+    #[test]
+    fn a_glade_out_of_reach_of_the_view_is_skipped_and_one_in_reach_kept() {
+        let moon = |bearing: f32| Glade {
+            light: [bearing.sin(), 0.0, bearing.cos()],
+            strength: 1.0,
+        };
+        let f = |bearing: f32| TerrainFrame {
+            glade: Some(moon(bearing)),
+            ..frame(40.0)
+        };
+        // Yaw 0, wedge about 35 degrees: reach 35 + 63.4 + 28.6, about 127 degrees.
+        assert!(frame_glade(&f(0.0)).is_some());
+        assert!(frame_glade(&f(2.0)).is_some());
+        assert!(frame_glade(&f(-2.0)).is_some());
+        assert!(frame_glade(&f(2.4)).is_none());
+        assert!(frame_glade(&f(std::f32::consts::PI)).is_none());
+        let (_, (s, c)) = frame_glade(&f(0.7)).expect("kept");
+        assert!((s - 0.7f32.sin()).abs() < 1e-6 && (c - 0.7f32.cos()).abs() < 1e-6);
     }
 
     /// Every visible vertex of every level after `prepared`, as (screen x, glade share).
