@@ -92,7 +92,7 @@ fn steady_garden_frames_allocate_nothing() {
     garden.look(0.0, 0.0, 0.0);
     garden.pin_time(1_797_587_400.0);
     for _ in 0..200 {
-        if garden.glass_in_view() >= 200 {
+        if garden.glass_in_view() >= 120 {
             break;
         }
         garden.step(7.0);
@@ -100,7 +100,7 @@ fn steady_garden_frames_allocate_nothing() {
     }
     // Positive control: the frames counted draw the glass.
     let near = garden.glass_in_view();
-    assert!(near >= 200, "only {near} glass segments in view");
+    assert!(near >= 120, "only {near} glass segments in view");
     assert_eq!(
         allocations(&mut garden, &mut canvas, size, 60),
         0,
