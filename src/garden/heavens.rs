@@ -132,6 +132,13 @@ pub struct Sights {
 
 /// The Southern Cross's four and the Pointers, in the star table.
 const CROSS: [usize; 6] = [19, 23, 17, 132, 3, 10];
+/// The Southern Cross's five, Alpha to Epsilon, by Harvard number: drawn larger, with a glow.
+const CRUX_HR: [u16; 5] = [4730, 4853, 4763, 4656, 4700];
+/// A glowing body's core is this much wider than a plain point's, and its soft glow reaches
+/// GLOW_REACH canvas pixels at GLOW_SHARE of the core's light.
+const GLOW_CORE: f32 = 1.5;
+const GLOW_REACH: f32 = 7.0;
+const GLOW_SHARE: f32 = 0.2;
 /// The galaxy's core, J2000: near enough of date for a place to look.
 const CORE: Equatorial = Equatorial {
     ra: 266.405,
@@ -146,6 +153,8 @@ pub struct Heavens {
     places_day: i64,
     look: Vec<Look>,
     magnitudes: Vec<f32>,
+    /// The star table's places of CRUX_HR's stars.
+    crux: [usize; 5],
     planets: [Body; 5],
     planets_hour: i64,
     /// The moon's and the sun's equatorial unit vectors, its lit share and distance (km),
@@ -268,6 +277,11 @@ impl Heavens {
             places_day: i64::MIN,
             look,
             magnitudes,
+            crux: CRUX_HR.map(|hr| {
+                (0..STAR_COUNT)
+                    .find(|&i| star(i).hr == hr)
+                    .unwrap_or(STAR_COUNT)
+            }),
             planets: std::array::from_fn(|_| body()),
             planets_hour: i64::MIN,
             moon: ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 384_400.0),
@@ -538,10 +552,15 @@ impl Heavens {
             let low = 0.45 + 0.55 * smooth(0.0, 0.25, up);
             let value =
                 look.value * shown * dim * low * through(px, py) * twinkle(look, magnitude, up, t);
-            points.put(x, y, look.tint.map(|c| c * value), magnitude < BRIGHT);
+            let rgb = look.tint.map(|c| c * value);
+            if self.crux.contains(&i) {
+                points.glow(x, y, rgb);
+            } else {
+                points.put(x, y, rgb, magnitude < BRIGHT);
+            }
         }
-        // The planets: steady, in their tints.
-        for body in &self.planets {
+        // The planets: steady, in their tints; Venus, Jupiter, Saturn and a bright Mars glow.
+        for (k, body) in self.planets.iter().enumerate() {
             let shown = fade(body.magnitude, now.limit);
             if shown <= 0.0 {
                 continue;
@@ -557,7 +576,12 @@ impl Heavens {
                 continue;
             }
             let value = point_value(body.magnitude) * shown * dim * through(px, py);
-            points.put(x, y, body.tint.map(|c| c * value), body.magnitude < BRIGHT);
+            let rgb = body.tint.map(|c| c * value);
+            if glows(k, body.magnitude) {
+                points.glow(x, y, rgb);
+            } else {
+                points.put(x, y, rgb, body.magnitude < BRIGHT);
+            }
         }
         // The figures, faint lines between their stars, fading in with the third magnitude.
         let figures = fade(3.0, now.limit) * dim;
@@ -723,7 +747,42 @@ struct Points<'a> {
     height: usize,
 }
 
+/// Whether planet `k` of PLANETS (Mercury, Venus, Mars, Jupiter, Saturn), at `magnitude`,
+/// is drawn larger with a glow: Venus, Jupiter and Saturn always, Mars when bright.
+fn glows(k: usize, magnitude: f32) -> bool {
+    match k {
+        1 | 3 | 4 => true,
+        2 => magnitude < 0.0,
+        _ => false,
+    }
+}
+
 impl Points<'_> {
+    /// A glowing body of `rgb` at canvas position (`x`, `y`): a core GLOW_CORE times a plain
+    /// point's width, anti-aliased, inside a soft glow fading out to GLOW_REACH. The canvas's
+    /// ceiling keeps the core under 50 %.
+    fn glow(&mut self, x: f32, y: f32, rgb: [f32; 3]) {
+        let core = GLOW_CORE;
+        let reach = GLOW_REACH.ceil() as i64;
+        let (cx, cy) = (x.floor() as i64, y.floor() as i64);
+        for oy in -reach..=reach {
+            for ox in -reach..=reach {
+                let (px, py) = (cx + ox, cy + oy);
+                if px < 0 || py < 0 {
+                    continue;
+                }
+                let d = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
+                // Brightest at the middle, falling to the core's edge.
+                let cover = (core + 0.5 - d).clamp(0.0, 1.0) * (1.0 - d / (core + 0.5)) * 1.4;
+                let fall = (1.0 - d / GLOW_REACH).max(0.0);
+                let w = cover + GLOW_SHARE * fall * fall;
+                if w > 0.0 {
+                    self.add(px as usize, py as usize, rgb.map(|c| c * w));
+                }
+            }
+        }
+    }
+
     fn add(&mut self, x: usize, y: usize, rgb: [f32; 3]) {
         if x >= self.width || y >= self.height {
             return;
@@ -835,6 +894,88 @@ mod tests {
             .map(|p| 0.0722 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.2126 * f32::from(p[2]))
             .fold(0.0f32, f32::max);
         assert!(most <= 128.0, "brightest pixel luma {most}");
+    }
+
+    #[test]
+    fn the_crosss_stars_and_the_bright_planets_glow_larger() {
+        let (heavens, _, mut buffers) = moonless();
+        // All five of the Cross are in the table, its four the ones the gaze looks to.
+        assert!(
+            heavens.crux.iter().all(|&i| i < STAR_COUNT),
+            "{:?}",
+            heavens.crux
+        );
+        for i in &CROSS[..4] {
+            assert!(heavens.crux.contains(i), "{i} is not in {:?}", heavens.crux);
+        }
+        // Venus, Jupiter and Saturn glow; Mars only when bright; Mercury never.
+        assert!(glows(1, -4.0) && glows(3, -2.0) && glows(4, 0.8));
+        assert!(glows(2, -1.0) && !glows(2, 1.2) && !glows(0, -1.0));
+        // A glow is wider than a point and softly haloed, its core still under half luma.
+        let ring = |canvas: &[u8], x: f32, y: f32, from: f32, to: f32| {
+            let mut sum = 0u32;
+            for py in (y - to) as usize..=(y + to) as usize {
+                for px in (x - to) as usize..=(x + to) as usize {
+                    let d = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
+                    if d >= from && d < to {
+                        sum += u32::from(canvas[(py * 1920 + px) * 4 + 1]);
+                    }
+                }
+            }
+            sum
+        };
+        let mut plain = vec![0u8; 1920 * 1080 * 4];
+        let mut glowing = vec![0u8; 1920 * 1080 * 4];
+        for (canvas, glow) in [(&mut plain, false), (&mut glowing, true)] {
+            let mut points = Points {
+                canvas,
+                width: 1920,
+                height: 1080,
+            };
+            if glow {
+                points.glow(500.5, 500.5, [400.0; 3]);
+            } else {
+                points.put(500.5, 500.5, [400.0; 3], true);
+            }
+        }
+        assert!(
+            lit(&glowing) > 2 * lit(&plain),
+            "{} {}",
+            lit(&glowing),
+            lit(&plain)
+        );
+        assert_eq!(ring(&plain, 500.5, 500.5, 3.0, 6.0), 0);
+        assert!(ring(&glowing, 500.5, 500.5, 3.0, 6.0) > 0);
+        assert!(glowing.iter().all(|&b| f32::from(b) <= PIXEL_MOST));
+        // On the night itself, looking at the Cross: Acrux glows, the Pointer beside it does
+        // not. Without the figures, whose lines would cross the rings.
+        let mut heavens = Heavens::new(FERNY.0, FERNY.1, false);
+        heavens.update(unix_from_civil(2027, 1, 7, 13, 30, 0.0), -28.0, 0.0);
+        let (_, cross_az) = heavens.sights().cross;
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: cross_az.to_radians(),
+            pitch: 0.5,
+        };
+        let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+        sky_everywhere(&mut buffers);
+        let mut canvas = vec![0u8; 1920 * 1080 * 4];
+        heavens.draw(&mut canvas, (1920, 1080), &buffers, &view, None, 10.0);
+        let halo = |i: usize| {
+            let (x, y) = heavens.star_on(i, &view).expect("ahead");
+            assert!(
+                x > 20.0 && y > 20.0 && x < 1900.0 && y < 1060.0,
+                "{i} at {x}, {y}"
+            );
+            ring(&canvas, x, y, 3.5, 6.0)
+        };
+        let (acrux, pointer) = (halo(heavens.crux[0]), halo(CROSS[5]));
+        assert!(
+            acrux > 0 && pointer == 0,
+            "Acrux's ring {acrux}, the Pointer's {pointer}"
+        );
     }
 
     #[test]
