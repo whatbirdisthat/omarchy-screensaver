@@ -415,6 +415,11 @@ impl Splashes {
         );
     }
 
+    /// Whether any of a king wave's breaks stand now.
+    pub fn kings_standing(&self) -> bool {
+        self.kings.iter().any(|k| k.alive)
+    }
+
     /// A king wave breaking on the shore: as [`Splashes::breaker`], with fewer drops a
     /// break (a whole coast breaks within seconds) and the spray's rise held to a cliff's
     /// worth.

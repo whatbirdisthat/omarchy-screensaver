@@ -165,6 +165,7 @@ fn run_headless_outputs(
         .map(|&(w, h)| vec![0u8; w as usize * h as usize * 4])
         .collect();
     let mut times = Vec::with_capacity(frame_count);
+    let mut works: Vec<f32> = Vec::with_capacity(frame_count);
     let pace = pace_from_env();
     for _ in 0..frame_count.max(1) {
         let slot = Instant::now();
@@ -175,16 +176,20 @@ fn run_headless_outputs(
             .scene_mut()
             .context("the animation stopped being a scene")?;
         let started = Instant::now();
+        let mut work = 0.0;
         for (canvas, &(w, h)) in canvases.iter_mut().zip(outputs) {
             scene.render(canvas, w, h, 1)?;
+            work += scene.last_frame_ms();
         }
         times.push(started.elapsed());
+        works.push(work);
         if let Some((frame, _)) = pace {
             std::thread::sleep(frame.saturating_sub(slot.elapsed()));
         }
     }
-    let budget = Duration::from_secs_f32(skyfall::quality::BUDGET_MS / 1000.0);
-    let overruns = times.iter().filter(|t| **t > budget).count();
+    // Overruns by the frame's own work, as quality judges it: not the profiler's re-timings.
+    let budget = skyfall::quality::BUDGET_MS;
+    let overruns = works.iter().filter(|w| **w > budget).count();
     let (avg_ms, p99_ms) = render_times(&mut times);
     println!(
         "frames={frame_count} outputs={} avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} overruns={overruns} effect={} backend=skyfall",
@@ -219,6 +224,7 @@ fn run_headless_scene(
 ) -> Result<i32> {
     let mut canvas = vec![0u8; width as usize * height as usize * 4];
     let mut times = Vec::with_capacity(frame_count);
+    let mut works: Vec<f32> = Vec::with_capacity(frame_count);
     let pace = pace_from_env();
     for _ in 0..frame_count {
         let slot = Instant::now();
@@ -231,6 +237,7 @@ fn run_headless_scene(
         let started = Instant::now();
         scene.render(&mut canvas, width, height, 1)?;
         times.push(started.elapsed());
+        works.push(scene.last_frame_ms());
         if let Some((frame, _)) = pace {
             std::thread::sleep(frame.saturating_sub(slot.elapsed()));
         }
@@ -258,18 +265,21 @@ fn run_headless_scene(
     if let Some(profile) = animation.scene_mut().and_then(|scene| scene.profile()) {
         print!("{}", profile.report());
     }
-    // Frames whose work missed a 30 fps frame, and where adaptive quality got to.
-    let budget = Duration::from_secs_f32(skyfall::quality::BUDGET_MS / 1000.0);
-    let overruns = times.iter().filter(|t| **t > budget).count();
+    // Frames whose own work missed a 30 fps frame (not the profiler's re-timings), and where
+    // adaptive quality got to.
+    let budget = skyfall::quality::BUDGET_MS;
+    let overruns = works.iter().filter(|w| **w > budget).count();
     if let Some(scene) = animation.scene_mut() {
         println!(
-            "overruns={overruns} of {frame_count} (over {:.1} ms) quality={:?} level={} changes={} refused={} cuts={}",
+            "overruns={overruns} of {frame_count} (over {:.1} ms) quality={:?} level={} changes={} refused={} void={} cuts={} measured={}",
             skyfall::quality::BUDGET_MS,
             scene.quality.mode,
             scene.quality.level(),
             scene.quality.changes,
             scene.quality.refused,
+            scene.quality.void,
             scene.quality.describe(),
+            scene.quality.measured(),
         );
     }
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
