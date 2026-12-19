@@ -123,6 +123,21 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
 
 /// Steps and renders a scene `frame_count` times at `size`, one render per engine tick, then
 /// reports the last frame's luminance and the render times.
+/// `SKYFALL_PACE=fps`: a headless run paced like a live one, each frame sleeping out the
+/// rest of its slot, so a long run keeps a live run's duty (and heat) rather than drawing
+/// back to back; and, as live, the scene runs on wall time: each frame advances it by its
+/// slot, in ticks of the engine's frame rate. The slot, and its ticks.
+fn pace_from_env() -> Option<(Duration, usize)> {
+    let fps: f64 = env::var("SKYFALL_PACE").ok()?.trim().parse().ok()?;
+    let rate = f64::from(omarchy_launch_screensaver::engine::FRAME_RATE);
+    (fps > 0.0).then(|| {
+        (
+            Duration::from_secs_f64(1.0 / fps),
+            (rate / fps).round().max(1.0) as usize,
+        )
+    })
+}
+
 /// `SKYFALL_OUTPUTS=WxH,WxH,...`: a headless run drawing one scene on several outputs at
 /// once, as a desktop with more than one monitor does.
 fn outputs_from_env() -> Option<Vec<(i32, i32)>> {
@@ -150,8 +165,12 @@ fn run_headless_outputs(
         .map(|&(w, h)| vec![0u8; w as usize * h as usize * 4])
         .collect();
     let mut times = Vec::with_capacity(frame_count);
+    let pace = pace_from_env();
     for _ in 0..frame_count.max(1) {
-        animation.advance()?;
+        let slot = Instant::now();
+        for _ in 0..pace.map_or(1, |(_, ticks)| ticks) {
+            animation.advance()?;
+        }
         let scene = animation
             .scene_mut()
             .context("the animation stopped being a scene")?;
@@ -160,6 +179,9 @@ fn run_headless_outputs(
             scene.render(canvas, w, h, 1)?;
         }
         times.push(started.elapsed());
+        if let Some((frame, _)) = pace {
+            std::thread::sleep(frame.saturating_sub(slot.elapsed()));
+        }
     }
     let budget = Duration::from_secs_f32(skyfall::quality::BUDGET_MS / 1000.0);
     let overruns = times.iter().filter(|t| **t > budget).count();
@@ -197,14 +219,21 @@ fn run_headless_scene(
 ) -> Result<i32> {
     let mut canvas = vec![0u8; width as usize * height as usize * 4];
     let mut times = Vec::with_capacity(frame_count);
+    let pace = pace_from_env();
     for _ in 0..frame_count {
-        animation.advance()?;
+        let slot = Instant::now();
+        for _ in 0..pace.map_or(1, |(_, ticks)| ticks) {
+            animation.advance()?;
+        }
         let scene = animation
             .scene_mut()
             .context("the animation stopped being a scene")?;
         let started = Instant::now();
         scene.render(&mut canvas, width, height, 1)?;
         times.push(started.elapsed());
+        if let Some((frame, _)) = pace {
+            std::thread::sleep(frame.saturating_sub(slot.elapsed()));
+        }
     }
     if frame_count == 0 {
         let scene = animation
