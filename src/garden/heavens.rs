@@ -46,6 +46,8 @@ const MOON_RADIUS: f32 = 0.004_52;
 const MOON_FACE: [f32; 3] = [100.0, 104.0, 110.0];
 /// The halo's colour at its centre, sRGB, at full strength.
 const MOON_HALO: [f32; 3] = [20.0, 23.0, 30.0];
+/// By day the moon's disc keeps under this luma: the sky's own ceiling.
+const DAY_MOON: f32 = 0.34;
 
 /// A star of magnitude 0 adds this much, sRGB, summed over its pixels; each magnitude
 /// fainter, `STAR_FALL` times less.
@@ -88,6 +90,9 @@ pub struct MoonNow {
     pub towards: [f32; 3],
     pub illuminated: f32,
     pub limb: [f32; 3],
+    /// How much it is day, 0 at night to 1 with the sun up: by day the disc keeps under the
+    /// sky's ceiling, as a pale moon in a bright sky does.
+    pub day: f32,
 }
 
 /// What the sky pass needs for the Milky Way and the moon's halo.
@@ -354,6 +359,7 @@ impl Heavens {
             towards,
             illuminated: lit,
             limb,
+            day: smooth(-6.0, -2.0, sun_altitude),
         });
         let night = smooth(-8.0, -12.0, sun_altitude);
         let moonlight =
@@ -686,7 +692,12 @@ impl Heavens {
                 let lit = smooth(-0.06, 0.06, facing);
                 // A little earthshine on the dark side, and a slightly darker limb.
                 let shade = (0.04 + 0.96 * lit) * (0.8 + 0.2 * z);
-                points.add(px, py, MOON_FACE.map(|c| c * shade * cover * shown));
+                let rgb = MOON_FACE.map(|c| c * shade * cover * shown);
+                if m.day > 0.0 {
+                    points.add_under(px, py, rgb, 1.0 + (DAY_MOON - 1.0) * m.day);
+                } else {
+                    points.add(px, py, rgb);
+                }
             }
         }
     }
@@ -781,6 +792,27 @@ impl Points<'_> {
                 }
             }
         }
+    }
+
+    /// As `add`, but the pixel's luma kept under `ceiling` (0..=1): what it adds is scaled down
+    /// to reach it at the most, and a pixel already over it is left alone.
+    fn add_under(&mut self, x: usize, y: usize, rgb: [f32; 3], ceiling: f32) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let i = (y * self.width + x) * 4;
+        let old = [
+            f32::from(self.canvas[i + 2]),
+            f32::from(self.canvas[i + 1]),
+            f32::from(self.canvas[i]),
+        ];
+        let luma = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0;
+        let (was, adds) = (luma(old), luma(rgb));
+        if was >= ceiling || adds <= 0.0 {
+            return;
+        }
+        let k = ((ceiling - was) / adds).min(1.0);
+        self.add(x, y, rgb.map(|c| c * k));
     }
 
     fn add(&mut self, x: usize, y: usize, rgb: [f32; 3]) {
@@ -1115,6 +1147,50 @@ mod tests {
             cos > 0.9,
             "lit side ({ox}, {oy}) against the sun's way ({tx}, {ty})"
         );
+    }
+
+    #[test]
+    fn by_day_the_moon_keeps_under_the_skys_ceiling() {
+        // 2027-06-21 08:30 AEST: the full moon low in the west in a bright morning sky. Over
+        // a sky at 30 % luma, a night-bright disc would stand over the ceiling; by
+        // day it keeps to it, and by night it is drawn as ever.
+        let mut heavens = Heavens::new(FERNY.0, FERNY.1, true);
+        heavens.update(unix_from_civil(2027, 6, 20, 22, 30, 0.0), 10.0, 0.0);
+        let m = heavens.now.moon.expect("the moon is up");
+        assert!(m.day > 0.99, "{}", m.day);
+        let mut buffers = Buffers::new();
+        buffers.fit(1920, 1080);
+        sky_everywhere(&mut buffers);
+        let az = m.towards[0].atan2(m.towards[2]);
+        let pose = Pose {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: az,
+            pitch: m.towards[1].asin(),
+        };
+        let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+        let brightest = |m: MoonNow| {
+            let mut canvas: Vec<u8> = [80u8, 76, 70, 255].repeat(1920 * 1080);
+            let mut points = Points {
+                canvas: &mut canvas,
+                width: 1920,
+                height: 1080,
+            };
+            heavens.draw_moon(&mut points, &view, m, &|_, _| true, &|_, _| 1.0, 1.0);
+            canvas
+                .chunks_exact(4)
+                .map(|p| {
+                    (0.2126 * f32::from(p[2]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[0]))
+                        / 255.0
+                })
+                .fold(0.0, f32::max)
+        };
+        let by_day = brightest(m);
+        assert!(by_day <= DAY_MOON + 1.5 / 255.0, "{by_day}");
+        assert!(by_day > 0.33, "no moon drawn: {by_day}");
+        let by_night = brightest(MoonNow { day: 0.0, ..m });
+        assert!(by_night > 0.4, "{by_night}");
     }
 
     #[test]
