@@ -442,9 +442,23 @@ pub fn refresh(cache: &Path, station: &Station, cloud: &Station) -> Result<Obser
     Ok(observation)
 }
 
-/// Refreshes the cache in a background thread, every [`REFRESH_SECONDS`] after a first wait,
-/// and hands each new observation over. A failure keeps the cache, silently. The thread ends
-/// when this is dropped (after any curl in flight, at most 20 s).
+/// How often the live garden refetches the feed: every [`REFRESH_SECONDS`], or every
+/// `GARDEN_REFRESH_S` seconds (10 to 86400) for a live test, and whether that was asked for.
+pub fn refresh_every() -> (Duration, bool) {
+    let asked = std::env::var("GARDEN_REFRESH_S")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|seconds| (10..=86_400).contains(seconds));
+    match asked {
+        Some(seconds) => (Duration::from_secs(seconds), true),
+        None => (Duration::from_secs(REFRESH_SECONDS), false),
+    }
+}
+
+/// Refreshes the cache in a background thread, every `every` after a first wait, and hands
+/// each new observation over. A failure keeps the cache, silently unless `tell` (for a live
+/// test), when each try is logged. The thread ends when this is dropped (after any curl in
+/// flight, at most 20 s).
 pub struct Refresher {
     observations: Receiver<Observation>,
     _stop: Sender<()>,
@@ -455,12 +469,25 @@ impl Refresher {
         cache: PathBuf,
         station: &'static Station,
         cloud: &'static Station,
-        first: Duration,
+        (first, every): (Duration, Duration),
+        tell: bool,
     ) -> Self {
         Self::spawn_with(
-            move || refresh(&cache, station, cloud),
+            move || {
+                let result = refresh(&cache, station, cloud);
+                if tell {
+                    match &result {
+                        Ok(o) => eprintln!(
+                            "walled-garden: GARDEN_REFRESH_S: refetched station {} as of {}: {:?} C, {:?} oktas, {:?} mm/h rain",
+                            o.station, o.time_local, o.air_temperature, o.cloud_oktas, o.rain_mm_h,
+                        ),
+                        Err(why) => eprintln!("walled-garden: GARDEN_REFRESH_S: no refetch: {why}"),
+                    }
+                }
+                result
+            },
             first,
-            Duration::from_secs(REFRESH_SECONDS),
+            every,
         )
     }
 
@@ -1225,6 +1252,68 @@ mod tests {
         assert!((0.2..0.45).contains(&mist), "mist {mist}");
         let thick = fog_from(0.3, 98.0);
         assert!(thick > 0.9, "thick fog {thick}");
+    }
+
+    #[test]
+    fn the_refresher_refetches_on_its_interval_and_rides_out_failures_quietly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+        // The first two tries fail, as with no network at startup; then each try brings a
+        // newer reading.
+        let tries = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&tries);
+        let refresher = Refresher::spawn_with(
+            move || {
+                let n = counter.fetch_add(1, Ordering::Relaxed);
+                if n < 2 {
+                    return Err("no network".into());
+                }
+                Ok(Observation {
+                    air_temperature: Some(f64::from(n)),
+                    ..Observation::default()
+                })
+            },
+            Duration::ZERO,
+            Duration::from_millis(20),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while seen.len() < 3 && std::time::Instant::now() < deadline {
+            if let Some(o) = refresher.poll() {
+                seen.push(o.air_temperature.unwrap());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seen.len() >= 3, "only {seen:?} arrived");
+        // Nothing from the failed tries; each later one newer than the last.
+        assert!(seen[0] >= 2.0, "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[1] > w[0]), "{seen:?}");
+        assert!(tries.load(Ordering::Relaxed) >= 5);
+    }
+
+    #[test]
+    fn garden_refresh_shortens_the_interval_only_when_sensible() {
+        // SAFETY: no other test reads or writes GARDEN_REFRESH_S.
+        let set = |v: Option<&str>| unsafe {
+            match v {
+                Some(v) => std::env::set_var("GARDEN_REFRESH_S", v),
+                None => std::env::remove_var("GARDEN_REFRESH_S"),
+            }
+        };
+        set(None);
+        assert_eq!(
+            refresh_every(),
+            (Duration::from_secs(REFRESH_SECONDS), false)
+        );
+        set(Some("60"));
+        assert_eq!(refresh_every(), (Duration::from_secs(60), true));
+        for bad in ["3", "oops", "100000"] {
+            set(Some(bad));
+            assert!(!refresh_every().1, "{bad}");
+        }
+        set(None);
     }
 
     #[test]

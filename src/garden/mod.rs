@@ -172,17 +172,21 @@ impl Garden {
         }
         let refresher = match (&cache, options.headless) {
             (Some(path), false) => {
+                let (every, tell) = weather::refresh_every();
+                // A fresh cache waits out its age, or GARDEN_REFRESH_S's interval if shorter.
                 let first = match source {
                     Source::Cache { stale: false } => Duration::from_secs(
                         (observation.fetched + weather::REFRESH_SECONDS).saturating_sub(now),
-                    ),
+                    )
+                    .min(every),
                     _ => Duration::ZERO,
                 };
                 Some(Refresher::spawn(
                     path.clone(),
                     config.station,
                     config.cloud_station,
-                    first,
+                    (first, every),
+                    tell,
                 ))
             }
             _ => None,
