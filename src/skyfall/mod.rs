@@ -143,6 +143,11 @@ pub struct Scene {
     /// levels have got to: the deck's cover offset as it dissolves.
     pub quality: quality::Quality,
     deck_shift: f32,
+    /// This tick's render work so far, over every output it was drawn on (ms): what quality
+    /// judges, once a step, as one frame's.
+    frame_work: f32,
+    /// Renders so far, to tell which size targets an output still uses.
+    renders: u64,
     /// A view to draw instead of the provisional camera's: tests sweep the horizon with it.
     fixed_view: Option<View>,
     /// Whether to draw the terrain; tests measure the sky's own horizon with it off.
@@ -197,6 +202,10 @@ struct Lights {
 }
 
 /// Everything rendering one canvas size needs.
+/// A size's target is let go after this many renders at other sizes: a few seconds of every
+/// output drawing, so an output that is still there never loses its own.
+const TARGET_IDLE: u64 = 600;
+
 struct Target {
     canvas: (usize, usize),
     /// The frame's margin each side, in canvas pixels, for a turned view.
@@ -224,6 +233,8 @@ struct Target {
     turn_cost: Vec<f32>,
     /// Scratch for timing cloud layers alone; made on the first profiled frame.
     profile_quarter: Option<Vec<[f32; 4]>>,
+    /// The scene's render count when this target was last drawn into.
+    used: u64,
 }
 
 /// What the Milky Way's glow grid depends on: the view through the projector, the sky's turn
@@ -471,6 +482,8 @@ impl Scene {
             profile: Profile::from_env(),
             quality: quality::Quality::new(quality::Mode::Off),
             deck_shift: 0.0,
+            frame_work: 0.0,
+            renders: 0,
             fixed_view: None,
             terrain_on: true,
             level_cost: [0.0; LEVELS],
@@ -566,6 +579,11 @@ impl Scene {
     /// and comes back over `DECK_RAMP` seconds, whitecaps thin over `CAP_RAMP`, and the king
     /// breaks' cap and spray apply to breaks yet to come.
     fn apply_quality(&mut self, dt: f32) {
+        // Last tick's work, every output's together, as one frame's.
+        if self.frame_work > 0.0 {
+            self.quality
+                .observe(self.time, std::mem::take(&mut self.frame_work));
+        }
         let level = self.quality.level();
         let clear = -clouds::MAX_COVER_SHIFT;
         self.deck_shift = quality::ramp(
@@ -1340,7 +1358,7 @@ impl Scene {
         if let Some(profile) = &mut self.profile {
             profile.record(sample);
         }
-        self.quality.observe(time, ms(frame_started));
+        self.frame_work += ms(frame_started);
         Ok(())
     }
 
@@ -1353,7 +1371,12 @@ impl Scene {
     }
 
     fn target_index(&mut self, width: usize, height: usize, margin: (usize, usize)) -> usize {
-        match self
+        // A size no output has drawn at for a while (an output gone, or resized) is let go.
+        self.renders += 1;
+        let renders = self.renders;
+        self.targets
+            .retain(|t| renders - t.used <= TARGET_IDLE || t.canvas == (width, height));
+        let index = match self
             .targets
             .iter()
             .position(|t| t.canvas == (width, height) && t.margin == margin)
@@ -1364,7 +1387,9 @@ impl Scene {
                     .push(Target::new(width, height, self.heavens.capacity(), margin));
                 self.targets.len() - 1
             }
-        }
+        };
+        self.targets[index].used = renders;
+        index
     }
 }
 
@@ -1395,6 +1420,7 @@ impl Target {
             turn_cost: vec![1.0; height],
             frames: 0,
             last_view: None,
+            used: 0,
             terrain_depth: vec![terrain::SKY; fb.width * fb.height],
             terrain_colour: vec![0; fb.width * fb.height],
             profile_quarter: None,
@@ -2502,6 +2528,99 @@ mod tests {
         }
         assert_eq!(scene.shower.cap_scale, quality::CAP_LOW);
         assert_eq!(scene.shower.splash.king_most, quality::KING_MOST_LOW);
+    }
+
+    #[test]
+    fn one_scene_on_two_outputs_of_different_sizes_draws_each_as_if_it_were_alone() {
+        // Two monitors, a wide one and a squarer one: one scene drawn on both each frame, and
+        // two scenes each drawing one of them. Byte for byte the same, frame after frame.
+        let (a, b) = ((480usize, 270usize), (320usize, 256usize));
+        let mut both = Scene::new(4);
+        let mut alone_a = Scene::new(4);
+        let mut alone_b = Scene::new(4);
+        let canvas = |(w, h): (usize, usize)| vec![0u8; w * h * 4];
+        let (mut both_a, mut both_b, mut only_a, mut only_b) =
+            (canvas(a), canvas(b), canvas(a), canvas(b));
+        for step in 0..90 {
+            for scene in [&mut both, &mut alone_a, &mut alone_b] {
+                scene.step(1.0 / 30.0);
+            }
+            both.render(&mut both_a, a.0 as i32, a.1 as i32, 1).unwrap();
+            both.render(&mut both_b, b.0 as i32, b.1 as i32, 1).unwrap();
+            alone_a
+                .render(&mut only_a, a.0 as i32, a.1 as i32, 1)
+                .unwrap();
+            alone_b
+                .render(&mut only_b, b.0 as i32, b.1 as i32, 1)
+                .unwrap();
+            assert!(both_a == only_a, "the wide output differs at step {step}");
+            assert!(
+                both_b == only_b,
+                "the squarer output differs at step {step}"
+            );
+        }
+        assert_eq!(both.targets.len(), 2);
+    }
+
+    #[test]
+    fn two_outputs_of_the_same_size_show_the_same_frame() {
+        let mut scene = Scene::new(4);
+        let (mut left, mut right) = (vec![0u8; 480 * 270 * 4], vec![0u8; 480 * 270 * 4]);
+        for step in 0..60 {
+            scene.step(1.0 / 30.0);
+            scene.render(&mut left, 480, 270, 1).unwrap();
+            scene.render(&mut right, 480, 270, 1).unwrap();
+            // The second draws the cloud rows the first left: they may refresh more, never
+            // show a different sky from each other within a frame by more than that.
+            if step > 2 {
+                let differ = left.iter().zip(&right).filter(|(l, r)| l != r).count();
+                assert!(
+                    differ * 50 < left.len(),
+                    "step {step}: {differ} bytes differ"
+                );
+            }
+        }
+        assert_eq!(scene.targets.len(), 1);
+    }
+
+    #[test]
+    fn quality_judges_a_ticks_work_over_every_output_as_one_frame() {
+        let mut scene = Scene::new(4);
+        scene.quality = quality::Quality::new(quality::Mode::Auto);
+        let mut canvas = vec![0u8; 480 * 270 * 4];
+        scene.step(1.0 / 30.0);
+        scene.render(&mut canvas, 480, 270, 1).unwrap();
+        let one = scene.frame_work;
+        scene.render(&mut canvas, 320, 180, 1).unwrap();
+        assert!(
+            one > 0.0 && scene.frame_work > one,
+            "{one} {}",
+            scene.frame_work
+        );
+        // The step judges it, once, and starts the next tick's at nothing.
+        scene.step(1.0 / 30.0);
+        assert_eq!(scene.frame_work, 0.0);
+    }
+
+    #[test]
+    fn a_size_no_output_draws_at_any_more_is_let_go() {
+        let mut scene = Scene::new(4);
+        let (mut a, mut b) = (vec![0u8; 64 * 36 * 4], vec![0u8; 48 * 36 * 4]);
+        scene.step(1.0 / 30.0);
+        // Two outputs drawing in turn keep both.
+        for _ in 0..(2 * TARGET_IDLE) {
+            scene.render(&mut a, 64, 36, 1).unwrap();
+            scene.render(&mut b, 48, 36, 1).unwrap();
+        }
+        assert_eq!(scene.targets.len(), 2);
+        // One output gone: its size goes once the other has drawn a few seconds alone.
+        for _ in 0..TARGET_IDLE {
+            scene.render(&mut a, 64, 36, 1).unwrap();
+        }
+        assert_eq!(scene.targets.len(), 2);
+        scene.render(&mut a, 64, 36, 1).unwrap();
+        assert_eq!(scene.targets.len(), 1);
+        assert_eq!(scene.targets[0].canvas, (64, 36));
     }
 
     #[test]

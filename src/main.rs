@@ -84,6 +84,9 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
         scene.quality = skyfall::quality::Quality::from_env(false);
     }
     if animation.is_scene() {
+        if let Some(outputs) = outputs_from_env() {
+            return run_headless_outputs(animation, frame_count, &outputs);
+        }
         return run_headless_scene(animation, frame_count, size);
     }
     let mut frames = 0;
@@ -120,6 +123,73 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
 
 /// Steps and renders a scene `frame_count` times at `size`, one render per engine tick, then
 /// reports the last frame's luminance and the render times.
+/// `SKYFALL_OUTPUTS=WxH,WxH,...`: a headless run drawing one scene on several outputs at
+/// once, as a desktop with more than one monitor does.
+fn outputs_from_env() -> Option<Vec<(i32, i32)>> {
+    let spec = env::var("SKYFALL_OUTPUTS").ok()?;
+    let outputs: Vec<(i32, i32)> = spec
+        .split(',')
+        .filter_map(|size| {
+            let (w, h) = size.trim().split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .collect();
+    (!outputs.is_empty()).then_some(outputs)
+}
+
+/// One scene drawn on every output each frame, each at its own size: each output's luma, the
+/// frame's work over all of them, and with `SSAVER_DUMP_PPM=path.ppm` each output's last frame
+/// at `path-WxH.ppm`.
+fn run_headless_outputs(
+    mut animation: Animation,
+    frame_count: usize,
+    outputs: &[(i32, i32)],
+) -> Result<i32> {
+    let mut canvases: Vec<Vec<u8>> = outputs
+        .iter()
+        .map(|&(w, h)| vec![0u8; w as usize * h as usize * 4])
+        .collect();
+    let mut times = Vec::with_capacity(frame_count);
+    for _ in 0..frame_count.max(1) {
+        animation.advance()?;
+        let scene = animation
+            .scene_mut()
+            .context("the animation stopped being a scene")?;
+        let started = Instant::now();
+        for (canvas, &(w, h)) in canvases.iter_mut().zip(outputs) {
+            scene.render(canvas, w, h, 1)?;
+        }
+        times.push(started.elapsed());
+    }
+    let budget = Duration::from_secs_f32(skyfall::quality::BUDGET_MS / 1000.0);
+    let overruns = times.iter().filter(|t| **t > budget).count();
+    let (avg_ms, p99_ms) = render_times(&mut times);
+    println!(
+        "frames={frame_count} outputs={} avg_ms={avg_ms:.3} p99_ms={p99_ms:.3} overruns={overruns} effect={} backend=skyfall",
+        outputs.len(),
+        animation.effect_name(),
+    );
+    for (canvas, &(w, h)) in canvases.iter().zip(outputs) {
+        let luma = skyfall::palette::luma_stats(canvas);
+        println!(
+            "output={w}x{h} mean_luma={:.3}% peak_luma={:.3}% max_luma={:.3}%",
+            luma.mean * 100.0,
+            luma.peak * 100.0,
+            luma.max * 100.0,
+        );
+        if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
+            let path = Path::new(&path);
+            let stem = path.with_extension("");
+            let out = format!("{}-{w}x{h}.ppm", stem.display());
+            write_ppm(Path::new(&out), canvas, w, h)?;
+        }
+    }
+    if let Some(profile) = animation.scene_mut().and_then(|scene| scene.profile()) {
+        print!("{}", profile.report());
+    }
+    Ok(0)
+}
+
 fn run_headless_scene(
     mut animation: Animation,
     frame_count: usize,
