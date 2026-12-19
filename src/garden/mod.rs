@@ -78,6 +78,8 @@ pub struct Garden {
     cracks: cracks::Cracks,
     lights: lights::Lights,
     creatures: creatures::Creatures,
+    /// How wet the rain has left the glass, 0..=1: none until the first step.
+    wet: Option<f32>,
     /// The faerie fog, the light shafts through it and the bloom round what glows.
     fog: fog::Fog,
     shafts: shafts::Shafts,
@@ -268,6 +270,7 @@ impl Garden {
             lights: lights::Lights::new(seed),
             // `GARDEN_SHOWCASE=1`: every event within the first minute, for live showings.
             creatures: creatures::Creatures::new(seed, showcase),
+            wet: None,
             fog,
             shafts: shafts::Shafts::new(),
             bloom: bloom::Bloom::new(),
@@ -453,6 +456,32 @@ impl Garden {
             self.source = Source::Feed;
         }
         self.weather.step(dt);
+        // The glass wets within half a minute of rain and dries over minutes once it stops; a
+        // garden that starts in the rain starts wet.
+        let rain = self.weather.current.rain_mm_h.max(0.0);
+        let target = 1.0 - (-rain / 1.2).exp();
+        self.wet = Some(match self.wet {
+            None => target,
+            Some(wet) => {
+                let pace = if target > wet {
+                    1.0 / 20.0
+                } else {
+                    1.0 / 240.0
+                };
+                wet + (target - wet) * (dt as f32 * pace).min(1.0)
+            }
+        });
+    }
+
+    /// Sets the rain to `mm_h` millimetres an hour, now and from here on: for tests.
+    pub fn force_rain(&mut self, mm_h: f32) {
+        self.weather.current.rain_mm_h = mm_h;
+        self.weather.target.rain_mm_h = mm_h;
+    }
+
+    /// How wet the glass is, 0..=1.
+    pub fn wetness(&self) -> f32 {
+        self.wet.unwrap_or(0.0)
     }
 
     /// How long [`Garden::new`] took.
@@ -568,6 +597,7 @@ impl Garden {
         // The glass last of the half-resolution things: it shows what is behind it. A sap
         // cascade, if the creatures' events have one under way, climbs it.
         self.glass.cascade = self.creatures.cascade(self.time);
+        self.glass.wet = self.wetness();
         self.glass.prepare(&view, &light, &wind, self.time, half);
         self.glass.draw(&mut self.buffers, &self.pool);
         mark(Stage::LayerHigh, &mut sample);
@@ -579,6 +609,10 @@ impl Garden {
         // The creatures among them: their glowing cores now, for the bloom; their shapes once
         // the frame is doubled.
         let creatures_started = Instant::now();
+        self.creatures.shelter(
+            self.weather.current.rain_mm_h,
+            self.weather.current.wind_kmh,
+        );
         let gazing = self.gazing();
         self.creatures.update(
             self.time,
@@ -1003,6 +1037,39 @@ mod tests {
             ..Options::default()
         };
         Garden::new(&options)
+    }
+
+    #[test]
+    fn the_glass_wets_in_the_rain_soon_and_dries_slowly() {
+        let mut garden = headless_garden(1);
+        let rain = |garden: &mut Garden, mm: f32| {
+            garden.weather.current.rain_mm_h = mm;
+            garden.weather.target = garden.weather.current;
+        };
+        // Starting in the rain, it starts wet.
+        rain(&mut garden, 3.0);
+        garden.step(0.1);
+        let soaked = garden.wetness();
+        assert!(soaked > 0.85, "{soaked}");
+        // The rain stops: half a minute on it is still wet, twenty minutes on dry.
+        rain(&mut garden, 0.0);
+        for _ in 0..30 {
+            garden.step(1.0);
+        }
+        assert!(garden.wetness() > 0.75 * soaked, "{}", garden.wetness());
+        for _ in 0..1200 {
+            garden.step(1.0);
+        }
+        assert!(garden.wetness() < 0.05, "{}", garden.wetness());
+        // It rains again: wet within a minute, without a jump in any one frame.
+        rain(&mut garden, 3.0);
+        let mut last = garden.wetness();
+        for _ in 0..1800 {
+            garden.step(1.0 / 30.0);
+            assert!(garden.wetness() - last < 0.01);
+            last = garden.wetness();
+        }
+        assert!(last > 0.8 * soaked, "{last}");
     }
 
     /// The highest the eye looks over one gaze period from 22:00 on a moonless winter night,
