@@ -185,6 +185,32 @@ impl Quality {
         self.active.iter().filter(|&&a| a).count() as u8
     }
 
+    /// Each cut's state (kept, on trial, or off) and its saving as last measured, for a
+    /// report: `deck:off(0.21ms),caps:kept(1.40ms),kings:off(-)`.
+    pub fn describe(&self) -> String {
+        ALL.iter()
+            .rev()
+            .map(|&c| {
+                let state = if self.trial.is_some_and(|t| t.cut == c) {
+                    "trial"
+                } else if self.active[c as usize] {
+                    "kept"
+                } else {
+                    "off"
+                };
+                let saved =
+                    self.saving[c as usize].map_or_else(|| "-".to_owned(), |s| format!("{s:.2}ms"));
+                let name = match c {
+                    Cut::Deck => "deck",
+                    Cut::Caps => "caps",
+                    Cut::Kings => "kings",
+                };
+                format!("{name}:{state}({saved})")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// One frame's work, `work_ms`, ending at scene time `now`.
     pub fn observe(&mut self, now: f64, work_ms: f32) {
         if self.mode != Mode::Auto {

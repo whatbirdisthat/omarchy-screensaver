@@ -263,11 +263,13 @@ fn run_headless_scene(
     let overruns = times.iter().filter(|t| **t > budget).count();
     if let Some(scene) = animation.scene_mut() {
         println!(
-            "overruns={overruns} of {frame_count} (over {:.1} ms) quality={:?} level={} changes={}",
+            "overruns={overruns} of {frame_count} (over {:.1} ms) quality={:?} level={} changes={} refused={} cuts={}",
             skyfall::quality::BUDGET_MS,
             scene.quality.mode,
             scene.quality.level(),
             scene.quality.changes,
+            scene.quality.refused,
+            scene.quality.describe(),
         );
     }
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
