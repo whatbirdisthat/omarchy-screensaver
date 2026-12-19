@@ -14,7 +14,7 @@ pub const KING_SPEED: f32 = 24.0;
 /// water out to the cliffs.
 pub const KING_WIDTH: f32 = 70.0;
 /// Between a set's crests (m), and how much lower each is than the one before.
-const KING_GAP: f32 = 260.0;
+pub const KING_GAP: f32 = 260.0;
 const KING_SET_FALL: f32 = 0.75;
 /// A wave's run, along its way, from where its leading crest starts out at sea (m behind the
 /// ship) to where it ends (m past the ship, beyond the farthest shore); it fades in and out
@@ -30,8 +30,9 @@ const KING_HEIGHT: (f32, f32) = (2.5, 4.5);
 const KING_SPREAD: f32 = 0.3;
 /// A set has one crest, two or three: these shares.
 const KING_SETS: (f32, f32) = (0.45, 0.8);
-/// Past this many widths from a crest, a hump adds under a millionth of its height.
-const KING_REACH: f32 = 7.0;
+/// Past this many widths from a crest, a hump adds under a two-thousandth of its height
+/// (2 mm on the tallest).
+const KING_REACH: f32 = 4.5;
 
 /// One king wave, or a short set of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +45,15 @@ pub struct King {
     /// The leading crest's height out at sea (m), and how many crests the set has.
     pub height: f32,
     pub crests: u8,
+}
+
+/// sech²(u) and tanh(u), from one exponential: with e = exp(-2|u|), sech² = 4e / (1 + e)²
+/// and |tanh| = (1 - e) / (1 + e).
+#[inline(always)]
+fn sech2_tanh(u: f32) -> (f32, f32) {
+    let e = (-2.0 * u.abs()).exp();
+    let inv = 1.0 / (1.0 + e);
+    (4.0 * e * inv * inv, ((1.0 - e) * inv).copysign(u))
 }
 
 fn ease(t: f32) -> f32 {
@@ -99,19 +109,35 @@ impl King {
             if u.abs() >= KING_REACH {
                 continue;
             }
-            let sech = 1.0 / u.cosh();
+            let (sech2, tanh) = sech2_tanh(u);
             let a = self.crest_height(j);
-            h += a * sech * sech;
+            h += a * sech2;
             // d/ds sech²(u) = -2 sech² tanh / width.
-            dh += -2.0 * a * sech * sech * u.tanh() / KING_WIDTH;
+            dh += -2.0 * a * sech2 * tanh / KING_WIDTH;
         }
         let fade = self.fade(time);
         (h * fade, dh * fade * self.dir.0, dh * fade * self.dir.1)
     }
 
-    /// The sea's lift from the set at (x, z) at `time` (m).
+    /// The sea's lift from the set at (x, z) at `time` (m): as [`King::slope_at`]'s first,
+    /// without the slope.
     pub fn height_at(&self, x: f64, z: f64, time: f64) -> f32 {
-        self.slope_at(x, z, time).0
+        if !self.alive(time) {
+            return 0.0;
+        }
+        let s = self.ahead(x, z, time);
+        let behind_last = f32::from(self.crests.saturating_sub(1)) * KING_GAP;
+        if s > KING_REACH * KING_WIDTH || s < -behind_last - KING_REACH * KING_WIDTH {
+            return 0.0;
+        }
+        let mut h = 0.0f32;
+        for j in 0..self.crests {
+            let u = (s + f32::from(j) * KING_GAP) / KING_WIDTH;
+            if u.abs() < KING_REACH {
+                h += self.crest_height(j) * sech2_tanh(u).0;
+            }
+        }
+        h * self.fade(time)
     }
 
     /// Crest `j`'s height at `time` where it stands, faded: what breaks on a shore.
@@ -183,8 +209,6 @@ impl Kings {
     /// Sends a set from `from` (the bearing it comes from, radians) whose leading crest passes
     /// the ship `delay` seconds after `now`.
     pub fn send(&mut self, sea: &Sea, now: f64, from: f32, delay: f64) {
-        let pass_time = now + delay.max(0.0);
-        let highest: f32 = sea.weights.iter().sum::<f32>() * sea.height;
         let draw = self.rng.unit();
         let crests = if draw < KING_SETS.0 {
             1
@@ -193,6 +217,14 @@ impl Kings {
         } else {
             3
         };
+        self.send_set(sea, now, from, delay, crests);
+    }
+
+    /// Sends a set of `crests` from `from` whose leading crest passes the ship `delay` seconds
+    /// after `now` (before it, for a negative delay: the set is already on its way in).
+    pub fn send_set(&mut self, sea: &Sea, now: f64, from: f32, delay: f64, crests: u8) {
+        let pass_time = now + delay;
+        let highest: f32 = sea.weights.iter().sum::<f32>() * sea.height;
         let (s, c) = from.sin_cos();
         let king = King {
             pass: sea.ship_position(pass_time),

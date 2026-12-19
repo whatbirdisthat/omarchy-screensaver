@@ -29,6 +29,8 @@ pub const MAX_DRAW: usize = 6144;
 /// how bright it is against the foam at full height (`KING_LINE_FULL` m), and how far short
 /// of the shore it stops (m).
 const KING_LINE_POINTS: usize = 96;
+/// A king wave's break is drawn in a grey this share of the mood's luma cap at most.
+const KING_BREAK_CAP: f32 = 0.92;
 const KING_LINE_HALF: f32 = 2400.0;
 const KING_LINE: f32 = 0.55;
 const KING_LINE_FULL: f32 = 3.0;
@@ -1668,6 +1670,18 @@ impl Shower {
                 },
                 steam_warm: ember.map(|c| c * 0.8),
                 steam_cool: std::array::from_fn(|i| (water[i] + hex(mood.haze)[i]) * 0.5),
+                king: {
+                    // The foam's grey, held under the mood's cap: however many layers of a
+                    // king wave's break overlap, no pixel blends past it.
+                    let foam = water.map(|c| (c * 1.25).min(255.0));
+                    let y = 0.2126 * foam[0] + 0.7152 * foam[1] + 0.0722 * foam[2];
+                    let most = KING_BREAK_CAP * mood.luma_cap * 255.0;
+                    if y > most {
+                        foam.map(|c| c * most / y)
+                    } else {
+                        foam
+                    }
+                },
             },
             scale,
             place,

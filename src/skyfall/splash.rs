@@ -78,9 +78,30 @@ const BREAKER_DROPS: f32 = 120.0;
 const BREAKER_MOST: usize = 360;
 const BREAKER_SPREAD: f32 = 45.0;
 const BREAKER_MIST: usize = 1;
-/// A king wave's break: drops each, and the most its spray rises (m).
-const KING_DROPS: usize = 80;
-const KING_RISE: f32 = 120.0;
+/// A king wave's break, drawn to read from across the cove, a kilometre or more off: at most
+/// `MAX_KING_BREAKS` at once, each `KING_LIFE` seconds. Its drops (`KING_DROPS`, at least
+/// `KING_DROP_LEAST` m across: clumps of spray) rise up to `KING_RISE` m, as storm spray does
+/// at cliffs; a plume of `KING_PLUME` soft grey puffs climbs to its height over `KING_TOP`
+/// seconds; on a cliff a sheet of white water runs up the face for `KING_SHEET.0` s and falls
+/// back by `.1`, `KING_SHEET_HALF` m either side along the shore; and `KING_MIST` puffs of
+/// darker grey mist drift off downwind.
+const MAX_KING_BREAKS: usize = 16;
+const KING_LIFE: f32 = 11.0;
+const KING_DROPS: usize = 120;
+const KING_DROP_LEAST: f32 = 0.9;
+const KING_RISE: f32 = 190.0;
+const KING_PLUME: usize = 5;
+const KING_TOP: f32 = 3.2;
+const KING_PLUME_ALPHA: f32 = 0.3;
+const KING_SHEET: (f32, f32) = (1.4, 4.0);
+const KING_SHEET_HALF: f32 = 55.0;
+const KING_SHEET_ALPHA: f32 = 0.18;
+/// The white water runs up the face in this many broad tongues, overlapping.
+const KING_TONGUES: usize = 3;
+const KING_MIST: usize = 2;
+const KING_MIST_ALPHA: f32 = 0.14;
+/// The most a puff of the break spans on screen (half-resolution px at scale 1).
+const KING_PUFF_MOST: f32 = 64.0;
 const MIST_SIZE: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +133,20 @@ struct Puff {
     radius: f32,
     age: f32,
     life: f32,
+}
+
+/// A king wave's break on the shore: where, the way out to sea, the wave's height there, how
+/// much a cliff, how high its spray rises, how long since it broke, and the wind its mist
+/// drifts on.
+#[derive(Clone, Copy, Debug, Default)]
+struct KingBreak {
+    alive: bool,
+    at: Point,
+    seaward: [f32; 2],
+    cliff: f32,
+    rise: f32,
+    age: f32,
+    wind: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,6 +219,8 @@ pub struct Splashes {
     pub blocks_drawn: bool,
     /// The wind over the sea, m/s east, up and north: spray and steam drift on it.
     pub wind: [f32; 3],
+    /// King waves' breaks on the shore, under way.
+    kings: [KingBreak; MAX_KING_BREAKS],
 }
 
 /// The colours a splash draws in, as sRGB values.
@@ -194,6 +231,8 @@ pub struct Palette {
     pub block: [f32; 3],
     pub steam_warm: [f32; 3],
     pub steam_cool: [f32; 3],
+    /// A king wave's plume and white water: the foam's grey, held under the mood's cap.
+    pub king: [f32; 3],
 }
 
 fn sub(a: Point, b: Point) -> [f32; 3] {
@@ -236,6 +275,7 @@ impl Splashes {
             reached: 0,
             blocks_drawn: true,
             wind: TODAY.wind,
+            kings: [KingBreak::default(); MAX_KING_BREAKS],
         }
     }
 
@@ -351,16 +391,50 @@ impl Splashes {
     /// north), a beach a low run-up of foam and spray.
     pub fn breaker(&mut self, point: Point, seaward: [f32; 2], height: f32, cliff: f32) {
         let count = ((BREAKER_DROPS * height) as usize).min(BREAKER_MOST);
-        self.breaker_with(point, seaward, height, cliff, count, f32::INFINITY);
+        self.breaker_with(
+            point,
+            seaward,
+            height,
+            cliff,
+            count,
+            f32::INFINITY,
+            0.0,
+            true,
+        );
     }
 
     /// A king wave breaking on the shore: as [`Splashes::breaker`], with fewer drops a
     /// break (a whole coast breaks within seconds) and the spray's rise held to a cliff's
     /// worth.
     pub fn king_breaker(&mut self, point: Point, seaward: [f32; 2], height: f32, cliff: f32) {
-        self.breaker_with(point, seaward, height, cliff, KING_DROPS, KING_RISE);
+        self.breaker_with(
+            point,
+            seaward,
+            height,
+            cliff,
+            KING_DROPS,
+            KING_RISE,
+            KING_DROP_LEAST,
+            false,
+        );
+        let slot = self.kings.iter().position(|k| !k.alive).unwrap_or_else(|| {
+            // The oldest makes way.
+            (0..MAX_KING_BREAKS)
+                .max_by(|&a, &b| self.kings[a].age.total_cmp(&self.kings[b].age))
+                .unwrap_or(0)
+        });
+        self.kings[slot] = KingBreak {
+            alive: true,
+            at: point,
+            seaward,
+            cliff,
+            rise: (SPLASH_UP * height * (0.25 + 0.75 * cliff)).min(KING_RISE),
+            age: 0.0,
+            wind: self.wind,
+        };
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn breaker_with(
         &mut self,
         point: Point,
@@ -369,6 +443,8 @@ impl Splashes {
         cliff: f32,
         count: usize,
         rise_most: f32,
+        r_least: f32,
+        steam: bool,
     ) {
         let Self {
             rng, drops, cursor, ..
@@ -395,16 +471,143 @@ impl Splashes {
                         up * rng.range(0.5, 1.0),
                         seaward[1] * out + along[1] * rng.range(-2.0, 2.0),
                     ],
-                    r: radius(rng, DROP_SKEW, height.min(2.0)),
+                    r: radius(rng, DROP_SKEW, height.min(2.0)).max(r_least),
                     age: 0.0,
                 },
             );
         }
-        // Mist off a cliff, from half way up the spray.
-        if cliff >= 0.5 {
+        // Mist off a cliff, from half way up the spray (a king wave's break makes its own).
+        if steam && cliff >= 0.5 {
             for _ in 0..BREAKER_MIST {
                 let size = MIST_SIZE * height.min(2.0) / 2.0;
                 self.puff(point.offset([0.0, 0.5 * rise, 0.0]), size);
+            }
+        }
+    }
+
+    /// Draws one king wave's break: see [`KingBreak`].
+    fn draw_king(
+        &self,
+        k: &KingBreak,
+        colours: &Palette,
+        scale: f32,
+        place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
+        out: &mut Vec<Draw>,
+        push: &impl Fn(&mut Vec<Draw>, Draw),
+    ) {
+        let t = k.age;
+        let along = [k.seaward[1], -k.seaward[0]];
+        let ease = |u: f32| {
+            let u = u.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        // In over a fraction of a second, out over its last four.
+        let fade = (t / 0.4).min(1.0) * ((KING_LIFE - t) / 4.0).clamp(0.0, 1.0);
+        let grow = {
+            let u = (t / KING_TOP).min(1.0);
+            1.0 - (1.0 - u) * (1.0 - u)
+        };
+        // A soft grey disc of world radius `r` at `centre`, its size on screen held.
+        let disc = |out: &mut Vec<Draw>, centre: Point, r: f32, colour: [f32; 3], alpha: f32| {
+            let (Some(c), Some(top)) = (place(centre), place(centre.offset([0.0, r, 0.0]))) else {
+                return;
+            };
+            let radius = (c.1 - top.1).abs().min(KING_PUFF_MOST * scale);
+            if radius >= 1.0 && alpha > 0.002 {
+                push(
+                    out,
+                    Draw::Puff {
+                        x: c.0,
+                        y: c.1,
+                        radius,
+                        colour,
+                        alpha,
+                        depth: c.2,
+                    },
+                );
+            }
+        };
+        // The plume: puffs up its height, a little out to sea, swaying along the shore; it
+        // climbs to its top, then settles a quarter of the way back as it thins.
+        let settle = 1.0 - 0.25 * ((t - KING_TOP).max(0.0) / (KING_LIFE - KING_TOP));
+        let top = k.rise * grow * settle;
+        let plume = colours.king.map(|c| c * 0.85);
+        for j in 0..KING_PLUME {
+            let f = (j as f32 + 0.5) / KING_PLUME as f32;
+            let sway = 15.0 * (j as f32 * 2.3 + (k.at.x * 0.01) as f32).sin();
+            let out_to_sea = 10.0 + 20.0 * f;
+            let centre = k.at.offset([
+                k.seaward[0] * out_to_sea + along[0] * sway,
+                top * f,
+                k.seaward[1] * out_to_sea + along[1] * sway,
+            ]);
+            let r = (14.0 + 0.2 * k.rise * (1.0 - 0.3 * f)) * (0.5 + 0.5 * grow);
+            disc(
+                out,
+                centre,
+                r,
+                plume,
+                KING_PLUME_ALPHA * fade * (1.0 - 0.35 * f),
+            );
+        }
+        // White water up a cliff's face, and back down.
+        if k.cliff >= 0.5 {
+            let up = if t < KING_SHEET.0 {
+                t / KING_SHEET.0
+            } else {
+                1.0 - (t - KING_SHEET.0) / (KING_SHEET.1 - KING_SHEET.0)
+            };
+            let height = 0.45 * k.rise * ease(up);
+            if height > 1.0 {
+                let alpha = KING_SHEET_ALPHA * (up * 3.0).clamp(0.0, 1.0);
+                let at = |side: f32, y: f32| {
+                    place(k.at.offset([
+                        along[0] * side * KING_SHEET_HALF,
+                        y,
+                        along[1] * side * KING_SHEET_HALF,
+                    ]))
+                };
+                // Tongues of white water up the face, each its own height, tips pointed.
+                for i in 0..KING_TONGUES {
+                    // Each spans most of the stretch, centred along it, so they overlap.
+                    let centre = -0.6 + 1.2 * i as f32 / (KING_TONGUES - 1) as f32;
+                    let (x0, x1) = ((centre - 0.6).max(-1.0), (centre + 0.6).min(1.0));
+                    let jitter = |salt: f32| {
+                        let v = ((k.at.x * 0.37 + k.at.z * 0.11) as f32 + i as f32 * 1.7 + salt)
+                            .sin()
+                            * 43_758.5;
+                        v - v.floor()
+                    };
+                    let tip = (x0 + x1) * 0.5 + (jitter(0.5) - 0.5) * (x1 - x0);
+                    let reach = height * (0.4 + 0.6 * jitter(2.1));
+                    if let (Some(a), Some(b), Some(c)) = (at(x0, 0.5), at(x1, 0.5), at(tip, reach))
+                    {
+                        push(
+                            out,
+                            Draw::Tri {
+                                points: [(a.0, a.1), (b.0, b.1), (c.0, c.1)],
+                                colour: colours.king,
+                                alpha,
+                                depth: (a.2 + b.2 + c.2) / 3.0,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        // Mist: darker grey, off the plume's lower part, drifting downwind and spreading.
+        if t > 1.0 {
+            let m = t - 1.0;
+            let mist = colours.steam_cool.map(|c| c * 0.85);
+            for i in 0..KING_MIST {
+                let side = (i as f32 - 0.5) * 40.0;
+                let centre = k.at.offset([
+                    k.wind[0] * m + along[0] * side,
+                    0.3 * k.rise + 3.0 * m,
+                    k.wind[2] * m + along[1] * side,
+                ]);
+                let alpha = KING_MIST_ALPHA * (m / 1.5).min(1.0) * fade;
+                disc(out, centre, 30.0 + 9.0 * m, mist, alpha);
             }
         }
     }
@@ -441,6 +644,10 @@ impl Splashes {
             }
         }
         self.move_drops(dt, eye);
+        for k in self.kings.iter_mut().filter(|k| k.alive) {
+            k.age += dt;
+            k.alive = k.age < KING_LIFE;
+        }
         let wind = self.wind;
         for p in &mut self.puffs {
             if !p.alive {
@@ -832,6 +1039,10 @@ impl Splashes {
                 }
             }
         }
+        // King waves' breaks: a grey plume, white water up a cliff, mist drifting off.
+        for k in self.kings.iter().filter(|k| k.alive) {
+            self.draw_king(k, colours, scale, place, out, push);
+        }
         // Steam: soft puffs, warm at first, cooling to the mood's grey.
         for p in self.puffs.iter().filter(|p| p.alive) {
             let (Some(c), Some(top)) = (place(p.pos), place(p.pos.offset([0.0, p.radius, 0.0])))
@@ -1007,6 +1218,100 @@ impl Splashes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_king_waves_break_reads_from_across_the_cove_in_grey_and_then_is_gone() {
+        // An eye 30 m up looking north at a cliff 1200 m off: a 1080p pinhole.
+        let place = |p: Point| {
+            let (dx, dy, dz) = (p.x as f32, p.y - 30.0, p.z as f32);
+            (dz > 1.0).then(|| {
+                (
+                    960.0 + FOCAL_1080 * dx / dz,
+                    540.0 - FOCAL_1080 * dy / dz,
+                    dz,
+                )
+            })
+        };
+        let colours = Palette {
+            water: [40.0, 50.0, 60.0],
+            foam: [50.0, 62.0, 75.0],
+            block: [30.0, 34.0, 38.0],
+            steam_warm: [90.0, 40.0, 20.0],
+            steam_cool: [45.0, 48.0, 55.0],
+            king: [46.0, 57.0, 69.0],
+        };
+        let mut splashes = Splashes::new(3);
+        let shore = Point {
+            x: 0.0,
+            y: 0.0,
+            z: 1200.0,
+        };
+        splashes.king_breaker(shore, [0.0, -1.0], 5.0, 1.0);
+        let draw = |s: &Splashes| {
+            let mut out = Vec::new();
+            s.draw_list(
+                3.0,
+                &colours,
+                1.0,
+                &place,
+                &mut out,
+                &|o: &mut Vec<Draw>, d| o.push(d),
+            );
+            out
+        };
+        let eye = Point {
+            x: 0.0,
+            y: 30.0,
+            z: 0.0,
+        };
+        let dt = 1.0 / 30.0;
+        for i in 0..90 {
+            splashes.step(f64::from(i) * f64::from(dt), dt, eye);
+        }
+        // Three seconds in: the plume stands tall on screen, white water is up the face, and
+        // every piece is one of the break's greys, within its alpha.
+        let out = draw(&splashes);
+        let (mut top, mut bottom, mut tris) = (f32::MAX, 0.0f32, 0);
+        for d in &out {
+            match *d {
+                Draw::Puff {
+                    y,
+                    radius,
+                    colour,
+                    alpha,
+                    ..
+                } => {
+                    let mist = colours.steam_cool.map(|c| c * 0.85);
+                    let plume = colours.king.map(|c| c * 0.85);
+                    assert!(colour == plume || colour == mist, "{colour:?}");
+                    assert!(alpha <= KING_PLUME_ALPHA + 1e-6, "{alpha}");
+                    top = top.min(y - radius);
+                    bottom = bottom.max(y + radius);
+                }
+                Draw::Tri { colour, alpha, .. } => {
+                    assert_eq!(colour, colours.king);
+                    assert!(alpha <= KING_SHEET_ALPHA + 1e-6);
+                    tris += 1;
+                }
+                _ => {}
+            }
+        }
+        eprintln!(
+            "KINGBREAK plume spans {:.0} px, {tris} tongues",
+            bottom - top
+        );
+        assert!(bottom - top > 90.0, "{top} {bottom}");
+        assert!(tris > 0);
+        // Its time over, nothing of it is left to draw.
+        for i in 90..(90 + (KING_LIFE * 30.0) as i32) {
+            splashes.step(f64::from(i) * f64::from(dt), dt, eye);
+        }
+        assert!(
+            draw(&splashes)
+                .iter()
+                .all(|d| !matches!(d, Draw::Puff { .. } | Draw::Tri { .. }))
+        );
+    }
 
     /// One strike `distance` metres from an eye 30 m up, its meteor having come in along
     /// `down` towards the eye's side: how many drops reach the ship over 20 s.

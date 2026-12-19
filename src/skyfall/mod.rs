@@ -503,9 +503,10 @@ impl Scene {
         self.set_sea(sea);
         self.shower.scheduled = false;
         let now = self.time;
+        let (from, delay) = sea_reel_aim(&sea, now);
         self.shower
             .kings
-            .send(&sea, now, SEA_REEL_FROM.to_radians(), SEA_REEL_PASS);
+            .send_set(&sea, now, from, delay, SEA_REEL_CRESTS);
     }
 
     /// Plays the moon reel (`SKYFALL_SHOWCASE=moon`): the sky of [`heavens::MOON_REEL_TIME`],
@@ -1778,11 +1779,63 @@ fn sun_glint(mood: &Mood) -> f32 {
     }
 }
 
-/// The sea reel: the wind (degrees it blows towards, m/s), and its king wave's bearing (from,
-/// degrees) and when its leading crest passes the ship (s).
+/// The sea reel: the wind (degrees it blows towards, m/s); when its king wave should break
+/// on a cliff in view (s), the earliest its crest may pass the ship (s, before the reel's
+/// start: the hull is still riding it as the picture comes up), and the bearings it may come
+/// from (degrees, open sea) in steps.
 const SEA_REEL_WIND: (f32, f32) = (20.0, 9.0);
-const SEA_REEL_FROM: f32 = 200.0;
-const SEA_REEL_PASS: f64 = 3.0;
+const SEA_REEL_HIT: f64 = 20.0;
+/// The reel's set has three crests: the first breaks on the cliff at `SEA_REEL_HIT`, the last
+/// passes the ship no later than `SEA_REEL_LAST_PASS` s in, so its lift is in the reel too.
+const SEA_REEL_CRESTS: u8 = 2;
+const SEA_REEL_LAST_PASS: f64 = 3.0;
+const SEA_REEL_FROM: (f32, f32, f32) = (150.0, 280.0, 5.0);
+
+/// Where the sea reel's king wave comes from (radians) and how long after `now` its leading
+/// crest passes the ship (negative: before the reel starts). The set is timed so its last
+/// crest passes the ship `SEA_REEL_LAST_PASS` s in; of the open-sea bearings, the one whose
+/// crests first reach a cliff in view (within 30 degrees of the eye's rest) closest to
+/// `SEA_REEL_HIT` s in. The cove's shore is taken as the coast's plan, without its noise.
+fn sea_reel_aim(sea: &world::Sea, now: f64) -> (f32, f64) {
+    let speed = f64::from(king::KING_SPEED);
+    let gap = f64::from(king::KING_GAP);
+    let delay = SEA_REEL_LAST_PASS - f64::from(SEA_REEL_CRESTS - 1) * gap / speed;
+    let pass_time = now + delay;
+    let pass = sea.ship_position(pass_time);
+    let mut best: Option<(f64, f32)> = None;
+    let mut from = SEA_REEL_FROM.0;
+    while from <= SEA_REEL_FROM.1 {
+        let (s, c) = from.to_radians().sin_cos();
+        let (dx, dz) = (-f64::from(s), -f64::from(c));
+        let mut first = f64::INFINITY;
+        for step in 0..=95 {
+            let a = world::LAND_FROM + world::LAND_SPAN * f64::from(step) / 95.0;
+            let coast = world::coast(a);
+            if coast.cliff < 0.5 {
+                continue;
+            }
+            let (px, pz) = (a.sin() * coast.radius, a.cos() * coast.radius);
+            let along = (px - pass.0) * dx + (pz - pass.1) * dz;
+            for j in 0..SEA_REEL_CRESTS {
+                let t = pass_time + (along + f64::from(j) * gap) / speed;
+                if t <= now || t >= first {
+                    continue;
+                }
+                let (sx, sz) = sea.ship_position(t);
+                let bearing = world::azimuth(px - sx, pz - sz) as f32;
+                if camera::wrap_angle(bearing - world::rest_azimuth(t)).abs() < 30f32.to_radians() {
+                    first = t;
+                }
+            }
+        }
+        let miss = (first - now - SEA_REEL_HIT).abs();
+        if first.is_finite() && best.is_none_or(|(b, _)| miss < b) {
+            best = Some((miss, from));
+        }
+        from += SEA_REEL_FROM.2;
+    }
+    (best.map_or(200.0, |(_, f)| f).to_radians(), delay)
+}
 
 /// The glade fades in as the moon's centre climbs to this tangent of elevation (3 degrees).
 const GLADE_RISE: f32 = 0.0524;
@@ -4283,9 +4336,9 @@ mod tests {
                 "seed {seed}: {} breaks",
                 surf.king_breaks
             );
-            // Tall: well past a ring's splash-up, held to a cliff's worth.
+            // Tall: well past a ring's splash-up, storm spray at a cliff, held at 190 m.
             assert!(
-                (60.0..=160.0).contains(&highest_spray),
+                (100.0..=200.0).contains(&highest_spray),
                 "seed {seed}: spray {highest_spray}"
             );
             // Without it: no king breaks at all.
@@ -4415,6 +4468,54 @@ mod tests {
             assert!(
                 in_view.is_some_and(|t| t < 45.0),
                 "seed {seed}: {in_view:?}"
+            );
+        }
+    }
+
+    /// `cargo test --release --lib king_hit_timing_probe -- --ignored --nocapture`: for seed 4
+    /// at night, a king wave from 200 degrees passing the ship at each delay listed: how many of
+    /// its breaks fall in the first 5 s, and when the first and last do.
+    #[test]
+    #[ignore]
+    fn king_hit_timing_probe() {
+        for delay in [-75.0, -70.0, -65.0, -60.0, -55.0, -50.0, -45.0, -40.0] {
+            let mut scene = Scene::with_mood(4, &mood::NIGHT);
+            scene.shower.scheduled = false;
+            scene.shower.kings_scheduled = false;
+            let sea = scene.sea();
+            scene
+                .shower
+                .kings
+                .send_set(&sea, 0.0, 200f32.to_radians(), delay, 2);
+            let (mut first, mut last) = (None, 0.0);
+            for _ in 0..(5 * 30) {
+                let before = scene.shower.surf.king_breaks;
+                scene.step(1.0 / 30.0);
+                if scene.shower.surf.king_breaks > before {
+                    first.get_or_insert(scene.time);
+                    last = scene.time;
+                }
+            }
+            eprintln!(
+                "HITTIME delay {delay}: {} breaks in 5 s, first {first:?}, last {last:.1}",
+                scene.shower.surf.king_breaks
+            );
+        }
+    }
+
+    /// `cargo test --release --lib sea_reel_aim_probe -- --ignored --nocapture`: what the sea
+    /// reel's aim picks per seed.
+    #[test]
+    #[ignore]
+    fn sea_reel_aim_probe() {
+        for seed in 1..=4u64 {
+            let sea =
+                world::Sea::for_run(seed).with_wind(SEA_REEL_WIND.0.to_radians(), SEA_REEL_WIND.1);
+            let (from, delay) = sea_reel_aim(&sea, 0.0);
+            eprintln!(
+                "AIM seed {seed}: from {:.0} deg, crest passes the ship at {delay:.1} s; rest at the hit {:.0} deg",
+                from.to_degrees(),
+                world::rest_azimuth(SEA_REEL_HIT).to_degrees()
             );
         }
     }

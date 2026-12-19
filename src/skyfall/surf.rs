@@ -123,8 +123,9 @@ impl Surf {
             if !shore.found || self.held[slot] != shore.index {
                 continue;
             }
-            // King waves: each crest breaks on every other sample it reaches.
-            if then.is_finite() && slot % 2 == 0 {
+            // King waves: each crest breaks on every sample it reaches, so a crest coming in
+            // at an angle breaks along the shore.
+            if then.is_finite() {
                 for wave in kings.iter() {
                     for j in 0..wave.crests {
                         if !wave.reached(j, shore.point.x, shore.point.z, then, now) {
