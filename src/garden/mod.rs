@@ -11,6 +11,7 @@ pub mod flora;
 pub mod gaze;
 pub mod heavens;
 pub mod json;
+pub mod pool;
 pub mod rain;
 pub mod render;
 pub mod scene;
@@ -65,8 +66,8 @@ pub struct Garden {
     heavens: heavens::Heavens,
     /// The eye's slow looks up at the night sky.
     gaze: gaze::Gaze,
-    /// Threads for the land march, 1..=4.
-    threads: usize,
+    /// The threads that draw each frame, 1..=4 shares.
+    pool: pool::Pool,
     contours: Vec<[[f32; 3]; 2]>,
     buffers: Buffers,
     /// The instant the garden starts at, Unix seconds. Headless, or with `GARDEN_TIME`, the
@@ -236,11 +237,12 @@ impl Garden {
                 // A forced look starts at once, from the first frame.
                 gaze
             },
-            // Spawning the scoped threads allocates a bounded amount per frame; one thread
-            // allocates nothing.
-            threads: std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(render::MAX_THREADS),
+            // Made once: a frame on any number of threads spawns and allocates nothing.
+            pool: pool::Pool::new(
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(render::MAX_THREADS),
+            ),
             contours,
             buffers: Buffers::new(),
             start,
@@ -375,9 +377,9 @@ impl Garden {
     }
 
     /// Per-stage timings so far, when `SKYFALL_PROFILE` was set as the garden was made.
-    /// How many threads march the land; clamped to 1..=4.
+    /// How many threads draw each frame; clamped to 1..=4.
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = threads.clamp(1, render::MAX_THREADS);
+        self.pool = pool::Pool::new(threads.clamp(1, render::MAX_THREADS));
     }
 
     pub fn profile(&self) -> Option<&Profile> {
@@ -423,7 +425,7 @@ impl Garden {
             &light,
             &self.ground,
             Some(&self.skyline),
-            self.threads,
+            &self.pool,
         );
         mark(Stage::TerrainFills, &mut sample);
         self.clouds.set(self.weather.current.oktas, &light);
@@ -440,33 +442,29 @@ impl Garden {
             .then(|| self.clouds.work(&view, &light, self.time, half, sky_rows));
         // One set of threads draws the clouds, then the sky: the time until the clouds were
         // drawn is theirs, the rest the sky's.
-        let clouds_ms = render::sky(
-            &mut self.buffers,
-            &view,
-            &light,
-            clouds,
-            stars,
-            self.threads,
-        );
+        let clouds_ms = render::sky(&mut self.buffers, &view, &light, clouds, stars, &self.pool);
         mark(Stage::Gradient, &mut sample);
         sample[stage_index(Stage::Gradient)] -= clouds_ms;
         sample[stage_index(Stage::Clouds)] += clouds_ms;
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
         render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
+        mark(Stage::TerrainVertices, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
+        mark(Stage::LayerLow, &mut sample);
         flora::crowns(
             &mut self.buffers,
             &view,
             &light,
             &wind,
             &mut self.flora,
-            self.threads,
+            &self.pool,
         );
+        mark(Stage::LayerMid, &mut sample);
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
-        self.buffers.fb.upscale_into(canvas, width, height, 1);
+        render::upscale(&self.buffers.fb, canvas, width, height, &self.pool);
         mark(Stage::Compose, &mut sample);
         // The stars, the planets, the figures and the moon, where the sky shows.
         let clear = (1.0 - light.fog.powf(0.6)) * self.clouds.showing;
@@ -488,6 +486,7 @@ impl Garden {
             &light,
             &self.contours,
             (&self.wall, &self.flora.rocks, self.flora.segments()),
+            &self.pool,
         );
         mark(Stage::TerrainLines, &mut sample);
         rain::draw(
@@ -531,8 +530,10 @@ impl Garden {
 
 /// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
 /// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
-/// objects.draw the stones, compose+upscale the doubling into the canvas, terrain.lines the
-/// contours and outlines, objects.list the clock, clouds the clouds and stars.project the rain.
+/// terrain.vertices the stones and rocks, layer.low the trunks, ferns and tufts, layer.mid the
+/// crowns, objects.draw the plants' lines made ready, compose+upscale the doubling into the
+/// canvas, sun the night sky's points and the moon, terrain.lines the contours, outlines and
+/// fronds, stars the rain, objects.list the clock, and clouds the clouds.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
@@ -541,6 +542,9 @@ fn stage_index(stage: Stage) -> usize {
         Stage::Compose => 4,
         Stage::Sun => 10,
         Stage::Frame => 6,
+        Stage::LayerLow => 7,
+        Stage::LayerMid => 8,
+        Stage::TerrainVertices => 11,
         Stage::TerrainFills => 12,
         Stage::TerrainLines => 13,
         Stage::ObjectsStep => 14,
@@ -855,8 +859,14 @@ mod tests {
     fn stage_times_land_where_the_profile_reads_them() {
         for stage in [
             Stage::Gradient,
+            Stage::Stars,
+            Stage::Clouds,
             Stage::Compose,
+            Stage::Sun,
             Stage::Frame,
+            Stage::LayerLow,
+            Stage::LayerMid,
+            Stage::TerrainVertices,
             Stage::TerrainFills,
             Stage::TerrainLines,
             Stage::ObjectsStep,
