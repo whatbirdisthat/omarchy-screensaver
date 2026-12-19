@@ -16,6 +16,8 @@ use super::{
     flora::Segment,
     glass,
     heavens::{self, SkyGlow},
+    lights,
+    mycelium::{self, Mycelium},
     pool::Pool,
     scene::{Ground, Stone, Wall},
     sky::Light,
@@ -169,12 +171,18 @@ pub(super) const NEAR: f32 = 0.15;
 const FAR: f32 = 1200.0;
 /// Sky pixels whose clouds are sampled at a time.
 const CLOUD_CHUNK: usize = 128;
-/// The veins on the ground glow out to VEIN_REACH metres, fully within VEIN_FULL; their light
-/// and the moss pools', sRGB at full glow.
-const VEIN_REACH: f32 = 18.0;
-const VEIN_FULL: f32 = 6.0;
-const VEIN: [f32; 3] = [14.0, 52.0, 50.0];
+/// The pools of moss light on the ground, out to MOSS_REACH metres, sRGB at full glow; and the
+/// mycelium's threads.
+const MOSS_REACH: f32 = 30.0;
 const MOSS: [f32; 3] = [12.0, 34.0, 16.0];
+const THREAD: [f32; 3] = [34.0, 120.0, 110.0];
+/// The glass ruin: what shows through a block, its dim reflection of the light, the moss
+/// light on its tops and the glow in the cracks between blocks, sRGB at full glow.
+const RUIN_TINT: [f32; 3] = [0.34, 0.3, 0.4];
+const RUIN_REFLECT: f32 = 0.22;
+const RUIN_MOSS: [f32; 3] = [16.0, 52.0, 26.0];
+const RUIN_CRACK: [f32; 3] = [150.0, 90.0, 40.0];
+const RUIN_TOP: [f32; 3] = [50.0, 150.0, 80.0];
 /// The most threads the land march uses.
 pub const MAX_THREADS: usize = 4;
 /// The sky's wash, glow and all, eases off above SKY_KNEE luma towards SKY_CEILING: a large
@@ -185,8 +193,6 @@ pub(super) const SKY_CEILING: f32 = 0.345;
 pub(super) const DISC_CEILING: f32 = 0.37;
 /// No line, however lit, is brighter than this: under the sky's ceiling.
 const LINE_CEILING: f32 = 0.32;
-/// A stone's outline is this much lighter than the face beside it.
-const OUTLINE_LIFT: f32 = 1.18;
 
 /// `rgb` with its luma eased above SKY_KNEE so that it never reaches SKY_CEILING, and is
 /// unchanged below: smooth, so a gradient stays a gradient rather than a flat plateau.
@@ -812,14 +818,12 @@ impl March<'_> {
                     albedo[i]
                         * (light.ambient[i] * (0.75 + 0.25 * normal[1]) + light.direct[i] * lit)
                 });
-                // The mycelium veins and the pools of moss light, glowing with the dark; the
-                // veins fade out with distance before their detail would shimmer.
-                if b < 0.97 && z < VEIN_REACH {
-                    let (vein, moss) = ground.glow_at(wx, wz);
-                    let near = ((VEIN_REACH - z) / (VEIN_REACH - VEIN_FULL)).clamp(0.0, 1.0);
-                    let k = emit * (1.0 - b);
+                // The pools of moss light, glowing with the dark. (The mycelium is drawn as
+                // fine lines over the frame.)
+                if b < 0.97 && z < MOSS_REACH {
+                    let k = emit * (1.0 - b) * ground.glow_at(wx, wz);
                     for (i, c) in shade.iter_mut().enumerate() {
-                        *c += k * (VEIN[i] * vein * near + MOSS[i] * moss);
+                        *c += k * MOSS[i];
                     }
                 }
                 let colour = haze(shade, light, z);
@@ -1009,11 +1013,6 @@ pub(super) fn clip_near(corners: &[[f32; 3]; 4]) -> ([[f32; 3]; MAX_CORNERS], us
     (out, n)
 }
 
-/// The colour of a stone's face square on to `normal`.
-fn stone_colour(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
-    haze(stone_lit(stone, normal, light), light, distance)
-}
-
 /// A stone's face square on to `normal`, before the haze.
 fn stone_lit(stone: &Stone, normal: [f32; 3], light: &Light) -> [f32; 3] {
     let grey = [1.05f32, 1.02, 0.96];
@@ -1037,6 +1036,75 @@ fn face_normal(stone: &Stone, face: usize, eye: [f32; 3]) -> ([f32; 3], bool) {
 /// Whether any of a stone could be in front of the eye.
 fn ahead(view: &View, stone: &Stone) -> bool {
     view.camera(stone.centre)[2] > NEAR - stone.reach
+}
+
+/// What a block of the glass ruin gives of its own on a face square on to `normal`: a dim
+/// smoky reflection of the light, and moss light glowing on what faces the sky, at night.
+fn ruin_glow(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
+    let lit = stone_lit(stone, normal, light).map(|c| c * RUIN_REFLECT);
+    let emit = glass::emission(light.altitude);
+    let up = normal[1].max(0.0);
+    let moss = emit * stone.moss * up * up;
+    let own = std::array::from_fn(|i| lit[i] + RUIN_MOSS[i] * moss);
+    haze(own, light, distance)
+}
+
+/// Fills a convex face of smoky glass: what is behind shows through it, darkened and tinted,
+/// with the face's own light over it; depth tested and written like `fill`.
+fn fill_glass(
+    buffers: &mut Buffers,
+    (w, h): (usize, usize),
+    poly: &[(f32, f32, f32)],
+    own: [f32; 3],
+) {
+    let top = poly.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+    let bottom = poly.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+    let (y0, y1) = (
+        (top - 0.5).ceil().max(0.0) as usize,
+        ((bottom - 0.5).floor() + 1.0).clamp(0.0, h as f32) as usize,
+    );
+    for y in y0..y1 {
+        let cy = y as f32 + 0.5;
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
+        let (mut inv_left, mut inv_right) = (0.0, 0.0);
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            if (a.1 <= cy) == (b.1 <= cy) {
+                continue;
+            }
+            let t = (cy - a.1) / (b.1 - a.1);
+            let x = a.0 + (b.0 - a.0) * t;
+            let inv = a.2 + (b.2 - a.2) * t;
+            if x < left {
+                left = x;
+                inv_left = inv;
+            }
+            if x > right {
+                right = x;
+                inv_right = inv;
+            }
+        }
+        if left > right {
+            continue;
+        }
+        let (x0, x1) = (
+            (left - 0.5).ceil().max(0.0) as usize,
+            ((right - 0.5).floor() + 1.0).clamp(0.0, w as f32) as usize,
+        );
+        let span = (right - left).max(1e-6);
+        for x in x0..x1 {
+            let t = (x as f32 + 0.5 - left) / span;
+            let depth = 1.0 / (inv_left + (inv_right - inv_left) * t).max(1e-6);
+            let i = y * w + x;
+            if depth < buffers.depth[i] {
+                buffers.depth[i] = depth;
+                let p = buffers.fb.pixels[i];
+                let was = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
+                let c = std::array::from_fn(|k| was[k] * RUIN_TINT[k] + own[k]);
+                buffers.fb.pixels[i] = dither_pixel(c, bayer_threshold(x, y));
+            }
+        }
+    }
 }
 
 /// The wall's stones: each face the eye sees, filled at half resolution with its depth tested
@@ -1066,8 +1134,8 @@ pub fn stones(buffers: &mut Buffers, view: &View, light: &Light, stones: &[Stone
                 screen[k] = (sx, sy, 1.0 / clipped[k][2]);
             }
             let distance = clipped[..n].iter().map(|c| c[2]).fold(f32::MAX, f32::min);
-            let colour = stone_colour(stone, normal, light, distance);
-            fill(buffers, w, h, &screen[..n], colour);
+            let own = ruin_glow(stone, normal, light, distance);
+            fill_glass(buffers, (w, h), &screen[..n], own);
         }
     }
 }
@@ -1140,8 +1208,131 @@ pub fn lines(
     things: (&Wall, &[Segment]),
     pool: &Pool,
 ) {
-    // Bands of canvas rows, a share each: every share draws every line, clipped to its rows,
-    // so the pixels are the same however many share the work.
+    banded(canvas, (width, height), pool, &|band| {
+        lines_in(band, buffers, view, light, things);
+    });
+}
+
+/// The mycelium's threads, fine full-resolution lines on the ground glowing with the dark,
+/// a faint pulse travelling out along each, fading out with distance before they alias.
+#[allow(clippy::too_many_arguments)]
+pub fn mycelium(
+    canvas: &mut [u8],
+    size: (usize, usize),
+    buffers: &Buffers,
+    view: &View,
+    light: &Light,
+    net: &Mycelium,
+    time: f64,
+    pool: &Pool,
+) {
+    // The threads glow only as the dark comes on: none by day.
+    let emit = lights::share(light.altitude);
+    if emit < 0.02 {
+        return;
+    }
+    let time = time.rem_euclid(10_000.0) as f32;
+    banded(canvas, size, pool, &|band| {
+        let (hw, depth) = (buffers.fb.width, &buffers.depth);
+        let visible = |x: usize, y: usize, d: f32| {
+            let i = (y / 2) * hw + x / 2;
+            d <= depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
+        };
+        let colour = |c: [f32; 3], s: f32, phase: f32| {
+            let near =
+                ((mycelium::REACH - c[2]) / (mycelium::REACH - mycelium::FULL)).clamp(0.0, 1.0);
+            let k = emit * Mycelium::pulse(s, phase, time) * near;
+            THREAD.map(|v| v * k)
+        };
+        for thread in &net.threads {
+            let Some((mut a, mut b)) = Mycelium::near(view, thread) else {
+                continue;
+            };
+            let (mut sa, mut sb) = (thread.s[0], thread.s[1]);
+            if a[2] < NEAR || b[2] < NEAR {
+                let t = (NEAR - a[2]) / (b[2] - a[2]);
+                let cut: [f32; 3] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+                let s = sa + (sb - sa) * t;
+                if a[2] < NEAR {
+                    (a, sa) = (cut, s);
+                } else {
+                    (b, sb) = (cut, s);
+                }
+            }
+            let end = |c: [f32; 3], s: f32| {
+                let (x, y) = view.screen(c);
+                End {
+                    x: x * 2.0,
+                    y: y * 2.0,
+                    depth: c[2],
+                    colour: colour(c, s, thread.phase),
+                }
+            };
+            glow_line(band, end(a, sa), end(b, sb), &visible);
+        }
+    });
+}
+
+/// An anti-aliased line that adds its light to what it crosses, under the line ceiling: a
+/// glowing thread never darkens the ground it lies on, by day or by night.
+fn glow_line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32) -> bool) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+    let steep = dy.abs() > dx.abs();
+    let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
+    if a.y.max(b.y) < top - 2.0 || a.y.min(b.y) > bottom + 1.0 {
+        return;
+    }
+    let width = band.width;
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let (x, y) = (a.x + dx * t, a.y + dy * t);
+        let depth = a.depth + (b.depth - a.depth) * t;
+        let colour: [f32; 3] =
+            std::array::from_fn(|i| a.colour[i] + (b.colour[i] - a.colour[i]) * t);
+        // The two pixels across the line, by how near each is; the ends at half strength so
+        // joined pieces do not double up.
+        let end = if k == 0 || k == steps { 0.5 } else { 1.0 };
+        let m = if steep { x - 0.5 } else { y - 0.5 };
+        let (minor, frac) = (m.floor(), m - m.floor());
+        for (offset, weight) in [(0.0, 1.0 - frac), (1.0, frac)] {
+            let (px, py) = if steep {
+                (minor + offset, y.floor())
+            } else {
+                (x.floor(), minor + offset)
+            };
+            if px < 0.0 || px >= width as f32 || py < top || py >= bottom {
+                continue;
+            }
+            let (px, py) = (px as usize, py as usize);
+            if !visible(px, py, depth) {
+                continue;
+            }
+            let i = ((py - band.first_row) * width + px) * 4;
+            let p = &mut band.pixels[i..i + 4];
+            let was = [f32::from(p[2]), f32::from(p[1]), f32::from(p[0])];
+            let w = weight * end;
+            let sum: [f32; 3] = std::array::from_fn(|c| was[c] + colour[c] * w);
+            let out = if luma(sum) > LINE_CEILING {
+                cap_luma(sum, LINE_CEILING.max(luma(was)))
+            } else {
+                sum
+            };
+            p[2] = out[0].round().clamp(0.0, 255.0) as u8;
+            p[1] = out[1].round().clamp(0.0, 255.0) as u8;
+            p[0] = out[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Runs `draw` over bands of canvas rows, a share each: every share draws every line, clipped
+/// to its rows, so the pixels are the same however many share the work.
+fn banded(
+    canvas: &mut [u8],
+    (width, height): (usize, usize),
+    pool: &Pool,
+    draw: &(dyn Fn(&mut Band) + Sync),
+) {
     let shares = pool.shares().clamp(1, MAX_THREADS);
     let rows = height.div_ceil(shares);
     let mut bands = canvas[..width * height * 4]
@@ -1156,7 +1347,7 @@ pub fn lines(
     let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
     pool.run(&|k| {
         if let Some(mut band) = take(&bands, k) {
-            lines_in(&mut band, buffers, view, light, things);
+            draw(&mut band);
         }
     });
 }
@@ -1219,7 +1410,7 @@ fn lines_in(
     // feet, never across their facets: a little lighter than the face beside the line, and
     // mossy green-grey along the top, so they read as weathered stone and not as crates.
     const R: usize = Stone::RING;
-    let rim_moss = [0.58f32, 0.7, 0.52];
+    let emit = glass::emission(light.altitude);
     for stone in &wall.stones {
         if !ahead(view, stone) {
             continue;
@@ -1231,13 +1422,13 @@ fn lines_in(
         }
         let c = &stone.corners;
         let mut edge = |a: usize, b: usize, face: usize, rim: bool| {
-            let mut colour = stone_lit(stone, normals[face], light);
-            if rim {
-                let moss = stone_lit(stone, [0.0, 1.0, 0.0], light);
-                let tint = std::array::from_fn(|i| moss[i] * rim_moss[i] / 0.7);
-                colour = mix(colour, tint, 0.5);
-            }
-            let at = fade(colour.map(|x| x * OUTLINE_LIFT), 140.0);
+            // The glass's own edge catching the light, and the glow in its cracks: amber at
+            // the sides, moss green along the top.
+            let lit = stone_lit(stone, normals[face], light).map(|x| x * RUIN_REFLECT * 1.6);
+            let glow = if rim { RUIN_TOP } else { RUIN_CRACK };
+            let k = emit * (0.45 + 0.35 * stone.moss);
+            let colour: [f32; 3] = std::array::from_fn(|i| lit[i] + glow[i] * k);
+            let at = fade(colour, 140.0);
             draw(band, view.camera(c[a]), view.camera(c[b]), &at);
         };
         for k in 0..R {
@@ -1605,7 +1796,62 @@ mod tests {
     }
 
     #[test]
-    fn stone_outlines_are_only_a_little_lighter_than_the_stones() {
+    fn the_threads_glow_at_night_never_darken_and_rest_by_day() {
+        use super::super::{camera::Drift, scene::Ground, sky::light};
+        let ground = Ground::new(5);
+        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
+        let net = Mycelium::new(5, &ground);
+        let (mut lit, mut darker, mut by_day, mut top) = (0, 0, 0, 0.0f32);
+        for k in 0..4 {
+            let pose = drift.pose(f64::from(k) * 41.0, |x, z| ground.land(x, z));
+            for altitude in [-25.0f32, 40.0] {
+                let light = light(altitude, 30.0);
+                let mut buffers = Buffers::new();
+                buffers.fit(1280, 720);
+                buffers.fb.pixels.fill(0xff10_1418);
+                buffers.depth.fill(f32::INFINITY);
+                let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+                let mut canvas = vec![0u8; 1280 * 720 * 4];
+                buffers.fb.upscale_into(&mut canvas, 1280, 720, 1);
+                let before = canvas.clone();
+                let time = f64::from(k) * 3.0;
+                mycelium(
+                    &mut canvas,
+                    (1280, 720),
+                    &buffers,
+                    &view,
+                    &light,
+                    &net,
+                    time,
+                    &Pool::new(1),
+                );
+                for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
+                    if after == under {
+                        continue;
+                    }
+                    if altitude > 0.0 {
+                        by_day += 1;
+                    } else if (0..3).any(|c| after[c] < under[c]) {
+                        darker += 1;
+                    } else {
+                        lit += 1;
+                        top = top.max(luma([
+                            f32::from(after[2]),
+                            f32::from(after[1]),
+                            f32::from(after[0]),
+                        ]));
+                    }
+                }
+            }
+        }
+        assert!(lit > 2000, "{lit} pixels lit by the threads");
+        assert_eq!(darker, 0, "threads darkened {darker} pixels");
+        assert_eq!(by_day, 0, "threads drawn by day");
+        assert!(top <= LINE_CEILING + 0.01, "{top}");
+    }
+
+    #[test]
+    fn the_ruin_is_smoky_glass_with_cracks_that_glow_at_night() {
         use super::super::{
             camera::Drift,
             scene::{Ground, Wall},
@@ -1617,47 +1863,69 @@ mod tests {
         let ground = Ground::new(3);
         let drift = Drift::along(3, f64::from(ground.contour_bearing()));
         let wall = Wall::new(3, &ground, &drift);
-        // Each outline pixel against the stone face it is drawn over.
-        let mut ratios = Vec::new();
-        for (k, altitude) in [(0, 40.0f32), (1, 7.0), (2, 40.0), (3, 7.0), (4, 25.0)] {
-            let light = light(altitude, 30.0 + 70.0 * k as f32);
+        let (mut through, mut covered) = (0, 0);
+        let mut ratios = [Vec::new(), Vec::new()];
+        for k in 0..4 {
             let pose = drift.pose(f64::from(k) * 37.0, |x, z| ground.land(x, z));
-            let mut buffers = Buffers::new();
-            buffers.fit(640, 360);
-            let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-            // The stones alone, on black.
-            stones(&mut buffers, &view, &light, &wall.stones);
-            let mut canvas = vec![0u8; 640 * 360 * 4];
-            buffers.fb.upscale_into(&mut canvas, 640, 360, 1);
-            let before = canvas.clone();
-            lines(
-                &mut canvas,
-                (640, 360),
-                &buffers,
-                &view,
-                &light,
-                (&wall, &[]),
-                &Pool::new(1),
-            );
-            for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
-                let face = luma(under);
-                if after != under && face > 0.03 {
-                    ratios.push(luma(after) / face);
+            for (n, altitude) in [(0, -25.0f32), (1, 40.0)] {
+                let light = light(altitude, 30.0 + 70.0 * k as f32);
+                let blocks = |behind: u32| {
+                    let mut buffers = Buffers::new();
+                    buffers.fit(640, 360);
+                    buffers.fb.pixels.fill(behind);
+                    buffers.depth.fill(f32::INFINITY);
+                    let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+                    stones(&mut buffers, &view, &light, &wall.stones);
+                    (buffers, view)
+                };
+                // What is behind shows through the glass, darkened.
+                let (warm, _) = blocks(0xff70_3020);
+                let (cool, _) = blocks(0xff20_3070);
+                for i in 0..warm.depth.len() {
+                    if warm.depth[i].is_finite() {
+                        covered += 1;
+                        let (a, b) = (warm.fb.pixels[i], cool.fb.pixels[i]);
+                        through += usize::from((a >> 16 & 0xff) > (b >> 16 & 0xff) + 4);
+                    }
+                }
+                // The cracks against the faces they are drawn over, the night dark behind.
+                let (dark, view) = blocks(0xff08_0a10);
+                let mut canvas = vec![0u8; 640 * 360 * 4];
+                dark.fb.upscale_into(&mut canvas, 640, 360, 1);
+                let before = canvas.clone();
+                lines(
+                    &mut canvas,
+                    (640, 360),
+                    &dark,
+                    &view,
+                    &light,
+                    (&wall, &[]),
+                    &Pool::new(1),
+                );
+                for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
+                    let face = luma(under);
+                    if after != under && face > 0.01 {
+                        ratios[n].push(luma(after) / face);
+                    }
                 }
             }
         }
+        assert!(covered > 800, "{covered} glass pixels");
         assert!(
-            ratios.len() > 500,
-            "{} outline pixels on stones",
-            ratios.len()
+            through * 10 > covered * 9,
+            "{through} of {covered} show through"
         );
-        ratios.sort_by(f32::total_cmp);
-        let median = ratios[ratios.len() / 2];
-        // A little above the face, not a bright edge round a crate: 1.36 here, where W3's
-        // fixed outline colour, under the same line cap, gave 1.63.
+        let median = |v: &mut Vec<f32>| {
+            assert!(v.len() > 300, "{} crack pixels", v.len());
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let (night, day) = (median(&mut ratios[0]), median(&mut ratios[1]));
+        // At night the cracks glow well above the dark glass; by day, lit as it is, less so.
+        assert!(night > 2.0, "cracks {night} times the glass at night");
         assert!(
-            (1.0..1.5).contains(&median),
-            "outlines {median} times the stone under them"
+            day < night * 0.8,
+            "cracks {day} by day against {night} at night"
         );
     }
 
