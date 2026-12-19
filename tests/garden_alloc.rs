@@ -97,6 +97,16 @@ fn steady_garden_frames_allocate_nothing() {
     let (out, begun) = garden.creatures();
     assert!(out >= 20, "only {out} creatures out");
     assert_eq!(begun, 4, "{begun} events begun");
+    // Rain on the glass: the beads, the wet rims, the creatures in shelter.
+    garden.force_rain(3.0);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 120),
+        0,
+        "by night, in the rain"
+    );
+    // Positive control: the glass those frames drew was wet.
+    assert!(garden.wetness() > 0.5, "wetness {}", garden.wetness());
+    garden.force_rain(0.0);
     // 2027-01-22 23:30 AEDT: a full moon up, its halo and its light on the land.
     garden.pin_time(1800621000.0);
     assert_eq!(

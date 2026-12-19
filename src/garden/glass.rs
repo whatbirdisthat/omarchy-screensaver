@@ -141,6 +141,34 @@ struct Shading {
     /// A sap cascade climbing the plants: how far up its front is, metres along the sap's
     /// path, and how strong, 0 when none.
     cascade: [f32; 2],
+    /// How wet the glass is with rain, 0..=1, and the drops' clock, seconds.
+    wet: f32,
+    drip: f32,
+}
+
+/// The light a raindrop on the glass gives back at full strength: a pale, cool white.
+const BEAD: [f32; 3] = [150.0, 170.0, 190.0];
+/// The drops' clock wraps after this long, seconds.
+const DRIP_PERIOD: f64 = 3600.0;
+/// Each plant wakes up to this many degrees of the sun's height before or after the rest.
+const WAKE_SPREAD: f32 = 5.0;
+/// At night each plant's glow swells and settles by this share, over this many seconds.
+const SWELL: f32 = 0.08;
+const SWELL_PERIOD: f64 = 240.0;
+
+/// A plant's own offset to the sun's height it wakes at, degrees, from its `phase`.
+fn wake_offset(phase: f32) -> f32 {
+    ((phase * 7.31).fract() - 0.5) * 2.0 * WAKE_SPREAD
+}
+
+/// A plant of `phase`'s own share of the glass's glow with the sun at `altitude` degrees, at
+/// `time` seconds: it wakes at dusk, and sleeps at dawn, at its own height of the sun, and at
+/// night swells and settles slowly, out of step with the rest. 1 by day.
+fn plant_glow(phase: f32, altitude: f32, time: f32) -> f32 {
+    let wake = emission(altitude + wake_offset(phase)) / emission(altitude);
+    let night = ((-4.0 - altitude) / 8.0).clamp(0.0, 1.0);
+    let swell = 1.0 + SWELL * night * (TAU * time / SWELL_PERIOD as f32 + phase).sin();
+    wake * swell
 }
 
 /// How strongly the glass glows with the sun at `altitude` degrees: DAY_EMIT by day, rising
@@ -157,6 +185,8 @@ pub struct Glass {
     /// A sap cascade for the frames to come: its front, metres up the sap's path, and its
     /// strength; strength 0 for none. Set by the creatures' events.
     pub cascade: [f32; 2],
+    /// How wet the rain has left the glass, 0 (dry) to 1: set by the garden from the weather.
+    pub wet: f32,
     tubes: Vec<Tube>,
     nodes: Vec<Node>,
     /// This frame's nodes on the screen: column, row, depth, pixels per metre; and whether
@@ -1090,6 +1120,7 @@ impl Glass {
         });
         Self {
             cascade: [0.0; 2],
+            wet: 0.0,
             placed: vec![([0.0; 4], false); nodes.len()],
             plants,
             tubes,
@@ -1106,6 +1137,8 @@ impl Glass {
                 flow: 0.0,
                 pulses,
                 cascade: [0.0; 2],
+                wet: 0.0,
+                drip: 0.0,
             },
         }
     }
@@ -1175,7 +1208,11 @@ impl Glass {
             flow: (time * PULSE_SPEED).rem_euclid(1.0) as f32,
             pulses: self.shading.pulses,
             cascade: self.cascade,
+            wet: self.wet.clamp(0.0, 1.0),
+            drip: time.rem_euclid(DRIP_PERIOD) as f32,
         };
+        let altitude = light.altitude;
+        let tw = time.rem_euclid(SWELL_PERIOD * 64.0) as f32;
         let (w, h) = (columns as f32, rows as f32);
         for plant in &self.plants {
             let (dx, dz) = (plant.x - view.eye[0], plant.z - view.eye[2]);
@@ -1200,6 +1237,9 @@ impl Glass {
             };
             let [sx, sz] = wind.sway(plant.x, plant.z, reach, hz, plant.phase);
             let haze = (1.0 - (-distance / light.haze).exp()) * light.haze_most;
+            // Each plant wakes at dusk, and sleeps at dawn, at its own height of the sun; at
+            // night each swells and settles slowly, out of step with the rest.
+            let own = (1.0 - haze) * plant_glow(plant.phase, altitude, tw);
             for tube in &self.tubes[plant.tubes.0 as usize..plant.tubes.1 as usize] {
                 let range = tube.first as usize..(tube.first + tube.count) as usize;
                 for k in range.clone() {
@@ -1255,7 +1295,7 @@ impl Glass {
                         bounds,
                         look: tube.look,
                         phase: plant.phase / TAU,
-                        own: 1.0 - haze,
+                        own,
                     });
                 }
             }
@@ -1420,7 +1460,7 @@ impl Frame<'_> {
         ];
         // Its own light: the rim, the body, the sap pulsing up, the heart, the glint.
         let fresnel = (1.0 - t).powi(m.rim_power);
-        let rim = fresnel * (0.6 * sh.ambient + m.rim * sh.emit);
+        let rim = fresnel * (0.6 * sh.ambient + m.rim * sh.emit) * (1.0 + 0.35 * sh.wet);
         let s = seg.s[0] + (seg.s[1] - seg.s[0]) * along;
         let f = (s * PULSE_PER_METRE - sh.flow + seg.phase).rem_euclid(1.0);
         let pulse = sh.pulses[((f * PULSES as f32) as usize).min(PULSES - 1)];
@@ -1429,6 +1469,18 @@ impl Frame<'_> {
         let core = t2 * t2 * t2 * t2;
         let mut sap = core * (0.15 + 0.85 * pulse) * sh.emit * m.sap;
         let mut body = (0.15 + 0.35 * t) * sh.emit * m.body;
+        // Rain beads on wet glass and catches its own glow and the sky's light.
+        let mut bead = 0.0;
+        if sh.wet > 0.0 {
+            let side = if qx * seg.ab[1] - qy * seg.ab[0] >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along).max(0.005);
+            bead = materials::droplets(s / radius, side * u, seg.phase, sh.drip, sh.wet)
+                * (1.0 * sh.emit + 0.5 * sh.ambient + 1.5 * sh.glint);
+        }
         if sh.cascade[1] > 0.0 {
             // The cascade's bright front, half a metre deep, lighting the sap and the glass.
             let d = (s - sh.cascade[0]) * 2.0;
@@ -1464,6 +1516,7 @@ impl Frame<'_> {
                     + look.body[k] * body
                     + look.sap[k] * sap
                     + look.heart[k] * heart
+                    + BEAD[k] * bead
                     + glint);
         }
         let c = cap_luma(c, sh.cap);
@@ -1642,6 +1695,16 @@ mod tests {
 
     /// `seg` drawn alone at night over a frame of `behind`, with a sap `cascade`.
     fn draw_alone_with(seg: Seg, behind: u32, cascade: [f32; 2]) -> Vec<u32> {
+        draw_alone_wet(seg, behind, cascade, (0.0, 0.0))
+    }
+
+    /// The same, the glass `wet` at the drops' clock `drip`.
+    fn draw_alone_wet(
+        seg: Seg,
+        behind: u32,
+        cascade: [f32; 2],
+        (wet, drip): (f32, f32),
+    ) -> Vec<u32> {
         let shading = Shading {
             emit: 1.0,
             ambient: 0.1,
@@ -1651,6 +1714,8 @@ mod tests {
             flow: 0.0,
             pulses: [0.5; PULSES],
             cascade,
+            wet,
+            drip,
         };
         let (w, h) = (80, 40);
         let back = vec![behind; w * h];
@@ -1697,6 +1762,86 @@ mod tests {
         );
         let most = lit.iter().map(|&p| luma(unpack(p))).fold(0.0, f32::max);
         assert!(most <= 0.33 * 255.0 + 1.5, "{most}");
+    }
+
+    #[test]
+    fn each_plant_wakes_at_its_own_height_of_the_sun_and_swells_slowly_at_night() {
+        let phases: Vec<f32> = (0..40).map(|k| k as f32 * 0.157).collect();
+        let spread = |altitude: f32, time: f32| {
+            let glows: Vec<f32> = phases
+                .iter()
+                .map(|&p| plant_glow(p, altitude, time))
+                .collect();
+            let lo = glows.iter().copied().fold(f32::MAX, f32::min);
+            let hi = glows.iter().copied().fold(0.0, f32::max);
+            (lo, hi)
+        };
+        // By day all glow alike.
+        let (lo, hi) = spread(40.0, 100.0);
+        assert!(
+            (lo - 1.0).abs() < 1e-6 && (hi - 1.0).abs() < 1e-6,
+            "{lo}..{hi}"
+        );
+        // At dusk some are well awake while others still sleep.
+        let (lo, hi) = spread(2.0, 100.0);
+        assert!(hi > 1.3 * lo, "at dusk {lo}..{hi}");
+        // At night all are awake, each a little over or under: never by more than SWELL.
+        let (lo, hi) = spread(-30.0, 100.0);
+        assert!(
+            lo >= 1.0 - SWELL - 1e-4 && hi <= 1.0 + SWELL + 1e-4 && hi - lo > SWELL,
+            "{lo}..{hi}"
+        );
+        // And slowly: hardly a step from one frame to the next.
+        let most = (0..9000)
+            .map(|f| {
+                let (a, b) = (f as f32 / 30.0, (f + 1) as f32 / 30.0);
+                (plant_glow(1.0, -30.0, b) - plant_glow(1.0, -30.0, a)).abs()
+            })
+            .fold(0.0, f32::max);
+        assert!(most < 0.003, "{most} in a frame");
+    }
+
+    #[test]
+    fn rain_beads_on_the_glass_and_the_beads_slide_down() {
+        let seg = || Seg {
+            own: 0.4,
+            ..lone_segment(Material::Glass, 8.0)
+        };
+        let behind = 0xff08_0a10;
+        let dry = draw_alone(seg(), behind);
+        // Dry, the drops' clock changes nothing.
+        assert!(draw_alone_wet(seg(), behind, [0.0; 2], (0.0, 7.0)) == dry);
+        let beads = |wet: f32, drip: f32| {
+            let px = draw_alone_wet(seg(), behind, [0.0; 2], (wet, drip));
+            let lit: Vec<usize> = (0..px.len())
+                .filter(|&i| luma(unpack(px[i])) > luma(unpack(dry[i])) + 0.02)
+                .collect();
+            let most = px.iter().map(|&p| luma(unpack(p))).fold(0.0, f32::max);
+            (lit, most)
+        };
+        let glass = dry.iter().filter(|&&p| p != behind).count();
+        let (soaked, most) = beads(1.0, 5.0);
+        assert!(
+            soaked.len() * 8 > glass,
+            "{} beads of {glass}",
+            soaked.len()
+        );
+        assert!(most <= 0.33 + 1.5 / 255.0, "{most}");
+        let (damp, _) = beads(0.3, 5.0);
+        assert!(
+            damp.len() * 2 < soaked.len(),
+            "damp {} soaked {}",
+            damp.len(),
+            soaked.len()
+        );
+        // Two seconds on, the beads have moved.
+        let (later, _) = beads(1.0, 7.0);
+        let kept = later.iter().filter(|i| soaked.contains(i)).count();
+        assert!(
+            kept * 10 < later.len() * 7,
+            "{kept} of {} in place",
+            later.len()
+        );
     }
 
     #[test]
@@ -1810,6 +1955,8 @@ mod tests {
             flow: 0.0,
             pulses: [0.5; PULSES],
             cascade: [0.0; 2],
+            wet: 0.0,
+            drip: 0.0,
         };
         let (w, h) = (80, 40);
         let behind = vec![0xff10_1420u32; w * h];
@@ -1954,6 +2101,34 @@ mod tests {
     }
 
     /// The mean luma of the pixels the glass drew.
+    #[test]
+    fn a_whole_plant_beads_in_the_rain_and_wakes_at_its_own_dusk() {
+        // Wet, a near tree's glass shows beads the dry one has not.
+        let (dry, drawn) = one_plant(Kind::Tree, -25.0, 2.5);
+        let (wet, _) = one_plant_with(Kind::Tree, -25.0, 2.5, |glass| glass.wet = 1.0);
+        assert!(drawn > 200, "{drawn} pixels");
+        let beads = dry
+            .fb
+            .pixels
+            .iter()
+            .zip(&wet.fb.pixels)
+            .filter(|(a, b)| luma(unpack(**b)) > luma(unpack(**a)) + 0.02)
+            .count();
+        assert!(beads > 20, "{beads} beads");
+        // At dusk, the same plant waking early glows well over one waking late.
+        let woken = |phase: f32| {
+            let (buffers, _) = one_plant_with(Kind::Tree, 2.0, 2.5, |glass| {
+                for plant in &mut glass.plants {
+                    plant.phase = phase;
+                }
+            });
+            glass_mean(&buffers)
+        };
+        // Offsets of -5 and +4.5 degrees.
+        let (early, late) = (woken(0.0), woken(0.95 / 7.31));
+        assert!(early > 1.1 * late, "early {early} late {late}");
+    }
+
     fn glass_mean(buffers: &Buffers) -> f32 {
         let (sum, n) = buffers
             .fb
