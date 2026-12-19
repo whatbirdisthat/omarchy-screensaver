@@ -1,4 +1,9 @@
-use std::{collections::HashMap, env, fs, path::PathBuf, process::Command};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context, Result, anyhow};
 use fontdue::{Font, FontSettings, Metrics};
@@ -6,6 +11,7 @@ use fontdue::{Font, FontSettings, Metrics};
 use crate::vt::Cell;
 
 const FONT_PX: f32 = 24.0; // Qt's 18 pt terminal font at the standard 96 DPI.
+const DEFAULT_FONT: &str = "JetBrainsMono Nerd Font";
 
 struct Glyph {
     metrics: Metrics,
@@ -30,15 +36,15 @@ pub struct Rasterizer {
 
 impl Rasterizer {
     pub fn load() -> Result<Self> {
-        let path = resolve_monospace_font()?;
+        let (path, index) = resolve_monospace_font(configured_font().as_deref())?;
         let data = fs::read(&path)
             .with_context(|| format!("cannot read monospace font {}", path.display()))?;
         let font = Font::from_bytes(
             data,
             FontSettings {
+                collection_index: index,
                 scale: FONT_PX,
                 load_substitutions: false,
-                ..FontSettings::default()
             },
         )
         .map_err(|error| anyhow!("cannot parse monospace font {}: {error}", path.display()))?;
@@ -234,16 +240,35 @@ impl Rasterizer {
         }
     }
 }
-fn resolve_monospace_font() -> Result<PathBuf> {
-    let mut candidates = vec![PathBuf::from(
-        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    )];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"));
-        candidates.push(home.join(".fonts/JetBrainsMonoNerdFont-Regular.ttf"));
+/// `screensaver.font` in ~/.config/omarchy/shell.json: a font family or an absolute path. A
+/// missing or malformed file, or a missing or empty key, means the default font.
+fn configured_font() -> Option<String> {
+    let home = env::var_os("HOME")?;
+    let text = fs::read_to_string(PathBuf::from(home).join(".config/omarchy/shell.json")).ok()?;
+    font_setting_from_shell_json(&text)
+}
+
+fn font_setting_from_shell_json(text: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .pointer("/screensaver/font")?
+        .as_str()
+        .map(str::trim)
+        .filter(|font| !font.is_empty())
+        .map(str::to_owned)
+}
+
+/// The configured font, else JetBrains Mono Nerd Font, else the closest monospace font
+/// `fc-match` finds, with the face index to load from it.
+fn resolve_monospace_font(setting: Option<&str>) -> Result<(PathBuf, u32)> {
+    if let Some(setting) = setting {
+        if let Some(font) = configured_font_file(setting) {
+            return Ok(font);
+        }
+        eprintln!("screensaver.font {setting:?} not found; using the default font");
     }
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Ok(path);
+    if let Some(font) = font_family_file(DEFAULT_FONT) {
+        return Ok(font);
     }
     let output = Command::new("fc-match")
         .args([
@@ -263,7 +288,69 @@ fn resolve_monospace_font() -> Result<PathBuf> {
     if !output.status.success() || !path.is_file() {
         return Err(anyhow!("fc-match did not return a readable monospace font"));
     }
-    Ok(path)
+    Ok((path, 0))
+}
+
+fn configured_font_file(setting: &str) -> Option<(PathBuf, u32)> {
+    let path = Path::new(setting);
+    if path.is_absolute() {
+        return path.is_file().then(|| (path.to_path_buf(), 0));
+    }
+    font_family_file(setting)
+}
+
+/// The regular face of exactly this family. Names go to `fc-list`, not `fc-match`: fc-match
+/// always answers, and `omarchy font set` binds the user's monospace font strongly enough that
+/// it answers with that font whatever family is asked for. The face is picked by weight, slant
+/// and width rather than `style=Regular`, which Nerd Fonts also give their Thin to ExtraBold
+/// faces, and which DejaVu calls Book.
+fn font_family_file(family: &str) -> Option<(PathBuf, u32)> {
+    let output = Command::new("fc-list")
+        .args([
+            "-f",
+            "%{file}\t%{index}\n",
+            &format!(
+                "{}:weight=regular:slant=roman:width=normal",
+                escape_fc_name(family)
+            ),
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    first_font_file(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// A family name inside a fontconfig pattern, where `-`, `:` and `,` separate fields.
+fn escape_fc_name(family: &str) -> String {
+    let mut escaped = String::with_capacity(family.len());
+    for ch in family.chars() {
+        if matches!(ch, '\\' | '-' | ':' | ',') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// The first readable font in fc-list's `file<TAB>index` lines, in sorted order so the choice
+/// doesn't depend on fontconfig's cache order.
+fn first_font_file(listing: &str) -> Option<(PathBuf, u32)> {
+    let mut fonts: Vec<(PathBuf, u32)> = listing
+        .lines()
+        .filter_map(|line| {
+            let (file, index) = line.split_once('\t')?;
+            // fontconfig keeps a variable font's named instance in the high 16 bits.
+            Some((
+                PathBuf::from(file),
+                index.trim().parse::<u32>().ok()? & 0xFFFF,
+            ))
+        })
+        .filter(|(file, _)| file.is_file())
+        .collect();
+    fonts.sort();
+    fonts.into_iter().next()
 }
 
 fn validate_target(
@@ -510,6 +597,67 @@ mod tests {
                 "pixel {index} of a 1x2 block column is not foreground"
             );
         }
+    }
+
+    #[test]
+    fn reads_the_font_from_shell_json() {
+        let setting = |text| font_setting_from_shell_json(text);
+        assert_eq!(
+            setting(r#"{"idle": {"screensaver": 150}, "screensaver": {"font": "Iosevka"}}"#)
+                .as_deref(),
+            Some("Iosevka")
+        );
+        assert_eq!(
+            setting(r#"{"screensaver": {"font": " /usr/share/fonts/a.ttf "}}"#).as_deref(),
+            Some("/usr/share/fonts/a.ttf")
+        );
+    }
+
+    #[test]
+    fn no_font_without_a_usable_setting() {
+        for text in [
+            r#"{"idle": {"screensaver": 150}}"#,
+            r#"{"screensaver": {"effects": ["print"]}}"#,
+            r#"{"screensaver": {"font": ""}}"#,
+            r#"{"screensaver": {"font": "   "}}"#,
+            r#"{"screensaver": {"font": 12}}"#,
+            r#"{"screensaver": {"font": null}}"#,
+            r#"{"screensaver": "Iosevka"}"#,
+            "{not json",
+        ] {
+            assert_eq!(font_setting_from_shell_json(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_configured_path_is_used_as_is() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let setting = path.to_str().unwrap();
+        assert_eq!(configured_font_file(setting), Some((path.clone(), 0)));
+        assert_eq!(resolve_monospace_font(Some(setting)).unwrap(), (path, 0));
+    }
+
+    #[test]
+    fn a_missing_configured_path_is_not_used() {
+        assert_eq!(configured_font_file("/no/such/font.ttf"), None);
+    }
+
+    #[test]
+    fn picks_the_first_readable_font_fc_list_names() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let listing = format!(
+            "{readme}\t0\n/a/missing/font.ttf\t0\nnot a listing\n{cargo}\t262144\n",
+            readme = dir.join("README.md").display(),
+            cargo = dir.join("Cargo.toml").display(),
+        );
+        assert_eq!(first_font_file(&listing), Some((dir.join("Cargo.toml"), 0)));
+        assert_eq!(first_font_file(""), None);
+    }
+
+    #[test]
+    fn escapes_fontconfig_separators_in_family_names() {
+        assert_eq!(escape_fc_name("Noto Sans Mono"), "Noto Sans Mono");
+        assert_eq!(escape_fc_name(r"a-b:c,d\e"), r"a\-b\:c\,d\\e");
     }
 
     #[test]

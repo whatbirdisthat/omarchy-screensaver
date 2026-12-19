@@ -29,7 +29,7 @@ omarchy-launch-screensaver [force] [options]
 
 ## Build and test
 
-Building needs Rust, `pkg-config` and libxkbcommon. Running it needs a compositor with `wlr-layer-shell`, such as Hyprland, and a monospace font: JetBrains Mono Nerd Font, or the closest monospace font `fc-match` finds.
+Building needs Rust, `pkg-config` and libxkbcommon. Running it needs a compositor with `wlr-layer-shell`, such as Hyprland, and a monospace font: the one `screensaver.font` in `~/.config/omarchy/shell.json` names, as a family or an absolute path (`{"screensaver": {"font": "Iosevka"}}`), else JetBrains Mono Nerd Font, else the closest monospace font `fc-match` finds.
 
 ```bash
 make                                  # build/rust/release/omarchy-launch-screensaver
