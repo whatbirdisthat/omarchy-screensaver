@@ -328,6 +328,18 @@ impl Fog {
         blend_row(row, (a, b, wy), &dither, self.cap);
     }
 
+    /// How much of what lies at half-resolution pixel `(x, y)` shows through the fog: 1 where
+    /// there is none. For what is drawn over the frame after the fog is laid on.
+    #[inline]
+    pub fn keep(&self, x: usize, y: usize) -> f32 {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return 1.0;
+        }
+        let i = (y / DIV).min(h - 1) * w + (x / DIV).min(w - 1);
+        1.0 - self.fixed[i][3].clamp(0, 65_536) as f32 / 65_536.0
+    }
+
     /// The fog laid over the whole half-resolution buffer, as the frame's upscale lays it row
     /// by row: for tests.
     #[cfg(test)]
@@ -848,5 +860,22 @@ mod tests {
             let red = ((p >> 16) & 0xff) as f32;
             assert!((red - want).abs() <= 1.5, "{x}: {red} against {want}");
         }
+    }
+
+    #[test]
+    fn what_shows_through_the_fog_is_what_its_veil_leaves() {
+        let ground = Ground::new(5);
+        let mut fog = Fog::new(5, &ground, std::iter::empty());
+        assert_eq!(fog.keep(3, 3), 1.0);
+        let (w, h) = (20, 10);
+        fog.fit(w, h);
+        // A half veil over one quarter-resolution cell: the half-resolution pixels in it.
+        fog.fixed[3 * w + 5] = [0, 0, 0, 32_768];
+        assert_eq!(fog.keep(5 * DIV, 3 * DIV), 0.5);
+        assert_eq!(fog.keep(5 * DIV + DIV - 1, 3 * DIV + DIV - 1), 0.5);
+        assert_eq!(fog.keep(6 * DIV, 3 * DIV), 1.0);
+        assert_eq!(fog.keep(5 * DIV, 2 * DIV), 1.0);
+        // Off the edge, the nearest cell.
+        assert_eq!(fog.keep(10_000, 10_000), 1.0);
     }
 }

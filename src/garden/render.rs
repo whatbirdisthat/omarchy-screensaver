@@ -6,7 +6,10 @@
 
 use std::{
     f32::consts::TAU,
-    sync::{Barrier, Mutex, RwLock},
+    sync::{
+        Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Instant,
 };
 
@@ -395,7 +398,7 @@ pub(super) fn haze(colour: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
 
 /// The sky over the whole half-resolution buffer: a dithered gradient from the horizon's colour
 /// to the zenith's, the sun's glow on its side, its disc when it is up, and the clouds over
-/// them. One set of threads draws the clouds' rows and then, once all are drawn, the sky's.
+/// them. The threads draw the clouds' rows and then, once all are drawn, the sky's.
 /// Gives the milliseconds until the clouds were drawn.
 pub fn sky(
     buffers: &mut Buffers,
@@ -479,13 +482,7 @@ pub fn sky(
             milky: g.milky.iter().any(|&c| c > 0.0),
         }),
     };
-    // The barrier waits for every share, so there is a band for each.
-    let bands = pool.shares();
-    assert!(
-        bands <= MAX_BANDS,
-        "{bands} shares, at most {MAX_BANDS} bands"
-    );
-    if bands == 1 {
+    if pool.shares() == 1 {
         let rows = clouds.map(|c| {
             c.clouds
                 .render_rows(c.quarter, c.width, 0, c.height, &c.frame);
@@ -511,10 +508,13 @@ pub fn sky(
         *cost = (w as f32 - closed) + 8.0;
     }
     let sky_cost = &sky_cost[..h];
+    // More bands than shares, dealt to them as they come free, so a band that proves heavy,
+    // or a share started late, holds up no other.
+    let bands = MAX_BANDS;
     let starts = costed_starts(h, bands, |y| sky_cost[y]);
-    // Each band draws its share of the cloud rows, cut by their cost, into its own band of
-    // the quarter buffer; once every band is done, each blends its share of the sky's rows,
-    // reading any cloud band.
+    // The shares draw the cloud rows a band at a time, cut by their cost, each into its own
+    // band of the quarter buffer; once every band is done, they blend the sky's rows a band at
+    // a time, reading any cloud band.
     let (field, frame, quarter, qw, qh): (_, _, &mut [[f32; 4]], _, _) = match clouds {
         Some(clouds::Work {
             clouds,
@@ -534,21 +534,20 @@ pub fn sky(
     let cloud_bands = split_bands(quarter, qw, &cloud_starts).map(RwLock::new);
     let pixel_bands = split_bands(&mut fb.pixels[..w * h], w, &starts);
     let depth_bands = split_bands(&mut depth[..w * h], w, &starts);
-    let barrier = Barrier::new(bands);
-    let drawn = std::sync::atomic::AtomicU64::new(0);
-    let (pass, cloud_bands, cloud_starts, barrier) = (&pass, &cloud_bands, &cloud_starts, &barrier);
-    let drawn_ref = &drawn;
-    let work = move |b: usize, pixels: &mut [u32], depths: &mut [f32]| {
-        if let (Some(field), Some(frame)) = (field, frame) {
+    let (pass, cloud_bands, cloud_starts) = (&pass, &cloud_bands, &cloud_starts);
+    if let (Some(field), Some(frame)) = (field, frame) {
+        pool.deal(bands, &|_, b| {
             let mut band = cloud_bands[b].write().expect("cloud band lock");
             field.render_rows(&mut band, qw, cloud_starts[b], qh, frame);
-        }
-        barrier.wait();
-        if b == 0 {
-            drawn_ref.store(
-                started.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        });
+    }
+    let drawn = ms(started);
+    let mut slices = pixel_bands.into_iter().zip(depth_bands);
+    let slices: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(slices.next()));
+    pool.deal(bands, &|_, b| {
+        let (pixels, depths) = take(&slices, b).unwrap_or_default();
+        if pixels.is_empty() {
+            return;
         }
         let guards: [_; MAX_BANDS] =
             std::array::from_fn(|k| cloud_bands[k].read().expect("cloud band lock"));
@@ -559,15 +558,8 @@ pub fn sky(
             height: qh,
         };
         pass.band(pixels, depths, starts[b], showing.map(|s| (&rows, s)));
-    };
-    let mut slices = pixel_bands.into_iter().zip(depth_bands);
-    let slices: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(slices.next()));
-    // Every share takes a band, and meets the others at the barrier.
-    pool.run(&|b| {
-        let (pixels, depths) = take(&slices, b).unwrap_or_default();
-        work(b, pixels, depths);
     });
-    drawn.into_inner() as f32 / 1.0e6
+    drawn
 }
 
 fn ms(since: Instant) -> f32 {
@@ -857,10 +849,15 @@ pub fn land(
     land_threaded(buffers, view, light, ground, skyline, &Pool::new(1))
 }
 
+/// The land's columns, and rows, a chunk at the least, and the most chunks of either.
+const LAND_COLUMNS: usize = 24;
+const LAND_ROWS: usize = 16;
+const MOST_LAND: usize = 64;
+
 /// The land, marched out from the eye along each half-resolution column, nearest first. With
-/// more than one share in the pool, each marches a run of columns into a column-major scratch
-/// and the frame's row bands are then filled from it, a band a share: the same pixels either
-/// way. Allocates nothing.
+/// more than one share in the pool, the shares march runs of columns into a column-major
+/// scratch, then fill the frame's rows from it, taking runs and chunks of rows as they come
+/// free: the same pixels either way. Allocates nothing.
 pub fn land_threaded(
     buffers: &mut Buffers,
     view: &View,
@@ -902,44 +899,46 @@ pub fn land_threaded(
         }
         return samples;
     }
-    // Columns: a contiguous run of them a share.
-    let per = w.div_ceil(threads);
-    let mut counts = [0u32; MAX_THREADS];
+    // Columns: runs of a few dozen dealt to the shares as they come free, so a heavy stretch
+    // of the land, or a share started late, holds up no other.
+    let per = LAND_COLUMNS.max(w.div_ceil(MOST_LAND));
+    let counts: [AtomicU32; MAX_THREADS] = std::array::from_fn(|_| AtomicU32::new(0));
     {
         let mut runs = buffers
             .columns
             .chunks_mut(per * h)
             .zip(buffers.column_depth.chunks_mut(per * h))
-            .zip(buffers.open.chunks_mut(per))
-            .zip(counts.iter_mut());
-        let runs: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(runs.next()));
+            .zip(buffers.open.chunks_mut(per));
+        let runs: [_; MOST_LAND] = std::array::from_fn(|_| Mutex::new(runs.next()));
         let march = &march;
-        pool.run(&|k| {
-            let Some((((pixels, depth), open), count)) = take(&runs, k) else {
+        pool.deal(w.div_ceil(per), &|share, c| {
+            let Some(((pixels, depth), open)) = take(&runs, c) else {
                 return;
             };
+            let mut count = 0;
             for (i, open) in open.iter_mut().enumerate() {
                 let column = i * h;
-                let (o, steps) = march.column(k * per + i, |y, pixel, z| {
+                let (o, steps) = march.column(c * per + i, |y, pixel, z| {
                     pixels[column + y] = pixel;
                     depth[column + y] = z;
                 });
                 *open = o;
-                *count += steps;
+                count += steps;
             }
+            counts[share].fetch_add(count, Ordering::Relaxed);
         });
     }
-    // Rows: a band a share, copied from the columns in tiles that stay in the cache. Rows
-    // above a column's open row are the sky's, and left alone.
-    let band = h.div_ceil(threads);
+    // Rows: chunks of them dealt likewise, copied from the columns in tiles that stay in the
+    // cache. Rows above a column's open row are the sky's, and left alone.
+    let band = LAND_ROWS.max(h.div_ceil(MOST_LAND));
     let (columns, column_depth, open) = (&buffers.columns, &buffers.column_depth, &buffers.open);
     let mut bands = buffers
         .fb
         .pixels
         .chunks_mut(band * w)
         .zip(buffers.depth.chunks_mut(band * w));
-    let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
-    pool.run(&|k| {
+    let bands: [_; MOST_LAND] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.deal(h.div_ceil(band), &|_, k| {
         let Some((pixels, depth)) = take(&bands, k) else {
             return;
         };
@@ -957,7 +956,7 @@ pub fn land_threaded(
             }
         }
     });
-    counts.iter().sum()
+    counts.iter().map(|c| c.load(Ordering::Relaxed)).sum()
 }
 
 /// The half-resolution frame doubled into `canvas`, `width` x `height` ARGB8888 pixels, a
@@ -987,7 +986,8 @@ const MOST_FINISH: usize = 192;
 /// row, its rows, and its share of the two quarter-resolution buffers.
 pub type Finish<'a, A, B> = dyn Fn(usize, &mut [u32], (&mut [A], &mut [B])) + Sync + 'a;
 
-/// As [`upscale`], but in chunks of whole half-resolution rows dealt round-robin, each first
+/// As [`upscale`], but in chunks of whole half-resolution rows dealt as the shares come free,
+/// each first
 /// finished by `finish` (the fog laid on, the glow gathered) while it is at hand, then
 /// doubled. `quarter` are two buffers of quarter-resolution rows `quarter_width` wide, handed
 /// out alongside: a chunk of half-resolution rows gets the quarter-resolution rows they fall
@@ -1018,17 +1018,14 @@ pub fn upscale_finishing<A: Send, B: Send>(
                 .map(|(p, c)| (p, c, a.next(), b.next())),
         )
     });
-    let shares = pool.shares().clamp(1, MAX_THREADS);
-    pool.run(&|k| {
-        for c in (k..MOST_FINISH).step_by(shares) {
-            if let Some((pixels, canvas, a, b)) = take(&slots, c) {
-                finish(
-                    c * rows,
-                    pixels,
-                    (a.unwrap_or_default(), b.unwrap_or_default()),
-                );
-                upscale_rows(pixels, fw, canvas, width, 0);
-            }
+    pool.deal(fh.div_ceil(rows).min(MOST_FINISH), &|_, c| {
+        if let Some((pixels, canvas, a, b)) = take(&slots, c) {
+            finish(
+                c * rows,
+                pixels,
+                (a.unwrap_or_default(), b.unwrap_or_default()),
+            );
+            upscale_rows(pixels, fw, canvas, width, 0);
         }
     });
 }
@@ -1265,76 +1262,20 @@ pub fn lines(
     });
 }
 
-/// An anti-aliased line that adds its light to what it crosses, under the line ceiling: a
-/// glowing thread never darkens the ground it lies on, by day or by night.
-pub(super) fn glow_line(
-    band: &mut Band,
-    a: End,
-    b: End,
-    visible: &impl Fn(usize, usize, f32) -> bool,
-) {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
-    let steep = dy.abs() > dx.abs();
-    let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
-    if a.y.max(b.y) < top - 2.0 || a.y.min(b.y) > bottom + 1.0 {
-        return;
-    }
-    let width = band.width;
-    for k in 0..=steps {
-        let t = k as f32 / steps as f32;
-        let (x, y) = (a.x + dx * t, a.y + dy * t);
-        let depth = a.depth + (b.depth - a.depth) * t;
-        let colour: [f32; 3] =
-            std::array::from_fn(|i| a.colour[i] + (b.colour[i] - a.colour[i]) * t);
-        // The two pixels across the line, by how near each is; the ends at half strength so
-        // joined pieces do not double up.
-        let end = if k == 0 || k == steps { 0.5 } else { 1.0 };
-        let m = if steep { x - 0.5 } else { y - 0.5 };
-        let (minor, frac) = (m.floor(), m - m.floor());
-        for (offset, weight) in [(0.0, 1.0 - frac), (1.0, frac)] {
-            let (px, py) = if steep {
-                (minor + offset, y.floor())
-            } else {
-                (x.floor(), minor + offset)
-            };
-            if px < 0.0 || px >= width as f32 || py < top || py >= bottom {
-                continue;
-            }
-            let (px, py) = (px as usize, py as usize);
-            if !visible(px, py, depth) {
-                continue;
-            }
-            let i = ((py - band.first_row) * width + px) * 4;
-            let p = &mut band.pixels[i..i + 4];
-            let was = [f32::from(p[2]), f32::from(p[1]), f32::from(p[0])];
-            let w = weight * end;
-            let sum: [f32; 3] = std::array::from_fn(|c| was[c] + colour[c] * w);
-            let out = if luma(sum) > LINE_CEILING {
-                cap_luma(sum, LINE_CEILING.max(luma(was)))
-            } else {
-                sum
-            };
-            p[2] = out[0].round().clamp(0.0, 255.0) as u8;
-            p[1] = out[1].round().clamp(0.0, 255.0) as u8;
-            p[0] = out[2].round().clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
 /// The most canvas chunks [`dealt`] hands out.
 const MOST_DEALT: usize = 96;
 
-/// As [`banded`], but in chunks of a few dozen canvas rows dealt round-robin to the shares, so
-/// that lines crowded low in the frame (on the ground, near the eye) are shared out evenly.
+/// As [`banded`], but in chunks of a few dozen canvas rows dealt to the shares as they come
+/// free, so that lines crowded low in the frame (on the ground, near the eye) are shared out
+/// evenly.
 pub(super) fn dealt(
     canvas: &mut [u8],
     (width, height): (usize, usize),
     pool: &Pool,
     draw: &(dyn Fn(&mut Band) + Sync),
 ) {
-    let shares = pool.shares().clamp(1, MAX_THREADS);
-    let rows = 24.max(height.div_ceil(MOST_DEALT));
+    // Tall enough that a line crossing a chunk's edge is not walked twice over much of it.
+    let rows = 48.max(height.div_ceil(MOST_DEALT));
     let mut bands = canvas[..width * height * 4]
         .chunks_mut(rows * width * 4)
         .enumerate()
@@ -1345,11 +1286,9 @@ pub(super) fn dealt(
             first_row: k * rows,
         });
     let bands: [_; MOST_DEALT] = std::array::from_fn(|_| Mutex::new(bands.next()));
-    pool.run(&|k| {
-        for c in (k..MOST_DEALT).step_by(shares) {
-            if let Some(mut band) = take(&bands, c) {
-                draw(&mut band);
-            }
+    pool.deal(height.div_ceil(rows).min(MOST_DEALT), &|_, c| {
+        if let Some(mut band) = take(&bands, c) {
+            draw(&mut band);
         }
     });
 }

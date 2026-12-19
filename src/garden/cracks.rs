@@ -1,90 +1,66 @@
-//! The mycelium's cracks drawn with depth: each a narrow fissure in the dark earth, tapering
-//! along its length and with distance. The wall facing the key light (the moon at night, the
-//! low sun at dusk, or, on a moonless night, the crack's own glow, which lights the far wall)
-//! is lit along its lip; the wall opposite falls into shadow, a thin dark band; and the teal
-//! light comes from deep inside, brightest at the bottom, with the network's pulse travelling
-//! through it.
+//! The cracked earth drawn: every crack a few crisp full-resolution lines, nothing smeared.
+//! A dark line is the crack's shadowed wall, as wide as the crack, so a run is widest in its
+//! middle and a hairline at its ends; beside it, on the side facing the key light (the moon at
+//! night, the low sun), a one-pixel line is the lit lip of the far wall; and down the middle
+//! a one-pixel teal line is the glow deep inside, with the network's pulse travelling through
+//! it. On a moonless night the glow is most of what shows; by day the dark lines and lit lips.
 //!
-//! The walls, the shadow and the inner glow are half-resolution fills, threaded over row
-//! chunks; the lit lips are full-resolution anti-aliased lines. Far cracks, too fine for a
-//! fill, are drawn as a glowing hairline. Nothing allocates per frame: the list of cracks in
-//! view is kept between frames, as long as the network.
-
-use std::sync::Mutex;
+//! The cracks are drawn over the doubled frame, behind whatever stands nearer, thinner and
+//! fainter with distance until they are gone into the dark ground before they would crowd
+//! into a blur, and veiled as the fog veils the ground under them. Nothing allocates per
+//! frame: the list of pieces in view is kept between frames.
 
 use super::{
+    fog::Fog,
     lights,
     mycelium::{self, Mycelium, Thread},
     pool::Pool,
-    render::{self, Buffers, LINE_CEILING, MAX_THREADS, NEAR, View, take},
+    render::{self, Buffers, LINE_CEILING, NEAR, View},
     sky::Light,
 };
-use crate::skyfall::{
-    palette::{bayer_threshold, cap_luma, dither_pixel},
-    vector::End,
-};
+use crate::skyfall::{palette::cap_luma, vector::Band};
 
 /// The teal light deep in a crack, at its full strength.
-pub(super) const GLOW: [f32; 3] = [22.0, 112.0, 104.0];
-/// How narrow the glow at a crack's bottom is, across it: it is gone this far (squared) from
-/// the middle, in half-widths.
-const DEPTH: f32 = 0.2;
-/// How far the dark comes into a crack: what is left of the earth's colour inside it, and in
-/// the shadowed wall's band.
-const INSIDE: f32 = 0.32;
-const SHADOW: f32 = 0.1;
-/// How much of the key light the lit wall takes, and how much of the inner glow it catches
-/// near its lip.
-const LIT: f32 = 1.8;
-const SPILL: f32 = 0.35;
-/// How much of a crack's width shows however edge-on the ground is seen.
-const OPEN: f32 = 1.0;
-/// How open the cracks are by day, of their width at night.
-const DAY_OPEN: f32 = 0.35;
-/// A crack narrower than this many half-resolution pixels at both ends is a hairline.
-const HAIRLINE: f32 = 0.45;
-/// Half-resolution rows per chunk of the threaded fill, at least, and the most chunks.
-const CHUNK_ROWS: usize = 16;
-const MOST_CHUNKS: usize = 96;
+pub(super) const GLOW: [f32; 3] = [46.0, 160.0, 148.0];
+/// How much of the ground's light a crack's shadowed wall takes away, at its widest.
+const DARK: f32 = 0.85;
+/// How much of the key light the lit lip takes, and how much of the glow from below.
+const LIT: f32 = 1.3;
+const SPILL: f32 = 0.12;
+/// A crack's half-width at its widest on a canvas 1080 rows high, pixels, within NEAR_WIDTH
+/// metres; it narrows with distance beyond. Every width scales with the canvas's height, so a
+/// crack is as wide a share of the frame on any screen.
+const MOST_WIDTH: f32 = 1.6;
+const NEAR_WIDTH: f32 = 3.5;
+/// How dark the shadowed walls are by day, of the night's: the dark lines and lips stay, the
+/// glow goes with the dark.
+const DAY_DARK: f32 = 0.85;
 
-/// One crack piece on the half-resolution buffer, for this frame.
-#[derive(Clone, Copy, Debug, Default)]
+/// One straight piece of crack on the canvas, for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Piece {
-    /// Its axis from `a` along `d`, and `d`'s inverse squared length (0 for a point).
+    /// Its ends on the canvas, and their depths.
     a: [f32; 2],
-    d: [f32; 2],
-    inv: f32,
-    /// Half-widths across the axis on the buffer, and depths, at each end.
-    r: [f32; 2],
+    b: [f32; 2],
     z: [f32; 2],
-    /// Which side of the axis (+1 left of `d`, -1 right) the lit wall is on.
-    lit: f32,
-    /// The inner glow at each end: the dark's share, the pulse, the fading with distance.
+    /// The crack's half-width on the canvas at each end, pixels.
+    r: [f32; 2],
+    /// The unit vector across it on the canvas toward its lit lip.
+    lit: [f32; 2],
+    /// How much shows at each end, fading with distance; the glow at each end, with the pulse;
+    /// and the key light on the lip.
+    fade: [f32; 2],
     glow: [f32; 2],
-    /// How much of the key light reaches the lit wall: fades with distance like the glow.
     key: [f32; 2],
-    /// Inclusive-exclusive pixel bounds: x0, y0, x1, y1.
-    bounds: [i32; 4],
-    /// Where it gives way to its neighbours: a pixel is its own if it lies ahead of the line
-    /// through `a` across `ends[0]` and short of the line through the far end across `ends[1]`.
-    /// Along the axis on their own; at a joint, the bend's bisector, which the two pieces share
-    /// so that every pixel there is shaded once, neither twice nor not at all.
-    ends: [[f32; 2]; 2],
 }
-
-impl Piece {
-    fn hairline(&self) -> bool {
-        self.r[0].max(self.r[1]) < HAIRLINE
-    }
-}
-
-/// A chunk of the buffer's rows, pixels and depths, waiting for a share.
-type Slot<'a> = Mutex<Option<(&'a mut [u32], &'a [f32])>>;
 
 pub struct Cracks {
     pieces: Vec<Piece>,
-    /// The key light's colour on a lit wall this frame.
+    /// The key light's colour on a lit lip this frame, and how dark a shadowed wall is.
     key: [f32; 3],
+    dark: f32,
+    /// The canvas's height against 1080 rows: what every width scales by.
+    scale: f32,
 }
 
 impl Cracks {
@@ -92,139 +68,83 @@ impl Cracks {
         Self {
             pieces: Vec::with_capacity(net.threads.len()),
             key: [0.0; 3],
+            dark: 0.0,
+            scale: 1.0,
         }
     }
 
-    /// The pieces in view this frame, on the half-resolution buffer.
+    /// The pieces in view this frame, on the canvas (twice the buffer's resolution).
     pub fn prepare(&mut self, view: &View, light: &Light, net: &Mycelium, time: f64) {
         self.pieces.clear();
         let emit = lights::share(light.altitude);
         let time = time.rem_euclid(10_000.0) as f32;
-        // By day the cracks close to fine grooves: they open, and glow, as the dark comes on.
-        let open = DAY_OPEN + (1.0 - DAY_OPEN) * emit;
         // The key light: the sun or the moon over the ground, by how strong its direct light
-        // is; without one, the crack's own glow lights the wall facing the eye.
+        // is. Without one the lips are lit only faintly, by the glow.
         let direct = luma(light.direct) * 255.0;
         let keyed = smoothstep(4.0, 12.0, direct);
-        self.key = light.direct.map(|c| c * LIT);
+        self.key = light.direct.map(|c| c * LIT * keyed);
+        self.dark = DARK * (DAY_DARK + (1.0 - DAY_DARK) * emit);
+        self.scale = 4.0 * view.centre_y / 1080.0;
         let toward = {
             let (x, z) = (light.towards_sun[0], light.towards_sun[2]);
             let l = x.hypot(z).max(1e-4);
             [x / l, z / l]
         };
-        for thread in &net.threads {
-            let Some((ca, cb)) = Mycelium::near(view, thread) else {
-                continue;
-            };
-            if let Some(mut piece) =
-                piece(view, thread, (ca, cb), (emit, time), (toward, keyed), open)
-            {
-                if let Some(last) = self.pieces.last_mut() {
-                    mitre(last, &mut piece);
+        for row in net.around(view.eye[0], view.eye[2], mycelium::REACH) {
+            for thread in row {
+                let Some(ends) = Mycelium::near(view, thread) else {
+                    continue;
+                };
+                let light = (emit, time, toward);
+                if let Some(piece) = piece(view, thread, ends, light, self.scale) {
+                    self.pieces.push(piece);
                 }
-                self.pieces.push(piece);
             }
         }
     }
 
-    /// The fissures' walls, shadow and inner glow, into the half-resolution buffer.
-    pub fn fill(&self, buffers: &mut Buffers, light: &Light, pool: &Pool) {
-        let width = buffers.fb.width;
-        let height = buffers.fb.height;
-        if self.pieces.is_empty() || width == 0 {
-            return;
-        }
-        let rows = CHUNK_ROWS.max(height.div_ceil(MOST_CHUNKS));
-        let ceiling = light.peak.min(LINE_CEILING);
-        let mut pixels = buffers.fb.pixels.chunks_mut(rows * width);
-        let mut depths = buffers.depth.chunks(rows * width);
-        let chunks: [Slot<'_>; MOST_CHUNKS] =
-            std::array::from_fn(|_| Mutex::new(pixels.next().zip(depths.next())));
-        let shares = pool.shares().clamp(1, MAX_THREADS);
-        let key = self.key;
-        pool.run(&|k| {
-            // Round-robin, so the cracks crowding the foreground share out evenly.
-            for c in (k..MOST_CHUNKS).step_by(shares) {
-                if let Some((px, dp)) = take(&chunks, c) {
-                    let first = c * rows;
-                    for piece in self.pieces.iter().filter(|p| !p.hairline()) {
-                        shade(piece, (px, dp), (first, width), key, ceiling);
-                    }
-                }
-            }
-        });
-    }
-
-    /// The lit lips, and the hairlines of cracks too far to fill, as full-resolution lines.
-    pub fn lips(&self, canvas: &mut [u8], size: (usize, usize), buffers: &Buffers, pool: &Pool) {
+    /// The cracks over the canvas: the shadowed walls, the glow, the lit lips.
+    pub fn draw(
+        &self,
+        canvas: &mut [u8],
+        size: (usize, usize),
+        (buffers, fog): (&Buffers, &Fog),
+        pool: &Pool,
+    ) {
         if self.pieces.is_empty() {
             return;
         }
-        let key = self.key;
+        let (key, dark, thin) = (self.key, self.dark, 0.5 * self.scale);
         render::dealt(canvas, size, pool, &|band| {
             let (hw, depth) = (buffers.fb.width, &buffers.depth);
             let visible = |x: usize, y: usize, d: f32| {
                 let i = (y / 2) * hw + x / 2;
                 d <= depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
             };
+            let veil = |x: usize, y: usize| fog.keep(x / 2, y / 2);
             for p in &self.pieces {
-                let (top, bottom) = (2 * p.bounds[1] - 2, 2 * p.bounds[3] + 2);
-                if bottom < band.first_row as i32 || top > (band.first_row + band.rows) as i32 {
-                    continue;
-                }
-                let b = [p.a[0] + p.d[0], p.a[1] + p.d[1]];
-                let end = |at: [f32; 2], i: usize, colour: [f32; 3]| End {
-                    x: at[0] * 2.0,
-                    y: at[1] * 2.0,
-                    depth: p.z[i],
-                    colour,
-                };
-                if p.hairline() {
-                    if p.glow[0].max(p.glow[1]) < 0.02 {
-                        continue;
-                    }
-                    let glow = |i: usize| GLOW.map(|c| c * 0.8 * p.glow[i]);
-                    render::glow_line(band, end(p.a, 0, glow(0)), end(b, 1, glow(1)), &visible);
-                    continue;
-                }
-                // The lip of the lit wall: the edge on its side, catching the key light and a
-                // little of the glow from below.
-                let side = across(p.d).map(|v| v * p.lit);
-                let lip = |at: [f32; 2], i: usize| {
-                    let r = (p.r[i] - 0.5).max(0.0);
-                    let colour = std::array::from_fn(|c| {
-                        key[c] * p.key[i] * 0.9 + GLOW[c] * SPILL * p.glow[i]
-                    });
-                    end([at[0] + side[0] * r, at[1] + side[1] * r], i, colour)
-                };
-                render::glow_line(band, lip(p.a, 0), lip(b, 1), &visible);
+                draw_piece(band, p, (key, dark, thin), (&visible, &veil));
             }
         });
     }
 
-    /// How many crack pieces are in view this frame, and how many of them are filled.
-    pub fn in_view(&self) -> (usize, usize) {
-        let filled = self.pieces.iter().filter(|p| !p.hairline()).count();
-        (self.pieces.len(), filled)
+    /// How many crack pieces are in view this frame.
+    pub fn in_view(&self) -> usize {
+        self.pieces.len()
     }
 }
 
-/// `thread` as a piece on the buffer from its camera-frame ends, or nothing if it is behind
-/// the eye or off the frame.
+/// `thread` as a piece on the canvas from its camera-frame ends, or nothing if it is behind
+/// the eye, off the frame or too far to show.
 fn piece(
     view: &View,
     thread: &Thread,
     (mut ca, mut cb): ([f32; 3], [f32; 3]),
-    (emit, time): (f32, f32),
-    (toward, keyed): ([f32; 2], f32),
-    open: f32,
+    (emit, time, toward): (f32, f32, [f32; 2]),
+    scale: f32,
 ) -> Option<Piece> {
     let (mut sa, mut sb) = (thread.s[0], thread.s[1]);
     let (mut wa, mut wb) = (thread.w[0], thread.w[1]);
-    // The world's across: square to the crack on the ground.
-    let (dx, dz) = (thread.b[0] - thread.a[0], thread.b[2] - thread.a[2]);
-    let l = dx.hypot(dz).max(1e-6);
-    let n = [-dz / l, dx / l];
     if ca[2] < NEAR || cb[2] < NEAR {
         let t = (NEAR - ca[2]) / (cb[2] - ca[2]);
         let cut: [f32; 3] = std::array::from_fn(|i| ca[i] + (cb[i] - ca[i]) * t);
@@ -235,225 +155,238 @@ fn piece(
             (cb, sb, wb) = (cut, s, w);
         }
     }
-    let (ax, ay) = view.screen(ca);
-    let (bx, by) = view.screen(cb);
-    let d = [bx - ax, by - ay];
-    let len2 = d[0] * d[0] + d[1] * d[1];
-    // The axis's left on the buffer; for a crack seen end on, any square to the world's across.
-    let unit = if len2 > 1e-6 {
-        let l = len2.sqrt();
-        [d[0] / l, d[1] / l]
-    } else {
-        [1.0, 0.0]
-    };
-    let left = [unit[1], -unit[0]];
-    // Each end's half-width across the axis on the buffer: where its +n edge lands.
-    let n_camera = [
-        n[0] * view.right[0] + n[1] * view.right[2],
-        0.0,
-        n[0] * view.forward[0] + n[1] * view.forward[2],
-    ];
-    let edge = |c: [f32; 3], w: f32, at: (f32, f32)| {
-        let e = [c[0] + n_camera[0] * w, c[1], c[2] + n_camera[2] * w];
-        let (ex, ey) = view.screen([e[0], e[1], e[2].max(NEAR)]);
-        (ex - at.0) * left[0] + (ey - at.1) * left[1]
-    };
-    let (ea, eb) = (edge(ca, wa, (ax, ay)), edge(cb, wb, (bx, by)));
-    // Seen from eye height the ground is foreshortened, which would squash every crack to a
-    // hairline; so a crack keeps at least part of its width as if seen square on, tapering
-    // with distance as its depth grows.
-    let r = [
-        ea.abs().max(OPEN * wa * view.scale(ca)) * open,
-        eb.abs().max(OPEN * wb * view.scale(cb)) * open,
-    ];
-    // The lit wall faces the key light: it is the one on the far side from it. Without a key
-    // light, the one facing the eye, lit from below.
-    let mid = [
-        0.5 * (thread.a[0] + thread.b[0]),
-        0.5 * (thread.a[2] + thread.b[2]),
-    ];
-    let eye = {
-        let (x, z) = (view.eye[0] - mid[0], view.eye[2] - mid[1]);
-        let l = x.hypot(z).max(1e-4);
-        [x / l, z / l]
-    };
-    let towards = [
-        toward[0] * keyed + eye[0] * (1.0 - keyed),
-        toward[1] * keyed + eye[1] * (1.0 - keyed),
-    ];
-    let plus_lit = n[0] * towards[0] + n[1] * towards[1] < 0.0;
-    let plus_left = if ea.abs() >= eb.abs() { ea } else { eb } >= 0.0;
-    let lit = if plus_lit == plus_left { 1.0 } else { -1.0 };
     let fade = |c: [f32; 3]| {
         ((mycelium::REACH - c[2]) / (mycelium::REACH - mycelium::FULL)).clamp(0.0, 1.0)
     };
     let (fa, fb) = (fade(ca), fade(cb));
-    let glow = [
-        emit * Mycelium::pulse(sa, thread.phase, time) * fa,
-        emit * Mycelium::pulse(sb, thread.phase, time) * fb,
-    ];
-    let reach = r[0].max(r[1]) + 1.5;
-    let bounds = [
-        (ax.min(bx) - reach).floor() as i32,
-        (ay.min(by) - reach).floor() as i32,
-        (ax.max(bx) + reach).ceil() as i32,
-        (ay.max(by) + reach).ceil() as i32,
-    ];
-    let frame = (2.0 * view.centre_x) as i32;
-    let rows = (2.0 * view.centre_y) as i32;
-    if bounds[2] < 0 || bounds[0] > frame || bounds[3] < 0 || bounds[1] > rows {
+    if fa.max(fb) <= 0.0 {
         return None;
     }
+    let on_canvas = |c: [f32; 3]| {
+        let (x, y) = view.screen(c);
+        [2.0 * x, 2.0 * y]
+    };
+    let (a, b) = (on_canvas(ca), on_canvas(cb));
+    let (frame, rows) = (4.0 * view.centre_x, 4.0 * view.centre_y);
+    let margin = 2.0 * MOST_WIDTH * scale + 2.0;
+    if a[0].max(b[0]) < -margin
+        || a[0].min(b[0]) > frame + margin
+        || a[1].max(b[1]) < -margin
+        || a[1].min(b[1]) > rows + margin
+    {
+        return None;
+    }
+    // Across the crack on the canvas, and which way across is its lit lip: the far wall from
+    // the key light faces it, so the lip on the side away from the light is lit.
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l = dx.hypot(dy);
+    let left = if l > 1e-4 {
+        [dy / l, -dx / l]
+    } else {
+        [0.0, -1.0]
+    };
+    let (wx, wz) = (thread.b[0] - thread.a[0], thread.b[2] - thread.a[2]);
+    let lw = wx.hypot(wz).max(1e-6);
+    let n = [-wz / lw, wx / lw];
+    let mid = [
+        0.5 * (thread.a[0] + thread.b[0]),
+        thread.a[1].max(thread.b[1]),
+        0.5 * (thread.a[2] + thread.b[2]),
+    ];
+    let over = |c: [f32; 3]| {
+        let c = view.camera(c);
+        on_canvas([c[0], c[1], c[2].max(NEAR)])
+    };
+    let (m, e) = (
+        over(mid),
+        over([mid[0] + 0.05 * n[0], mid[1], mid[2] + 0.05 * n[1]]),
+    );
+    let plus_left = (e[0] - m[0]) * left[0] + (e[1] - m[1]) * left[1] >= 0.0;
+    let plus_lit = n[0] * toward[0] + n[1] * toward[1] < 0.0;
+    let lit = if plus_lit == plus_left {
+        left
+    } else {
+        [-left[0], -left[1]]
+    };
+    let width = |w: f32, c: [f32; 3]| {
+        MOST_WIDTH * (w / mycelium::WIDTH.1) * (NEAR_WIDTH / c[2].max(NEAR_WIDTH))
+    };
     Some(Piece {
-        a: [ax, ay],
-        d,
-        inv: if len2 > 1e-6 { 1.0 / len2 } else { 0.0 },
-        r,
+        a,
+        b,
         z: [ca[2], cb[2]],
+        r: [scale * width(wa, ca), scale * width(wb, cb)],
         lit,
-        glow,
+        fade: [fa, fb],
+        glow: [
+            emit * Mycelium::pulse(sa, thread.phase, time) * fa,
+            emit * Mycelium::pulse(sb, thread.phase, time) * fb,
+        ],
         key: [fa, fb],
-        bounds,
-        ends: {
-            let l = d[0].hypot(d[1]);
-            let u = if l > 1e-3 {
-                [d[0] / l, d[1] / l]
-            } else {
-                [1.0, 0.0]
-            };
-            [u, u]
-        },
     })
 }
 
-/// `piece` shaded into one chunk of rows starting at buffer row `first`.
-fn shade(
+/// One piece into one band of canvas rows: its shadowed wall, its glow and its lip, all three
+/// anti-aliased lines walked together, a step along the piece at a time. The wall is as wide
+/// as the crack, a little to the side away from the lip; the glow, down the middle, and the
+/// lip, just beyond the wall on the lit side, are a pixel wide. Narrower than a pixel, a line
+/// covers its pixels only in part: a hairline. A piece's ends cover half, so pieces joined end
+/// to end paint their joint once. Hidden where the scenery stands nearer, and veiled by the
+/// fog.
+fn draw_piece(
+    band: &mut Band,
     p: &Piece,
-    (pixels, depths): (&mut [u32], &[f32]),
-    (first, width): (usize, usize),
-    key: [f32; 3],
-    ceiling: f32,
+    (key, dark, thin): ([f32; 3], f32, f32),
+    (visible, veil): (
+        &impl Fn(usize, usize, f32) -> bool,
+        &impl Fn(usize, usize) -> f32,
+    ),
 ) {
-    let rows = pixels.len() / width;
-    let y0 = p.bounds[1].max(first as i32);
-    let y1 = p.bounds[3].min((first + rows) as i32);
-    let x0 = p.bounds[0].max(0);
-    let x1 = p.bounds[2].min(width as i32);
-    if y0 >= y1 || x0 >= x1 {
+    let widest = p.r[0].max(p.r[1]);
+    let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
+    if p.a[1].max(p.b[1]) + widest + 3.0 < top || p.a[1].min(p.b[1]) - widest - 3.0 > bottom {
         return;
     }
-    let left = if p.inv > 0.0 {
-        let l = p.inv.sqrt();
-        [p.d[1] * l, -p.d[0] * l]
+    if dark * p.fade[0].max(p.fade[1]) < 0.01 {
+        return;
+    }
+    // What adds less than about half a level is left out.
+    let glows = GLOW[1] * p.glow[0].max(p.glow[1]) > 0.5;
+    let brightest = key.iter().fold(0.0f32, |m, &c| m.max(c));
+    // The lip shows only under a key light: on a moonless night the glow is what shows.
+    let lips = brightest * p.key[0].max(p.key[1]) > 0.5;
+    let lerp2 = |v: [f32; 2], t: f32| v[0] + (v[1] - v[0]) * t;
+    let (dx, dy) = (p.b[0] - p.a[0], p.b[1] - p.a[1]);
+    let steep = dy.abs() > dx.abs();
+    let major_run = dx.abs().max(dy.abs());
+    let steps = major_run.ceil().max(1.0) as usize;
+    // Across the piece, a distance stretches along the minor axis by how slanted it is; and
+    // which way along the minor axis is the lit side.
+    let slant = if major_run > 1e-4 {
+        dx.hypot(dy) / major_run
     } else {
-        [0.0, 1.0]
+        1.0
     };
-    // Each row's span of the band round the axis, rather than the whole box: a slanting
-    // crack's box is mostly empty.
-    let reach = p.r[0].max(p.r[1]) + 1.0;
-    let length = if p.inv > 0.0 { 1.0 / p.inv.sqrt() } else { 0.0 };
-    let steep = p.d[1].abs() > 0.5 * length;
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let row = (y as usize - first) * width;
-        let (from, to) = if steep {
-            let xa = p.a[0] + p.d[0] * (py - p.a[1]) / p.d[1];
-            let spread = reach * length / p.d[1].abs();
-            (
-                ((xa - spread).floor() as i32).max(x0),
-                ((xa + spread).ceil() as i32 + 1).min(x1),
-            )
-        } else {
-            (x0, x1)
-        };
-        for x in from..to {
-            let px = x as f32 + 0.5;
-            let rel = [px - p.a[0], py - p.a[1]];
-            // No caps: pieces meet end to end, mitred, and a joint shaded twice would show
-            // as a dark tick.
-            let t = (rel[0] * p.d[0] + rel[1] * p.d[1]) * p.inv;
-            if p.inv > 0.0 {
-                let ahead = rel[0] * p.ends[0][0] + rel[1] * p.ends[0][1];
-                let (bx, by) = (rel[0] - p.d[0], rel[1] - p.d[1]);
-                if ahead < 0.0 || bx * p.ends[1][0] + by * p.ends[1][1] >= 0.0 {
-                    continue;
+    let side = if steep { p.lit[0] } else { p.lit[1] };
+    let side = if side < 0.0 { -slant } else { slant };
+    // Only the steps that reach the band's rows.
+    let reach = (widest + 2.0) * slant + 1.0;
+    let (first, last) = if dy.abs() > 1e-6 {
+        let (t0, t1) = ((top - reach - p.a[1]) / dy, (bottom + reach - p.a[1]) / dy);
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        (
+            (lo * steps as f32).floor().max(0.0) as usize,
+            ((hi * steps as f32).ceil().max(0.0) as usize).min(steps),
+        )
+    } else {
+        (0, steps)
+    };
+    let width = band.width as f32;
+    // The glow and the lip: a pixel wide on a canvas 1080 rows high.
+    let thin = thin * slant;
+    for k in first..=last {
+        let t = k as f32 / steps as f32;
+        let (x, y) = (p.a[0] + dx * t, p.a[1] + dy * t);
+        let r = lerp2(p.r, t);
+        let depth = lerp2(p.z, t);
+        let end = if k == 0 || k == steps { 0.5 } else { 1.0 };
+        // The fog over the crack, once a step: it changes slowly across the frame.
+        let v = end * veil(x.max(0.0) as usize, y.max(0.0) as usize);
+        let (major, minor) = if steep { (y, x) } else { (x, y) };
+        let major = major.floor();
+        let (wall, wall_half) = (minor - side * 0.3 * r.min(1.0), r * slant);
+        let lip = minor + side * (r.max(thin / slant) + thin / slant);
+        let mut lo = wall - wall_half;
+        let mut hi = wall + wall_half;
+        if glows {
+            (lo, hi) = (lo.min(minor - thin), hi.max(minor + thin));
+        }
+        if lips {
+            (lo, hi) = (lo.min(lip - thin), hi.max(lip + thin));
+        }
+        let shade = dark * lerp2(p.fade, t) * v;
+        let glow = lerp2(p.glow, t) * v;
+        let glow_rgb = GLOW.map(|c| c * glow);
+        let k_lip = lerp2(p.key, t) * v;
+        let lip_rgb: [f32; 3] = std::array::from_fn(|c| key[c] * k_lip + GLOW[c] * SPILL * glow);
+        for m in lo.floor() as i32..=hi.floor() as i32 {
+            let (m0, m1) = (m as f32, m as f32 + 1.0);
+            let cover = |c: f32, h: f32| ((c + h).min(m1) - (c - h).max(m0)).clamp(0.0, 1.0);
+            // Too little of the wall to darken a pixel by a visible step is left out.
+            let in_wall = cover(wall, wall_half);
+            let in_wall = if in_wall * shade < 1.0 / 64.0 {
+                0.0
+            } else {
+                in_wall
+            };
+            let in_glow = if glows { cover(minor, thin) } else { 0.0 };
+            let in_lip = if lips { cover(lip, thin) } else { 0.0 };
+            if in_wall + in_glow + in_lip <= 0.0 {
+                continue;
+            }
+            let (px, py) = if steep { (m0, major) } else { (major, m0) };
+            if px < 0.0 || px >= width || py < top || py >= bottom {
+                continue;
+            }
+            let (px, py) = (px as usize, py as usize);
+            if !visible(px, py, depth) {
+                continue;
+            }
+            let i = ((py - band.first_row) * band.width + px) * 4;
+            let pixel = &mut band.pixels[i..i + 4];
+            if in_wall > 0.0 {
+                // In eighths of a level: what is kept of the ground, rounded.
+                let keep = 256 - (shade * in_wall * 256.0) as u32;
+                for c in &mut pixel[..3] {
+                    *c = ((u32::from(*c) * keep + 128) >> 8) as u8;
                 }
             }
-            let t = t.clamp(0.0, 1.0);
-            let off = [rel[0] - p.d[0] * t, rel[1] - p.d[1] * t];
-            let r = p.r[0] + (p.r[1] - p.r[0]) * t;
-            let far = off[0] * off[0] + off[1] * off[1];
-            if far >= (r + 0.5) * (r + 0.5) {
-                continue;
+            if in_glow + in_lip > 0.0 {
+                add(
+                    pixel,
+                    std::array::from_fn(|c| glow_rgb[c] * in_glow + lip_rgb[c] * in_lip),
+                );
             }
-            let dist = far.sqrt();
-            let cover = (r - dist + 0.5).min(1.0);
-            let i = row + x as usize;
-            let z = p.z[0] + (p.z[1] - p.z[0]) * t;
-            // Forgiving with distance, where the ground's facets and the crack's straight
-            // pieces part by more.
-            if z > depths[i] * 1.06 + 0.1 {
-                continue;
-            }
-            // Across the fissure from its shadowed lip (-1) to its lit one (+1).
-            let side = if off[0] * left[0] + off[1] * left[1] >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
-            let v = (side * p.lit * dist / r.max(1e-3)).clamp(-1.0, 1.0);
-            let glow = p.glow[0] + (p.glow[1] - p.glow[0]) * t;
-            let keyed = p.key[0] + (p.key[1] - p.key[0]) * t;
-            let was = unpack(pixels[i]);
-            // Dark inside, darker in the shadowed wall's band; the glow deep at the bottom;
-            // the lit wall toward its lip, catching the key light and a little of the glow.
-            // Far off, the walls' dark fades out with the glow, as the cracks close to nothing.
-            let dark = SHADOW + (INSIDE - SHADOW) * smoothstep(-0.75, -0.3, v);
-            let dark = 1.0 - (1.0 - dark) * keyed;
-            let bump = (1.0 - v * v * (1.0 / DEPTH)).max(0.0);
-            let deep = glow * bump * bump;
-            let wall = smoothstep(0.25, 0.95, v);
-            let colour: [f32; 3] = std::array::from_fn(|c| {
-                was[c] * dark + GLOW[c] * deep + (key[c] * keyed + GLOW[c] * SPILL * glow) * wall
-            });
-            let colour = cap_luma(colour, ceiling.max(luma(was)));
-            let mixed: [f32; 3] = std::array::from_fn(|c| was[c] + (colour[c] - was[c]) * cover);
-            pixels[i] = dither_pixel(mixed, bayer_threshold(x as usize, y as usize));
         }
     }
 }
 
-/// Joins two pieces at a shared end, if `b` goes on from `a` with a gentle bend.
-fn mitre(a: &mut Piece, b: &mut Piece) {
-    let end = [a.a[0] + a.d[0], a.a[1] + a.d[1]];
-    if (end[0] - b.a[0]).abs() > 0.01 || (end[1] - b.a[1]).abs() > 0.01 {
+/// The line ceiling in the fixed point `add` sums luma in: 8.8 levels weighted 77, 150, 29.
+const CEILING_FIXED: i32 = (LINE_CEILING * 255.0 * 65_536.0) as i32;
+
+/// Adds light `rgb` (sRGB values) to the canvas pixel `px` (BGRA), under the line ceiling: a
+/// crack's light never takes a pixel past it, nor darkens one already past it. In fixed point,
+/// but for a pixel the light would take near or past the ceiling.
+#[inline]
+fn add(px: &mut [u8], rgb: [f32; 3]) {
+    let sum = |c: usize, v: f32| (i32::from(px[c]) << 8) + (v * 256.0) as i32;
+    let (r, g, b) = (sum(2, rgb[0]), sum(1, rgb[1]), sum(0, rgb[2]));
+    // Under the ceiling, with a margin for the weights' rounding: a sum of 8.8 levels.
+    if 77 * r + 150 * g + 29 * b < CEILING_FIXED - (1 << 16) {
+        px[2] = ((r + 128) >> 8).min(255) as u8;
+        px[1] = ((g + 128) >> 8).min(255) as u8;
+        px[0] = ((b + 128) >> 8).min(255) as u8;
         return;
     }
-    let (ua, ub) = (a.ends[1], b.ends[0]);
-    if ua[0] * ub[0] + ua[1] * ub[1] < 0.5 {
-        return;
-    }
-    let m = [ua[0] + ub[0], ua[1] + ub[1]];
-    let l = m[0].hypot(m[1]);
-    a.ends[1] = [m[0] / l, m[1] / l];
-    b.ends[0] = a.ends[1];
+    add_capped(px, rgb);
 }
 
-/// The buffer's left of a direction `d` on it, as a unit vector.
-fn across(d: [f32; 2]) -> [f32; 2] {
-    let l = d[0].hypot(d[1]);
-    if l > 1e-3 {
-        [d[1] / l, -d[0] / l]
+/// As `add`, in floating point, capped at the ceiling.
+fn add_capped(px: &mut [u8], rgb: [f32; 3]) {
+    let was = [f32::from(px[2]), f32::from(px[1]), f32::from(px[0])];
+    let sum: [f32; 3] = std::array::from_fn(|c| was[c] + rgb[c]);
+    let out = if luma(sum) > LINE_CEILING {
+        cap_luma(sum, LINE_CEILING.max(luma(was)))
     } else {
-        [0.0, 1.0]
-    }
+        sum
+    };
+    // Rounded half up (they are not negative), as `round` would, without its call; the cast
+    // saturates at 255.
+    px[2] = (out[0] + 0.5) as u8;
+    px[1] = (out[1] + 0.5) as u8;
+    px[0] = (out[2] + 0.5) as u8;
 }
 
-fn unpack(p: u32) -> [f32; 3] {
-    [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32)
-}
-
-/// Luma (0..1) of an sRGB colour in 0..255.
 fn luma(rgb: [f32; 3]) -> f32 {
     (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
 }
@@ -466,153 +399,261 @@ fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::garden::{camera::Drift, scene::Ground, sky};
 
-    const W: usize = 64;
+    const W: usize = 80;
     const H: usize = 40;
-    const BACK: u32 = 40;
+    /// A night-dark ground, under the line ceiling.
+    const BACK: u8 = 40;
 
-    /// A piece from `a` to `b` on a 64 x 40 buffer, `r` pixels each side, lit on `lit`.
-    fn piece(a: [f32; 2], b: [f32; 2], r: f32, lit: f32, (glow, key): (f32, f32)) -> Piece {
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let l = d[0].hypot(d[1]);
-        let u = [d[0] / l, d[1] / l];
+    fn canvas() -> Vec<u8> {
+        let mut c = vec![0u8; W * H * 4];
+        for px in c.chunks_mut(4) {
+            px.copy_from_slice(&[BACK, BACK, BACK, 255]);
+        }
+        c
+    }
+
+    /// A level crack across the canvas at row 20.5, its lit lip below it (+y).
+    fn level(r: f32, glow: f32, key: f32) -> Piece {
         Piece {
-            a,
-            d,
-            inv: 1.0 / (l * l),
+            a: [5.0, 20.5],
+            b: [75.0, 20.5],
+            z: [2.0, 2.0],
             r: [r, r],
-            z: [5.0, 5.0],
-            lit,
+            lit: [0.0, 1.0],
+            fade: [1.0, 1.0],
             glow: [glow, glow],
             key: [key, key],
-            bounds: [0, 0, W as i32, H as i32],
-            ends: [u, u],
         }
     }
 
-    /// The pieces shaded over a flat grey frame, under a key light of `key`.
-    fn shaded(pieces: &[Piece], key: [f32; 3]) -> Vec<u32> {
-        let mut pixels = vec![(BACK << 16) | (BACK << 8) | BACK; W * H];
-        let depths = vec![10.0; W * H];
+    fn drawn(pieces: &[Piece], key: [f32; 3], dark: f32, veil: f32) -> Vec<u8> {
+        let mut pixels = canvas();
+        let mut band = Band {
+            pixels: &mut pixels,
+            width: W,
+            first_row: 0,
+            rows: H,
+        };
         for p in pieces {
-            shade(p, (&mut pixels, &depths), (0, W), key, 0.33);
+            draw_piece(
+                &mut band,
+                p,
+                (key, dark, 0.5),
+                (&|_, _, _| true, &|_, _| veil),
+            );
         }
         pixels
     }
 
-    fn green(pixels: &[u32], x: usize, y: usize) -> u32 {
-        (pixels[y * W + x] >> 8) & 0xff
+    fn at(c: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let i = (y * W + x) * 4;
+        [c[i + 2], c[i + 1], c[i]]
     }
 
-    fn straight(r: f32, lit: f32, glow: f32, key: f32) -> Piece {
-        piece([0.0, 20.5], [64.0, 20.5], r, lit, (glow, key))
+    fn lum(p: [u8; 3]) -> f32 {
+        luma(p.map(f32::from))
     }
 
     #[test]
-    fn the_lit_wall_catches_the_light_and_the_other_lies_in_shadow() {
-        // Running to +x along y 20.5, its left (lit, +1) is toward -y.
-        for lit in [1.0, -1.0] {
-            let px = shaded(&[straight(8.0, lit, 0.0, 1.0)], [60.0, 60.0, 60.0]);
-            let (lit_y, shadow_y) = if lit > 0.0 { (14, 26) } else { (26, 14) };
-            let (bright, dark) = (green(&px, 30, lit_y), green(&px, 30, shadow_y));
-            assert!(bright > BACK, "lit wall {bright}");
-            assert!(dark < BACK / 4, "shadowed wall {dark}");
+    fn a_crack_is_a_dark_wall_beside_a_lit_lip_and_nothing_spreads_beyond() {
+        let c = drawn(&[level(1.5, 0.0, 1.0)], [60.0; 3], DARK, 1.0);
+        let back = lum([BACK; 3]);
+        // The shadowed wall over the axis and a little away from the lip.
+        assert!(lum(at(&c, 40, 20)) < 0.5 * back, "{:?}", at(&c, 40, 20));
+        assert!(lum(at(&c, 40, 19)) < 0.75 * back, "{:?}", at(&c, 40, 19));
+        // The lip just beyond on the lit side, brighter than the ground.
+        let lip = (20..25).map(|y| lum(at(&c, 40, y))).fold(0.0, f32::max);
+        assert!(lip > 1.2 * back, "lip {lip} against {back}");
+        // Crisp: a few pixels off the crack the ground is untouched.
+        for y in (0..16).chain(25..H) {
+            assert_eq!(at(&c, 40, y), [BACK; 3], "row {y}");
         }
     }
 
     #[test]
-    fn the_glow_lies_deep_in_the_middle_and_is_gone_by_day() {
-        let night = shaded(&[straight(8.0, 1.0, 0.8, 1.0)], [0.0; 3]);
-        let middle = green(&night, 30, 20);
-        assert!(middle > BACK + 20, "middle {middle}");
-        assert!(middle > green(&night, 30, 17) && middle > green(&night, 30, 23));
-        // By day, nothing in a crack is brighter than the ground round it.
-        let day = shaded(&[straight(8.0, 1.0, 0.0, 1.0)], [0.0; 3]);
-        assert!(day.iter().all(|&p| (p >> 8) & 0xff <= BACK + 1));
-        assert!(green(&day, 30, 20) < BACK / 2);
+    fn the_glow_runs_down_the_middle_one_pixel_wide() {
+        let c = drawn(&[level(1.5, 1.0, 0.0)], [0.0; 3], DARK, 1.0);
+        let g = |y| at(&c, 40, y)[1];
+        let column: Vec<u8> = (16..25).map(g).collect();
+        // The brightest green on the axis's row, well over the walls either side.
+        let middle = g(20);
+        assert!(middle > BACK, "{column:?}");
+        assert!(middle > g(18) + 30 && middle > g(23) + 10, "{column:?}");
+        // One pixel wide: the glow's light lands on the axis's row alone.
+        let dark = drawn(&[level(1.5, 0.0, 0.0)], [0.0; 3], DARK, 1.0);
+        for y in 0..H {
+            let lit = (0..W).any(|x| at(&c, x, y) != at(&dark, x, y));
+            assert_eq!(lit, y == 20, "row {y}");
+        }
+        // By day, no glow: only the wall's dark.
+        let day = drawn(&[level(1.5, 0.0, 0.0)], [0.0; 3], DARK * DAY_DARK, 1.0);
+        assert!(at(&day, 40, 20)[1] < BACK / 2);
+        assert!(day.chunks(4).all(|p| p[1] <= BACK));
     }
 
     #[test]
-    fn nothing_in_a_crack_is_brighter_than_the_ceiling() {
-        let px = shaded(&[straight(8.0, 1.0, 1.0, 1.0)], [255.0; 3]);
-        let most = px.iter().map(|&p| luma(unpack(p))).fold(0.0f32, f32::max);
-        assert!(most > 0.3, "peak {most}");
-        assert!(most <= 0.33 + 1.5 / 255.0, "peak {most}");
-    }
-
-    #[test]
-    fn far_off_a_crack_fades_away() {
-        let px = shaded(&[straight(8.0, 1.0, 0.0, 0.0)], [60.0; 3]);
-        // Untouched but for the dither's level.
-        assert!(
-            px.iter()
-                .all(|&p| unpack(p).iter().all(|&c| (c - BACK as f32).abs() <= 1.0))
+    fn widest_in_its_middle_a_hairline_at_its_ends() {
+        // Half a run each way: hairline at the ends, widest where they meet.
+        let (mut l, mut r) = (level(0.15, 0.0, 0.0), level(1.5, 0.0, 0.0));
+        (l.b, l.r) = ([40.0, 20.5], [0.15, 1.5]);
+        (r.a, r.r) = ([40.0, 20.5], [1.5, 0.15]);
+        let c = drawn(&[l, r], [0.0; 3], DARK, 1.0);
+        let darkness = |x: usize| {
+            (0..H)
+                .map(|y| f32::from(BACK) - f32::from(at(&c, x, y)[1]))
+                .sum::<f32>()
+        };
+        let (d8, d24, d39, d40, d41) = (
+            darkness(8),
+            darkness(24),
+            darkness(39),
+            darkness(40),
+            darkness(41),
         );
+        assert!(d40 > 3.0 * d8, "{d40} {d8}");
+        assert!(d24 > darkness(10) && d40 > d24);
+        // The joint is painted once, as the pieces either side: no dark tick.
+        assert!(d40 < 1.15 * d39.max(d41), "{d39} {d40} {d41}");
     }
 
     #[test]
-    fn a_bend_is_shaded_once_with_no_dark_tick() {
-        // With no light, the lit half of a crack is the ground darkened once, by INSIDE: a
-        // pixel shaded twice is darker, and one left out is not darkened at all.
-        for (lit, bend) in [(1.0, 8.0), (1.0, -8.0), (-1.0, 8.0), (-1.0, -8.0)] {
-            let mut a = piece([0.0, 20.5], [32.0, 20.5], 6.0, lit, (0.0, 1.0));
-            let mut b = piece([32.0, 20.5], [64.0, 20.5 + bend], 6.0, lit, (0.0, 1.0));
-            mitre(&mut a, &mut b);
-            let px = shaded(&[a, b], [0.0; 3]);
-            let least = (BACK as f32 * INSIDE).floor() as u32 - 1;
-            let side = if lit > 0.0 { -1.0 } else { 1.0 };
-            for x in 26..38 {
-                let rise = if x > 32 {
-                    bend * (x - 32) as f32 / 32.0
-                } else {
-                    0.0
+    fn the_fog_veils_a_crack_and_nothing_passes_the_ceiling() {
+        // Under the ceiling, a quarter of the crack shows through a fog that keeps a quarter.
+        let crack = level(1.5, 0.3, 1.0);
+        let veiled = drawn(&[crack], [30.0; 3], DARK, 0.25);
+        let clear = drawn(&[crack], [30.0; 3], DARK, 1.0);
+        let change = |c: &[u8]| {
+            c.iter()
+                .zip(canvas())
+                .map(|(&a, b)| (i32::from(a) - i32::from(b)).abs())
+                .sum::<i32>()
+        };
+        assert!(change(&veiled) * 3 < change(&clear));
+        let clear = drawn(&[level(1.5, 1.0, 1.0)], [200.0; 3], DARK, 1.0);
+        let most = clear
+            .chunks(4)
+            .map(|p| lum([p[2], p[1], p[0]]))
+            .fold(0.0, f32::max);
+        assert!(
+            most <= LINE_CEILING.max(lum([BACK; 3])) + 1.5 / 255.0,
+            "peak {most}"
+        );
+        assert!(most > lum([BACK; 3]) + 0.05);
+    }
+
+    #[test]
+    fn a_steep_crack_draws_as_crisply_as_a_level_one() {
+        let mut p = level(1.5, 0.0, 1.0);
+        (p.a, p.b, p.lit) = ([40.5, 2.0], [40.5, 38.0], [1.0, 0.0]);
+        let c = drawn(&[p], [60.0; 3], DARK, 1.0);
+        assert!(lum(at(&c, 40, 20)) < 0.5 * lum([BACK; 3]));
+        for x in (0..36).chain(45..W) {
+            assert_eq!(at(&c, x, 20), [BACK; 3], "column {x}");
+        }
+    }
+
+    /// The cracks a view looking down over the clearing sees, at night, on a canvas 1080 rows
+    /// high.
+    fn in_view(time: f64) -> (Cracks, View) {
+        seen(time, 540, -25.0)
+    }
+
+    /// As `in_view`, on a canvas twice `half_height` rows high, the sun at `altitude`.
+    fn seen(time: f64, half_height: usize, altitude: f32) -> (Cracks, View) {
+        let ground = super::super::scene::Ground::new(5);
+        let net = Mycelium::new(5, &ground);
+        let pose = super::super::camera::Pose {
+            x: 0.0,
+            y: ground.surface(0.0, 0.0) + 1.6,
+            z: 0.0,
+            yaw: 0.3,
+            pitch: -0.25,
+        };
+        let view = View::new(&pose, half_height * 16 / 9, half_height);
+        let mut cracks = Cracks::new(&net);
+        cracks.prepare(&view, &super::super::sky::light(altitude, 30.0), &net, time);
+        (cracks, view)
+    }
+
+    #[test]
+    fn the_cracks_in_view_thin_and_fade_with_distance() {
+        let (cracks, _) = in_view(3.0);
+        let pieces = &cracks.pieces;
+        assert!(pieces.len() > 200, "{}", pieces.len());
+        assert!(pieces.iter().any(|p| p.glow[0] > 0.2));
+        assert!(
+            pieces
+                .iter()
+                .all(|p| p.r[0] <= MOST_WIDTH + 1e-4 && p.fade[0] <= 1.0)
+        );
+        let mean = |near: bool, g: &dyn Fn(&Piece) -> f32| {
+            let v: Vec<f32> = pieces
+                .iter()
+                .filter(|p| if near { p.z[0] < 4.0 } else { p.z[0] > 9.0 })
+                .map(g)
+                .collect();
+            assert!(v.len() > 20, "{} pieces", v.len());
+            v.iter().sum::<f32>() / v.len() as f32
+        };
+        assert!(mean(false, &|p| p.r[0]) < 0.6 * mean(true, &|p| p.r[0]));
+        assert!(mean(false, &|p| p.fade[0]) < 0.7 * mean(true, &|p| p.fade[0]));
+        // By day no crack glows, and the walls are still dark.
+        let (day, _) = seen(3.0, 540, 40.0);
+        assert!(day.pieces.iter().all(|p| p.glow == [0.0, 0.0]));
+        assert!(day.dark > 0.5 * DARK);
+    }
+
+    #[test]
+    fn the_cracks_are_as_wide_a_share_of_any_frame() {
+        // A third of the rows: a third the width, on average over much the same pieces.
+        let (full, _) = seen(3.0, 540, -25.0);
+        let (small, _) = seen(3.0, 180, -25.0);
+        let mean =
+            |c: &Cracks| c.pieces.iter().map(|p| p.r[0]).sum::<f32>() / c.pieces.len() as f32;
+        let ratio = mean(&full) / mean(&small);
+        assert!((ratio - 3.0).abs() < 0.1, "{ratio}");
+    }
+
+    #[test]
+    #[ignore = "a probe: prints what drawing a view's cracks costs on one thread"]
+    fn probe_draw_cost() {
+        let (cracks, _) = in_view(3.0);
+        let (w, h) = (1920, 1080);
+        let mut pixels = vec![30u8; w * h * 4];
+        let mut best = f64::MAX;
+        for _ in 0..30 {
+            let start = std::time::Instant::now();
+            // In bands of rows, as the frame's threads take them.
+            for (k, rows) in pixels.chunks_mut(48 * w * 4).enumerate() {
+                let mut band = Band {
+                    rows: rows.len() / (w * 4),
+                    pixels: rows,
+                    width: w,
+                    first_row: k * 48,
                 };
-                for k in 1..4 {
-                    let y = (20.5 + rise + side * k as f32) as usize;
-                    let g = green(&px, x, y);
-                    assert!(
-                        g >= least,
-                        "lit {lit} bend {bend} at {x},{y}: {g} < {least}"
+                for p in &cracks.pieces {
+                    draw_piece(
+                        &mut band,
+                        p,
+                        ([20.0; 3], DARK, 0.5),
+                        (&|_, _, _| true, &|_, _| 1.0),
                     );
-                    assert!(g < BACK, "lit {lit} bend {bend}: unshaded at {x},{y}");
                 }
             }
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
         }
-    }
-
-    #[test]
-    fn pieces_in_line_shade_as_one() {
-        let one = shaded(&[straight(6.0, 1.0, 0.5, 1.0)], [20.0; 3]);
-        let mut a = piece([0.0, 20.5], [30.0, 20.5], 6.0, 1.0, (0.5, 1.0));
-        let mut b = piece([30.0, 20.5], [64.0, 20.5], 6.0, 1.0, (0.5, 1.0));
-        mitre(&mut a, &mut b);
-        assert!(one == shaded(&[a, b], [20.0; 3]));
-    }
-
-    #[test]
-    fn the_cracks_glow_at_night_only_and_close_by_day() {
-        let ground = Ground::new(5);
-        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
-        let net = Mycelium::new(5, &ground);
-        let pose = drift.pose(41.0, |x, z| ground.land(x, z));
-        let view = View::new(&pose, 960, 540);
-        let mut night = Cracks::new(&net);
-        night.prepare(&view, &sky::light(-25.0, 30.0), &net, 0.0);
-        let mut day = Cracks::new(&net);
-        day.prepare(&view, &sky::light(40.0, 30.0), &net, 0.0);
-        assert!(night.pieces.len() > 50, "{}", night.pieces.len());
-        assert_eq!(night.pieces.len(), day.pieces.len());
-        assert!(night.pieces.iter().any(|p| p.glow[0] > 0.1));
-        assert!(day.pieces.iter().all(|p| p.glow == [0.0, 0.0]));
-        let width = |c: &Cracks| c.pieces.iter().map(|p| p.r[0]).sum::<f32>();
-        assert!(width(&day) < 0.5 * width(&night));
-        // Most joints are mitred.
-        let mitred = night
-            .pieces
-            .iter()
-            .filter(|p| p.ends[0] != p.ends[1])
-            .count();
-        assert!(mitred * 2 > night.pieces.len(), "{mitred}");
+        let (mut steps, mut visits) = (0.0f32, 0.0f32);
+        for p in &cracks.pieces {
+            let (dx, dy) = ((p.b[0] - p.a[0]).abs(), (p.b[1] - p.a[1]).abs());
+            let n = dx.max(dy).ceil() + 1.0;
+            let slant = dx.hypot(dy) / dx.max(dy).max(1e-4);
+            steps += n;
+            visits += n * (2.0 * (p.r[0].max(p.r[1]) + 1.5) * slant + 1.0);
+        }
+        eprintln!(
+            "{} pieces drawn in {best:.3} ms: {steps:.0} steps, about {visits:.0} pixels",
+            cracks.pieces.len()
+        );
     }
 }

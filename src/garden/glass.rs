@@ -1286,14 +1286,15 @@ impl Glass {
             return;
         }
         let row_cost = &self.row_cost;
-        let starts = costed_starts(h, pool.shares(), |y| row_cost[y]);
+        // More bands than shares, dealt as the shares come free.
+        let starts = costed_starts(h, MAX_BANDS, |y| row_cost[y]);
         let mut bands = split_bands(&mut buffers.fb.pixels[..w * h], w, &starts)
             .into_iter()
             .zip(split_bands(&mut buffers.depth[..w * h], w, &starts))
             .enumerate()
             .map(|(b, (pixels, depth))| (pixels, depth, starts[b]));
         let bands: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(bands.next()));
-        pool.run(&|b| {
+        pool.deal(MAX_BANDS, &|_, b| {
             if let Some((pixels, depth, first)) =
                 render::take(&bands, b).filter(|band| !band.0.is_empty())
             {
