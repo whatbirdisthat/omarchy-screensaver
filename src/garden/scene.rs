@@ -962,6 +962,24 @@ mod tests {
     }
 
     #[test]
+    fn the_veins_glow_smoothly_up_close() {
+        // Walking a centimetre at a time, the glow never jumps: the table is read between its
+        // texels, so a near vein is a smooth line and not a row of blocks.
+        let ground = Ground::new(5);
+        let (mut worst, mut lit) = (0.0f32, 0);
+        for k in 0..4000 {
+            let x = k as f32 * 0.01 - 20.0;
+            let (a, _) = ground.glow_at(x, 3.0);
+            let (b, _) = ground.glow_at(x + 0.01, 3.0);
+            worst = worst.max((a - b).abs());
+            lit += usize::from(a > 0.3);
+        }
+        assert!(worst < 0.15, "the glow jumps {worst} in a centimetre");
+        // Control: the walk crossed veins.
+        assert!(lit > 10, "only {lit} lit samples");
+    }
+
+    #[test]
     fn the_same_seed_builds_the_same_place() {
         let (_, _, a) = scene(7);
         let (_, _, b) = scene(7);
