@@ -226,6 +226,8 @@ const RING_SPACING: f32 = 32.0;
 const RING_COARSE_SHARE: f32 = 0.7;
 /// A sea vertex counts as ringed past this height (m) or slope.
 const RINGED: (f32, f32) = (0.04, 0.002);
+/// A king wave fills the sea's faces where it lifts the water more than this (m).
+const KING_FILL: f32 = 0.8;
 /// A shockwave's ring speed, width and life, in metres, metres and seconds.
 const SHOCK_SPEED: f32 = 1400.0;
 const SHOCK_WIDTH: f32 = 220.0;
@@ -1164,9 +1166,11 @@ impl Terrain {
                         },
                     );
                     let (crest, gx, gz) = (crest * ring_share, gx * ring_share, gz * ring_share);
+                    // Rings fill their faces wherever they move the sea; a king wave only where its
+                    // crest stands, not down its long flanks.
+                    let ring_moved = crest.abs() > RINGED.0 || gx.abs().max(gz.abs()) > RINGED.1;
                     let (all, gx, gz) = (crest + king, gx + kx, gz + kz);
-                    let ringed =
-                        land == 0.0 && (all.abs() > RINGED.0 || gx.abs().max(gz.abs()) > RINGED.1);
+                    let ringed = land == 0.0 && (ring_moved || king > KING_FILL);
                     let relief = if ringed {
                         (flat + RING_SHADE * all / RING_GLOW_HEIGHT
                             - RING_TILT * (gx * sun_h.0 + gz * sun_h.1))
@@ -2462,15 +2466,18 @@ mod tests {
         };
         let shaded = |kings: [Option<super::super::king::King>; MAX_KINGS]| {
             let terrain = prepared(4, &TerrainFrame { kings, ..f });
-            let data = terrain.levels[1].read().unwrap();
-            let ringed = (0..SIDE)
-                .flat_map(|r| {
-                    let (lo, hi) = data.spans[r];
-                    (lo as usize..hi as usize).map(move |c| (r, c))
-                })
-                .filter(|&(r, c)| data.vertex(r, c).ringed)
-                .count();
-            (ringed, data.vertex_hash())
+            // Every level: the crest may lie in the finest level's square, a hole in the next.
+            (0..LEVELS).fold((0usize, 0u64), |(ringed, hash), l| {
+                let data = terrain.levels[l].read().unwrap();
+                let here = (0..SIDE)
+                    .flat_map(|r| {
+                        let (lo, hi) = data.spans[r];
+                        (lo as usize..hi as usize).map(move |c| (r, c))
+                    })
+                    .filter(|&(r, c)| data.vertex(r, c).ringed)
+                    .count();
+                (ringed + here, hash.wrapping_mul(31) ^ data.vertex_hash())
+            })
         };
         let (none, plain) = shaded([None; MAX_KINGS]);
         let (with, lifted) = shaded([Some(king(4.0)), None, None]);
