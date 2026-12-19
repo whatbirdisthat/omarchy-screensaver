@@ -138,7 +138,7 @@ const CRUX_HR: [u16; 5] = [4730, 4853, 4763, 4656, 4700];
 /// GLOW_REACH canvas pixels at GLOW_SHARE of the core's light.
 const GLOW_CORE: f32 = 1.5;
 const GLOW_REACH: f32 = 9.5;
-const GLOW_SHARE: f32 = 0.4;
+const GLOW_SHARE: f32 = 0.35;
 /// The galaxy's core, J2000: near enough of date for a place to look.
 const CORE: Equatorial = Equatorial {
     ra: 266.405,

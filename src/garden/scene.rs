@@ -56,14 +56,15 @@ pub struct Ground {
     normals: Vec<[f32; 3]>,
     /// Ground plus canopy on the coarse far grid.
     far: Vec<f32>,
-    /// The veins and the moss light at each glow texel, 0..=255 each.
-    glow: Vec<[u8; 2]>,
+    /// The moss light at each glow texel, 0..=255.
+    glow: Vec<u8>,
 }
 
-/// The ground's glow table: thin branching veins where two noises cross zero, in patches, and
-/// a few soft pools of moss light in the clearing.
-fn glow_table(rng: &mut Rng) -> Vec<[u8; 2]> {
-    let noise = Perlin::new(rng.next_u64());
+/// The ground's glow table: a few soft pools of moss light in the clearing. (The mycelium is
+/// a network of threads of its own.)
+fn glow_table(rng: &mut Rng) -> Vec<u8> {
+    // The draw that seeded the veins' noise, kept so the pools stand where they did.
+    let _ = rng.next_u64();
     let pools: [(f32, f32, f32); MOSS_POOLS] = std::array::from_fn(|_| {
         let (r, a) = (rng.range(3.0, 30.0), rng.range(0.0, TAU));
         (r * a.cos(), r * a.sin(), rng.range(1.2, 3.0))
@@ -73,17 +74,11 @@ fn glow_table(rng: &mut Rng) -> Vec<[u8; 2]> {
         for i in 0..VEIN_GRID {
             let x = (i as f32 + 0.5) * VEIN_CELL - VEIN_HALF;
             let z = (j as f32 + 0.5) * VEIN_CELL - VEIN_HALF;
-            let wide = 1.0 - noise.noise2(x / 2.4, z / 2.4).abs();
-            let fine = 1.0 - noise.noise2(x / 1.1 + 31.0, z / 1.1 - 17.0).abs();
-            let patches = smoothstep(-0.25, 0.35, noise.noise2(x / 9.0 + 100.0, z / 9.0));
-            let vein = (smoothstep(0.95, 0.995, wide) + 0.5 * smoothstep(0.97, 0.997, fine))
-                .min(1.0)
-                * patches;
             let moss: f32 = pools
                 .iter()
                 .map(|&(px, pz, r)| (-((x - px).powi(2) + (z - pz).powi(2)) / (r * r)).exp())
                 .sum();
-            glow.push([(vein * 255.0) as u8, (moss.min(1.0) * 255.0) as u8]);
+            glow.push((moss.min(1.0) * 255.0) as u8);
         }
     }
     glow
@@ -152,25 +147,22 @@ impl Ground {
         ground
     }
 
-    /// The veins and the moss light at (x, z), each 0..=1; none off the glow's table.
-    pub fn glow_at(&self, x: f32, z: f32) -> (f32, f32) {
+    /// The moss light at (x, z), 0..=1; none off the glow's table.
+    pub fn glow_at(&self, x: f32, z: f32) -> f32 {
         let (gx, gz) = ((x + VEIN_HALF) / VEIN_CELL, (z + VEIN_HALF) / VEIN_CELL);
         if !(gx >= 0.0 && gz >= 0.0 && gx < VEIN_GRID as f32 && gz < VEIN_GRID as f32) {
-            return (0.0, 0.0);
+            return 0.0;
         }
-        // Bilinear between the four texels round the point, so near veins stay smooth.
+        // Bilinear between the four texels round the point, so the pools' edges stay smooth.
         let (fx, fz) = ((gx - 0.5).max(0.0), (gz - 0.5).max(0.0));
         let (i, j) = (fx as usize, fz as usize);
         let (i1, j1) = ((i + 1).min(VEIN_GRID - 1), (j + 1).min(VEIN_GRID - 1));
         let (tx, tz) = (fx - i as f32, fz - j as f32);
-        let at = |i: usize, j: usize| self.glow[j * VEIN_GRID + i].map(f32::from);
+        let at = |i: usize, j: usize| f32::from(self.glow[j * VEIN_GRID + i]);
         let (a, b, c, d) = (at(i, j), at(i1, j), at(i, j1), at(i1, j1));
-        let lerp = |k: usize| {
-            let top = a[k] + (b[k] - a[k]) * tx;
-            let bottom = c[k] + (d[k] - c[k]) * tx;
-            (top + (bottom - top) * tz) / 255.0
-        };
-        (lerp(0), lerp(1))
+        let top = a + (b - a) * tx;
+        let bottom = c + (d - c) * tx;
+        (top + (bottom - top) * tz) / 255.0
     }
 
     fn grid_point(i: usize, j: usize) -> (f32, f32) {
@@ -940,43 +932,41 @@ mod tests {
     }
 
     #[test]
-    fn the_clearing_glows_with_thin_veins_and_a_few_pools_of_moss() {
+    fn the_clearing_glows_with_a_few_pools_of_moss() {
         let ground = Ground::new(5);
-        let (mut veins, mut moss, mut samples) = (0, 0, 0);
+        let (mut moss, mut samples) = (0, 0);
         for j in 0..200 {
             for i in 0..200 {
                 let (x, z) = (i as f32 * 0.3 - 30.0, j as f32 * 0.3 - 30.0);
-                let (v, m) = ground.glow_at(x, z);
                 samples += 1;
-                veins += usize::from(v > 0.3);
-                moss += usize::from(m > 0.3);
+                moss += usize::from(ground.glow_at(x, z) > 0.3);
             }
         }
-        // Veins thin: a few hundredths of the ground; the moss pools a little more.
-        let (vs, ms) = (veins as f32 / samples as f32, moss as f32 / samples as f32);
-        assert!((0.01..0.15).contains(&vs), "veins on {vs}");
+        // A few soft pools: a little of the ground.
+        let ms = moss as f32 / samples as f32;
         assert!((0.005..0.2).contains(&ms), "moss on {ms}");
         // Off the table, nothing.
-        assert_eq!(ground.glow_at(400.0, 0.0), (0.0, 0.0));
-        assert_eq!(ground.glow_at(f32::NAN, 0.0), (0.0, 0.0));
+        assert_eq!(ground.glow_at(400.0, 0.0), 0.0);
+        assert_eq!(ground.glow_at(f32::NAN, 0.0), 0.0);
     }
 
     #[test]
-    fn the_veins_glow_smoothly_up_close() {
-        // Walking a centimetre at a time, the glow never jumps: the table is read between its
-        // texels, so a near vein is a smooth line and not a row of blocks.
+    fn the_moss_light_is_smooth_up_close() {
+        // Walking a centimetre at a time across the pools, the glow never steps: the table is
+        // read between its texels.
         let ground = Ground::new(5);
         let (mut worst, mut lit) = (0.0f32, 0);
-        for k in 0..4000 {
-            let x = k as f32 * 0.01 - 20.0;
-            let (a, _) = ground.glow_at(x, 3.0);
-            let (b, _) = ground.glow_at(x + 0.01, 3.0);
-            worst = worst.max((a - b).abs());
-            lit += usize::from(a > 0.3);
+        for k in 0..12_000 {
+            let x = k as f32 * 0.01 - 60.0;
+            for z in [-20.0, -10.0, 0.0, 10.0, 20.0] {
+                let (a, b) = (ground.glow_at(x, z), ground.glow_at(x + 0.01, z));
+                worst = worst.max((a - b).abs());
+                lit += usize::from(a > 0.3);
+            }
         }
-        assert!(worst < 0.15, "the glow jumps {worst} in a centimetre");
-        // Control: the walk crossed veins.
-        assert!(lit > 10, "only {lit} lit samples");
+        assert!(worst < 0.03, "the glow steps {worst} in a centimetre");
+        // Control: the walk crossed pools.
+        assert!(lit > 50, "only {lit} lit samples");
     }
 
     #[test]
