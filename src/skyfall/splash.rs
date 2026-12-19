@@ -9,6 +9,7 @@
 use super::{
     meteors::{Draw, Point},
     noise::Rng,
+    world::TODAY,
 };
 
 pub const MAX_DROPS: usize = 2560;
@@ -49,8 +50,6 @@ const STEAM_BURST: usize = 24;
 const STEAM_RATE: f32 = 8.0;
 const STEAM_GROWTH: f32 = 4.0;
 const STEAM_LIFE: (f32, f32) = (8.0, 14.0);
-/// The wind over the sea, m/s east and north: spray and steam drift on it.
-pub const WIND: [f32; 3] = [3.0, 0.0, 1.5];
 /// The ship's volume round the eye: horizontal reach and top, metres over the sea.
 pub const SHIP_REACH: f32 = 30.0;
 const SHIP_TOP: f32 = 50.0;
@@ -180,6 +179,8 @@ pub struct Splashes {
     pub reached: u32,
     /// Whether drop squares and glass splats are drawn: off, to measure what they show.
     pub blocks_drawn: bool,
+    /// The wind over the sea, m/s east, up and north: spray and steam drift on it.
+    pub wind: [f32; 3],
 }
 
 /// The colours a splash draws in, as sRGB values.
@@ -231,6 +232,7 @@ impl Splashes {
             eye: Point::default(),
             reached: 0,
             blocks_drawn: true,
+            wind: TODAY.wind,
         }
     }
 
@@ -407,6 +409,7 @@ impl Splashes {
             }
         }
         self.move_drops(dt, eye);
+        let wind = self.wind;
         for p in &mut self.puffs {
             if !p.alive {
                 continue;
@@ -418,7 +421,7 @@ impl Splashes {
             }
             // Buoyant while hot, then carried by the wind as it spreads.
             p.vel[1] += 3.0 * (1.0 - p.age / p.life) * dt;
-            for (v, w) in p.vel.iter_mut().zip(WIND) {
+            for (v, w) in p.vel.iter_mut().zip(wind) {
                 *v += (w - *v) * 0.4 * dt;
             }
             p.radius += STEAM_GROWTH * dt;
@@ -623,6 +626,7 @@ impl Splashes {
     }
 
     fn move_drops(&mut self, dt: f32, eye: Point) {
+        let wind = self.wind;
         let Self {
             drops,
             splats,
@@ -648,9 +652,9 @@ impl Splashes {
                 drop.r = radius(rng, 1.5, drop.r / 0.12);
             }
             // Drag on the air's motion past the drop, implicit so fine spray stays stable.
-            let rel = [drop.vel[0] - WIND[0], drop.vel[1], drop.vel[2] - WIND[2]];
+            let rel = [drop.vel[0] - wind[0], drop.vel[1], drop.vel[2] - wind[2]];
             let k = DRAG * norm(rel) / drop.r.max(1e-3);
-            drop.vel = std::array::from_fn(|c| WIND[c] + rel[c] / (1.0 + k * dt));
+            drop.vel = std::array::from_fn(|c| wind[c] + rel[c] / (1.0 + k * dt));
             drop.vel[1] -= GRAVITY * dt;
             drop.pos = drop.pos.offset(drop.vel.map(|v| v * dt));
             let off = sub(drop.pos, eye);

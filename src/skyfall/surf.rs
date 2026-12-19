@@ -4,20 +4,18 @@
 
 use super::{
     meteors::{Draw, Point, RING_LIFE, Ring, leading_crest},
-    splash::WIND,
-    terrain::{self, Terrain},
+    terrain::Terrain,
     vector::End,
-    world,
+    world::{self, Sea},
 };
 
 /// Whitecap cells: their size and how far round the eye they are looked for (m), how often
-/// each may break (s, a range), how long a fleck lasts (s, a range), and what share of the
-/// chances do break where the sea is steep enough.
+/// each may break (s, a range) and how long a fleck lasts (s, a range). What share of the
+/// chances break where the sea is steep enough goes with the run's wind (`Sea::cap_share`).
 const CAP_CELL: f64 = 18.0;
 const CAP_REACH: f64 = 600.0;
 const CAP_PERIOD: (f32, f32) = (4.0, 8.0);
 const CAP_LIFE: (f32, f32) = (1.0, 3.0);
-const CAP_SHARE: u32 = 160;
 /// A crest this high (m) and this steep breaks.
 const CAP_CREST: f32 = 0.5;
 const CAP_STEEP: f32 = 0.10;
@@ -169,10 +167,11 @@ impl Surf {
         }
     }
 
-    /// Adds whitecaps round `eye` and the shore's foam line at `time` to `out`.
+    /// Adds whitecaps round `eye` on `sea` and the shore's foam line at `time` to `out`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_list(
         &self,
+        sea: &Sea,
         time: f64,
         eye: Point,
         foam: [f32; 3],
@@ -192,17 +191,18 @@ impl Surf {
                 let slot = (clock / period) as i64;
                 let age = clock - slot as f32 * period;
                 let life = CAP_LIFE.0 + (CAP_LIFE.1 - CAP_LIFE.0) * unit(h, 16);
-                if age >= life || hash(ix, iz, slot) & 0xff >= CAP_SHARE {
+                if age >= life || hash(ix, iz, slot) & 0xff >= sea.cap_share {
                     continue;
                 }
-                let x = (ix as f64 + f64::from(unit(h, 24))) * CAP_CELL + f64::from(WIND[0] * age);
+                let x =
+                    (ix as f64 + f64::from(unit(h, 24))) * CAP_CELL + f64::from(sea.wind[0] * age);
                 let z = (iz as f64 + f64::from(unit(hash(ix, iz, 7), 0))) * CAP_CELL
-                    + f64::from(WIND[2] * age);
+                    + f64::from(sea.wind[2] * age);
                 let (dx, dz) = (x - eye.x, z - eye.z);
                 if dx * dx + dz * dz > CAP_REACH * CAP_REACH {
                     continue;
                 }
-                let (height, gx, gz) = sea_slope(x, z, time);
+                let (height, gx, gz) = sea.slope_at(x, z, time);
                 if height < CAP_CREST || gx.hypot(gz) < CAP_STEEP {
                     continue;
                 }
@@ -240,7 +240,7 @@ impl Surf {
                 last = None;
                 continue;
             }
-            let swell = terrain::sea_height(shore.point.x, shore.point.z, time);
+            let swell = sea.height_at(shore.point.x, shore.point.z, time);
             let pulse = (0.5 + swell / 2.5).clamp(0.0, 1.0);
             // A ring broken here leaves the foam brighter for a while.
             let since = (time - shore.surge_at) as f32;
@@ -279,16 +279,6 @@ impl Surf {
             last = next;
         }
     }
-}
-
-/// The wind sea's height at (x, z) and its slope east and north: [`terrain::sea_height`] and
-/// its analytic derivative.
-pub fn sea_slope(x: f64, z: f64, time: f64) -> (f32, f32, f32) {
-    let h = terrain::sea_height(x, z, time);
-    // Central differences over a metre: the waves are tens of metres long.
-    let gx = terrain::sea_height(x + 0.5, z, time) - terrain::sea_height(x - 0.5, z, time);
-    let gz = terrain::sea_height(x, z + 0.5, time) - terrain::sea_height(x, z - 0.5, time);
-    (h, gx, gz)
 }
 
 /// The bearing from the cove's centre of shoreline sample `index`.
@@ -360,6 +350,7 @@ mod tests {
         for k in 0..10 {
             out.clear();
             surf.draw_list(
+                &world::TODAY,
                 20.0 + f64::from(k),
                 eye,
                 [200.0; 3],
@@ -386,7 +377,7 @@ mod tests {
                 f64::from(i) * 0.31,
             );
             chances += 1;
-            let (h, gx, gz) = sea_slope(x, z, t);
+            let (h, gx, gz) = world::TODAY.slope_at(x, z, t);
             caps += usize::from(h >= CAP_CREST && gx.hypot(gz) >= CAP_STEEP);
         }
         let share = caps as f32 / chances as f32;

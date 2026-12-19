@@ -258,7 +258,7 @@ fn impact_from_env(animation: &mut Animation, frame_count: usize) {
         return;
     };
     let last = frame_count as f64 / f64::from(omarchy_launch_screensaver::engine::FRAME_RATE);
-    let (ship_x, ship_z) = skyfall::terrain::ship_position(last);
+    let (ship_x, ship_z) = scene.sea().ship_position(last);
     scene.add_impact(skyfall::terrain::Impact {
         x: ship_x + x,
         z: ship_z + ahead,

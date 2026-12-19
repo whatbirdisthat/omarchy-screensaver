@@ -7,7 +7,7 @@
 use super::{
     camera::View,
     meteors::{self, Ring},
-    terrain, world,
+    world::{self, Round, Sea, TODAY},
 };
 
 /// Hull length and beam, in metres: where the swell is sampled.
@@ -98,9 +98,19 @@ pub struct Ship {
     pub slam: Option<(f64, f32)>,
     /// The camera's jolt now: pitch (radians) and heave (metres).
     pub jolt: (f32, f32),
+    /// The sea it rides and the round it sails.
+    pub sea: Sea,
 }
 
 impl Ship {
+    /// A hull at rest on `sea`, sailing its round.
+    pub fn on(sea: Sea) -> Self {
+        Self {
+            sea,
+            ..Self::default()
+        }
+    }
+
     /// How hard the hull is moving: its roll and pitch rates and a share of its heave rate,
     /// combined (radians a second, about).
     pub fn motion(&self) -> f32 {
@@ -120,8 +130,8 @@ impl Ship {
     }
 
     fn step_once(&mut self, time: f64, dt: f32, rings: &[Option<Ring>]) {
-        let (x, z) = terrain::ship_position(time);
-        let (s, c) = terrain::ship_heading(time).sin_cos();
+        let (x, z) = self.sea.ship_position(time);
+        let (s, c) = self.sea.ship_heading(time).sin_cos();
         // The sea's height `along` metres ahead and `across` to starboard of the hull's centre.
         let ring = |along: f64, across: f64| {
             let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
@@ -133,7 +143,7 @@ impl Ship {
         };
         let sea = |along: f64, across: f64| {
             let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
-            terrain::sea_height(px, pz, time) + ring(along, across)
+            self.sea.height_at(px, pz, time) + ring(along, across)
         };
         let (bow, stern) = (sea(LENGTH / 2.0, 0.0), sea(-LENGTH / 2.0, 0.0));
         let (port, starboard) = (sea(0.0, -BEAM / 2.0), sea(0.0, BEAM / 2.0));
@@ -191,16 +201,26 @@ pub struct Gaze {
     pitch_rate: f32,
     /// A world direction to follow (azimuth, elevation) until a time, then back to rest.
     follow: Option<(f32, f32, f64)>,
+    /// The ship's round, whose heading the gaze turns with.
+    round: Round,
 }
 
 impl Default for Gaze {
     fn default() -> Self {
+        Self::on(TODAY.round)
+    }
+}
+
+impl Gaze {
+    /// A gaze at rest from the bridge of a ship sailing `round`.
+    pub fn on(round: Round) -> Self {
         Self {
-            yaw: rest_yaw(0.0),
+            yaw: rest_yaw(&round, 0.0),
             pitch: 0.0,
             yaw_rate: 0.0,
             pitch_rate: 0.0,
             follow: None,
+            round,
         }
     }
 }
@@ -223,7 +243,7 @@ impl Gaze {
     }
 
     fn step_once(&mut self, time: f64, dt: f32) {
-        let heading = terrain::ship_heading(time) as f32;
+        let heading = self.round.heading(time) as f32;
         let (yaw, pitch) = match self.follow {
             Some((azimuth, elevation, until)) if time < until => {
                 (wrap(azimuth - heading - self.yaw) + self.yaw, elevation)
@@ -233,7 +253,7 @@ impl Gaze {
                 let wander = |period: f64, phase: f64| {
                     ((time / period + phase) * std::f64::consts::TAU).sin() as f32
                 };
-                let rest = rest_yaw(time) + WANDER.0 * wander(WANDER_PERIODS.0, 0.0);
+                let rest = rest_yaw(&self.round, time) + WANDER.0 * wander(WANDER_PERIODS.0, 0.0);
                 (
                     wrap(rest - self.yaw) + self.yaw,
                     WANDER.1 * wander(WANDER_PERIODS.1, 0.3),
@@ -265,9 +285,10 @@ pub fn rest_azimuth(time: f64) -> f32 {
     world::rest_azimuth(time)
 }
 
-/// The gaze at rest at `time`, relative to the ship's heading: the rest bearing, level.
-pub fn rest_yaw(time: f64) -> f32 {
-    wrap(world::rest_azimuth(time) - terrain::ship_heading(time) as f32)
+/// The gaze at rest at `time`, relative to the heading of a ship sailing `round`: the rest
+/// bearing, level.
+pub fn rest_yaw(round: &Round, time: f64) -> f32 {
+    wrap(world::rest_azimuth(time) - round.heading(time) as f32)
 }
 
 /// An angle wrapped into [-π, π).
@@ -278,7 +299,7 @@ fn wrap(a: f32) -> f32 {
 /// The view at `time` from the ship's bridge: the gaze turned by the ship's heading, the hull's
 /// pitch and roll projected onto the line of sight.
 pub fn view(ship: &Ship, gaze: &Gaze, time: f64, base: &View) -> View {
-    let heading = terrain::ship_heading(time) as f32;
+    let heading = ship.sea.ship_heading(time) as f32;
     // Relative to the gaze, the hull's pitch and roll split into a nod and a tilt.
     let (s, c) = gaze.yaw.sin_cos();
     let nod = ship.pitch * c - ship.roll * s;
@@ -353,7 +374,7 @@ mod tests {
         // bearing over the north cliffs (the eye's rest at 30 s before its swing widened), so
         // the ring meets the hull the same way whatever the gaze does.
         let bearing = 41.95f32.to_radians();
-        let (x, z) = terrain::ship_position(30.0);
+        let (x, z) = TODAY.ship_position(30.0);
         let ring = [Some(Ring {
             x: x + 500.0 * f64::from(bearing.sin()),
             z: z + 500.0 * f64::from(bearing.cos()),
@@ -378,7 +399,7 @@ mod tests {
         let mut seen = (0.0f32, 0.0f64);
         for i in 0..(110 * 10) {
             let time = i as f64 / 10.0;
-            let (x, z) = terrain::ship_position(time);
+            let (x, z) = TODAY.ship_position(time);
             if let Some(r) = &ring[0] {
                 let h = meteors::ring_height(r, x, z, time).abs();
                 if h > seen.0 {
@@ -440,8 +461,8 @@ mod tests {
         let mut struck = Vec::new();
         for at_time in [30.0f64, 700.0, 1300.0] {
             for (distance, off) in [(300.0f64, 0.0f32), (350.0, 10.0), (450.0, -10.0)] {
-                let bearing = terrain::ship_heading(at_time) as f32 + off.to_radians();
-                let (x, z) = terrain::ship_position(at_time);
+                let bearing = TODAY.ship_heading(at_time) as f32 + off.to_radians();
+                let (x, z) = TODAY.ship_position(at_time);
                 let at = (
                     x + distance * f64::from(bearing.sin()),
                     z + distance * f64::from(bearing.cos()),
@@ -479,8 +500,8 @@ mod tests {
         // sector strikes land in and abeam.
         let dt = 1.0 / 120.0;
         for degrees in [0.0f32, 15.0, 25.0, 40.0, 90.0] {
-            let bearing = terrain::ship_heading(30.0) as f32 + degrees.to_radians();
-            let (x, z) = terrain::ship_position(30.0);
+            let bearing = TODAY.ship_heading(30.0) as f32 + degrees.to_radians();
+            let (x, z) = TODAY.ship_position(30.0);
             let at = (
                 x + 300.0 * f64::from(bearing.sin()),
                 z + 300.0 * f64::from(bearing.cos()),
@@ -541,14 +562,14 @@ mod tests {
         let mut time = 0.0;
         run(&mut gaze, &mut time, 30.0);
         assert!(
-            wrap(gaze.yaw - rest_yaw(time)).abs() < WANDER.0 + 0.02,
+            wrap(gaze.yaw - rest_yaw(&TODAY.round, time)).abs() < WANDER.0 + 0.02,
             "{} against {}",
             gaze.yaw,
-            rest_yaw(time)
+            rest_yaw(&TODAY.round, time)
         );
         // Asked to look at a point high to starboard, it gets there, never faster than about
         // 13 degrees a second, and comes back after.
-        let heading = terrain::ship_heading(time) as f32;
+        let heading = TODAY.ship_heading(time) as f32;
         gaze.look(heading + 0.4, 0.6, time + 16.0);
         let fastest = run(&mut gaze, &mut time, 16.0);
         assert!(
@@ -563,10 +584,10 @@ mod tests {
         let back = run(&mut gaze, &mut time, 20.0);
         assert!(back.to_degrees() < 13.1, "{} deg/s", back.to_degrees());
         assert!(
-            wrap(gaze.yaw - rest_yaw(time)).abs() < WANDER.0 + 0.05,
+            wrap(gaze.yaw - rest_yaw(&TODAY.round, time)).abs() < WANDER.0 + 0.05,
             "{} against {}",
             gaze.yaw,
-            rest_yaw(time)
+            rest_yaw(&TODAY.round, time)
         );
     }
 }

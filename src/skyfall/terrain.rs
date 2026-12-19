@@ -16,7 +16,7 @@ use std::{
     sync::RwLock,
 };
 
-pub use super::world::{ship_heading, ship_position};
+pub use super::world::{Sea, TODAY};
 
 use super::{
     meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height, ring_slope},
@@ -253,20 +253,6 @@ pub fn shock_lift(impact: &Impact, time: f64, x: f64, z: f64) -> f32 {
         return 0.0;
     }
     (-off * off).exp() * (1.0 - age / SHOCK_LIFE)
-}
-
-/// The swell's height in metres at a world point and time: the waves the sea grid draws, in
-/// full precision.
-pub fn sea_height(x: f64, z: f64, time: f64) -> f32 {
-    WAVES
-        .iter()
-        .zip(WAVE_WEIGHTS)
-        .map(|(&(kx, kz, speed), weight)| {
-            let phase = x * f64::from(kx) + z * f64::from(kz) - time * f64::from(speed);
-            weight * phase.rem_euclid(TAU).sin() as f32
-        })
-        .sum::<f32>()
-        * SWELL
 }
 
 /// A world point in grid cells of `spacing` along the grid's axes. Vertex (i, k) sits at
@@ -684,15 +670,11 @@ pub struct Terrain {
     crest_only: bool,
     /// Whether the land behind the eastern beaches lies low ([`world::plain_share`]).
     plain: bool,
+    /// This run's sea and the ship's course on it.
+    pub sea: Sea,
 }
 
 const SINE: usize = 1024;
-/// Ocean swell: wave numbers along world x and z, in radians a metre, and angular speed in
-/// radians a second; and how much each adds.
-const WAVES: [(f32, f32, f32); 3] = [(0.11, 0.093, 0.9), (-0.071, 0.137, 1.3), (0.19, -0.05, 0.7)];
-const WAVE_WEIGHTS: [f32; 3] = [1.0, 0.6, 0.4];
-/// The swell's amplitude in metres, before its weights.
-const SWELL: f32 = 1.1;
 
 /// A wave's phase at `time`, wrapped to a turn so long sessions keep precision.
 fn time_phase(time: f32, speed: f32) -> f32 {
@@ -702,6 +684,12 @@ fn time_phase(time: f32, speed: f32) -> f32 {
 impl Terrain {
     pub fn new(seed: u64) -> Self {
         Self::with_plain(seed, false)
+    }
+
+    /// This land with `sea` and its course in place of [`TODAY`]'s.
+    pub fn with_sea(mut self, sea: Sea) -> Self {
+        self.sea = sea;
+        self
     }
 
     /// The land for the run with `seed`, with a low coastal plain behind the eastern beaches
@@ -718,6 +706,7 @@ impl Terrain {
             relief: Relief::new(seed),
             crest_only: std::env::var_os("SKYFALL_CREST_ONLY").is_some_and(|v| v == "1"),
             plain,
+            sea: TODAY,
             sine: (0..=SINE)
                 .map(|i| (i as f32 / SINE as f32 * std::f32::consts::TAU).sin())
                 .collect(),
@@ -726,7 +715,7 @@ impl Terrain {
 
     /// Fills every level's store for the ship at `time`: the startup cost.
     pub fn warm(&self, time: f64) {
-        let (x, z) = ship_position(time);
+        let (x, z) = self.sea.ship_position(time);
         // Each level's store is independent: make them side by side.
         std::thread::scope(|scope| {
             for level in &self.levels {
@@ -954,7 +943,7 @@ impl Terrain {
         let (oi, ok) = data.origin;
         let size = data.store_size as i64;
         let time = frame.time as f32;
-        let wave_amp = SWELL * (1.0 - smoothstep(16.0, 48.0, s));
+        let wave_amp = self.sea.height * (1.0 - smoothstep(16.0, 48.0, s));
         let rings_on = s <= RING_SPACING && frame.rings.iter().any(Option::is_some);
         // The coarsest ringed level carries a little less, so the rings fade out with distance
         // rather than end.
@@ -967,8 +956,9 @@ impl Terrain {
         let sun_h = frame.sun.azimuth.sin_cos();
         // The same for every vertex this frame: each wave's phase in time and at the camera,
         // in f64 and wrapped to a turn; vertices add their offsets from the camera.
-        let wave_time = WAVES.map(|(_, _, speed)| time_phase(time, speed));
-        let wave_base = WAVES.map(|(kx, kz, _)| {
+        let waves = self.sea.waves;
+        let wave_time = waves.map(|(_, _, speed)| time_phase(time, speed));
+        let wave_base = waves.map(|(kx, kz, _)| {
             (frame.camera_x * f64::from(kx) + frame.camera_z * f64::from(kz)).rem_euclid(TAU) as f32
         });
         let shimmer_base = (frame.camera_x * 0.05 + frame.camera_z * 0.04).rem_euclid(TAU) as f32;
@@ -989,10 +979,10 @@ impl Terrain {
                 let wave = if wave_amp > 0.0 && land < 1.0 {
                     let (x, z) = offset(i, k);
                     wave_amp
-                        * (0..WAVES.len())
+                        * (0..waves.len())
                             .map(|w| {
-                                let (kx, kz, _) = WAVES[w];
-                                WAVE_WEIGHTS[w]
+                                let (kx, kz, _) = waves[w];
+                                self.sea.weights[w]
                                     * self.sin(kx * x + kz * z + wave_base[w] - wave_time[w])
                             })
                             .sum::<f32>()
@@ -1971,7 +1961,7 @@ mod tests {
     use super::*;
 
     fn frame(time: f64) -> TerrainFrame {
-        let (camera_x, camera_z) = ship_position(time);
+        let (camera_x, camera_z) = TODAY.ship_position(time);
         TerrainFrame {
             camera_x,
             camera_z,
@@ -2138,7 +2128,7 @@ mod tests {
         let terrain = Terrain::new(3);
         // From the ship at `time`, the ground `distance` metres out on world bearing `degrees`.
         let at = |time: f64, degrees: f64, distance: f64| {
-            let (x, z) = ship_position(time);
+            let (x, z) = TODAY.ship_position(time);
             let (s, c) = degrees.to_radians().sin_cos();
             terrain.ground(x + distance * s, z + distance * c)
         };
@@ -2808,7 +2798,7 @@ mod tests {
             let (mut sum, mut n, mut distance) = (0.0f64, 0, 0.0f64);
             for step in 0..20 {
                 let time = 40.0 + step as f64 * 61.0;
-                let (x, z) = ship_position(time);
+                let (x, z) = TODAY.ship_position(time);
                 // March along azimuth 0 until `inland` metres past the shore.
                 let shore = (0..2000)
                     .map(|i| i as f64 * 10.0)
@@ -2816,7 +2806,7 @@ mod tests {
                     .expect("no shore ahead");
                 let target = (x, z + shore + inland / (40.0f64.to_radians().cos()));
                 let azimuth = |t: f64| {
-                    let (sx, sz) = ship_position(t);
+                    let (sx, sz) = TODAY.ship_position(t);
                     (target.0 - sx).atan2(target.1 - sz)
                 };
                 sum += (azimuth(time + 0.5) - azimuth(time - 0.5))

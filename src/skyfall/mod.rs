@@ -414,8 +414,12 @@ impl Scene {
         face_sun(&mut heavens, mood, facing, 0.0);
         let sun = real_sun(&heavens, mood);
         let halo = mood.halo_table();
-        let terrain = Terrain::with_plain(seed, facing.is_some());
+        // The run's wind, swell and course (`SKYFALL_WIND` can set them).
+        let sea = world::Sea::chosen(seed);
+        let terrain = Terrain::with_plain(seed, facing.is_some()).with_sea(sea);
         terrain.warm(0.0);
+        let mut shower = Shower::new(seed);
+        shower.set_sea(sea);
         Self {
             seed,
             time: 0.0,
@@ -438,11 +442,11 @@ impl Scene {
             terrain_on: true,
             level_cost: [0.0; LEVELS],
             mood,
-            ship: Ship::default(),
-            gaze: Gaze::default(),
+            ship: Ship::on(sea),
+            gaze: Gaze::on(sea.round),
             showcase: false,
             facing,
-            shower: Shower::new(seed),
+            shower,
             draws: Vec::with_capacity(MAX_DRAW),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
             shower_ms: 0.0,
@@ -477,6 +481,7 @@ impl Scene {
     /// and the clouds cleared, then the meteor reel from `SKY_OPENING` s.
     pub fn showcase(&mut self) {
         self.showcase = true;
+        self.set_sea(world::TODAY);
         self.shower.showcase(SKY_OPENING);
         let start = crate::celestial::time::parse_iso8601(heavens::SHOWCASE_TIME)
             .expect("a valid showcase time");
@@ -502,7 +507,7 @@ impl Scene {
             (None, None) => return,
         };
         let elevation = (elevation - OPENING_DROP).max(0.05);
-        let heading = terrain::ship_heading(self.time) as f32;
+        let heading = self.terrain.sea.ship_heading(self.time) as f32;
         self.gaze.yaw = camera::wrap_angle(azimuth - heading);
         self.gaze.pitch = elevation;
         self.gaze.look(azimuth, elevation, self.time + SKY_HOLD);
@@ -516,6 +521,22 @@ impl Scene {
         } else {
             0.0
         }
+    }
+
+    /// The run's sea: its wind, waves and the ship's round.
+    pub fn sea(&self) -> world::Sea {
+        self.terrain.sea
+    }
+
+    /// Puts the scene on `sea`: the land's waves, the hull, the gaze's round and the shower's
+    /// eye, spray and whitecaps all take it, and the land is made again round the ship's new
+    /// place. The scripted reels play on [`world::TODAY`]'s, which their events are set for.
+    pub fn set_sea(&mut self, sea: world::Sea) {
+        self.terrain.sea = sea;
+        self.terrain.warm(self.time);
+        self.ship = Ship::on(sea);
+        self.gaze = Gaze::on(sea.round);
+        self.shower.set_sea(sea);
     }
 
     /// The sun as drawn: the mood's, at the day's real bearing.
@@ -576,8 +597,8 @@ impl Scene {
         if self.ship.slams != slams
             && let Some((_, strength)) = self.ship.slam
         {
-            let (x, z) = terrain::ship_position(self.time + dt);
-            let (s, c) = terrain::ship_heading(self.time + dt).sin_cos();
+            let (x, z) = self.terrain.sea.ship_position(self.time + dt);
+            let (s, c) = self.terrain.sea.ship_heading(self.time + dt).sin_cos();
             let half = ship::LENGTH / 2.0;
             let bow = meteors::Point {
                 x: x + s * half,
@@ -707,7 +728,7 @@ impl Scene {
         // Canvas-resolution projection onto the frame, margin and all.
         let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
         let (sin_yaw, cos_yaw) = view.yaw.sin_cos();
-        let (camera_x, camera_z) = terrain::ship_position(time);
+        let (camera_x, camera_z) = self.terrain.sea.ship_position(time);
         let glade = glade(
             heavens.moon(),
             mood,
@@ -2870,6 +2891,8 @@ mod tests {
     #[test]
     fn after_an_ocean_strike_the_eye_follows_the_crest_in_and_waits_for_the_ship() {
         let mut scene = Scene::with_mood(1, &mood::NIGHT);
+        // The strike's geometry is set for today's course and sea.
+        scene.set_sea(world::TODAY);
         scene.set_threads(1);
         let strike = 12.0;
         scene.inject(Kind::Ocean, Some((75f32.to_radians(), 700.0)), strike);
@@ -2899,7 +2922,12 @@ mod tests {
                 roll_peak = (scene.ship.roll.abs(), now);
             }
             if ended.is_some_and(|e| (now - e - 15.0).abs() < dt / 2.0) {
-                rest_off = Some(camera::wrap_angle(scene.gaze.yaw - ship::rest_yaw(now)).abs());
+                rest_off = Some(
+                    camera::wrap_angle(
+                        scene.gaze.yaw - ship::rest_yaw(&scene.terrain.sea.round, now),
+                    )
+                    .abs(),
+                );
             }
             // While the crest is still well out, the eye holds the strike's bearing (the
             // crest crosses the line to the ship there) and pitches down to the crest.
@@ -2909,7 +2937,7 @@ mod tests {
             if now < strike + 8.0 || watch.arrived.is_some() {
                 continue;
             }
-            let (x, z) = terrain::ship_position(now);
+            let (x, z) = scene.terrain.sea.ship_position(now);
             let (dx, dz) = ((watch.origin.x - x) as f32, (watch.origin.z - z) as f32);
             let remaining = dx.hypot(dz) - meteors::leading_crest(now - watch.strike);
             if remaining < 150.0 {
@@ -2917,7 +2945,7 @@ mod tests {
             }
             let bearing = dx.atan2(dz);
             let crest_el = (-(terrain::CAMERA_HEIGHT + scene.ship.heave)).atan2(remaining);
-            let heading = terrain::ship_heading(now) as f32;
+            let heading = scene.terrain.sea.ship_heading(now) as f32;
             let yaw_off = camera::wrap_angle(heading + scene.gaze.yaw - bearing).abs();
             let pitch_off = (scene.gaze.pitch - crest_el).abs();
             worst = (worst.0.max(yaw_off), worst.1.max(pitch_off));
@@ -3448,7 +3476,7 @@ mod tests {
     fn surf_probe() {
         let mut scene = Scene::with_mood(1, &mood::GLOAMING);
         scene.shower.scheduled = false;
-        let heading = terrain::ship_heading(0.0) as f32;
+        let heading = scene.terrain.sea.ship_heading(0.0) as f32;
         scene.look(heading + 0.44, 0.0, 999.0);
         let mut canvas = vec![0u8; 960 * 540 * 4];
         for _ in 0..(20 * 120) {
@@ -3498,7 +3526,7 @@ mod tests {
             let mut scene = Scene::with_mood(1, &mood::GLOAMING);
             scene.set_threads(4);
             scene.shower.scheduled = false;
-            let heading = terrain::ship_heading(0.0) as f32;
+            let heading = scene.terrain.sea.ship_heading(0.0) as f32;
             scene.look(heading + yaw.to_radians(), 0.017, 999.0);
             let mut canvas = vec![0u8; width * height * 4];
             for _ in 0..(20 * 120) {
@@ -3584,6 +3612,8 @@ mod tests {
         // A coast strike in the cove's north-east, between the north cliffs and the east
         // beaches: its ring, watched to the shore, breaks on both.
         let mut scene = Scene::with_mood(1, &mood::NIGHT);
+        // The strike's geometry is set for today's course and sea.
+        scene.set_sea(world::TODAY);
         scene.set_threads(1);
         let strike = 12.0;
         let rest = ship::rest_azimuth(strike - meteors::APPROACH);
@@ -3620,7 +3650,7 @@ mod tests {
             surf.beach_breaks
         );
         let shore = toward.expect("the watch looked to the shore");
-        let (x, z) = terrain::ship_position(strike);
+        let (x, z) = scene.terrain.sea.ship_position(strike);
         let off = (shore.x - x).hypot(shore.z - z);
         assert!((600.0..1600.0).contains(&off), "shore {off} m off");
         let (arrived, broke, ended) = (
@@ -3651,7 +3681,7 @@ mod tests {
             let mut scene = Scene::with_mood(1, &mood::GLOAMING);
             scene.set_threads(2);
             scene.shower.scheduled = false;
-            let heading = terrain::ship_heading(0.0) as f32;
+            let heading = scene.terrain.sea.ship_heading(0.0) as f32;
             scene.look(heading + yaw, 0.02, 999.0);
             for _ in 0..(20 * 120) {
                 scene.step(1.0 / 120.0);
@@ -3699,6 +3729,8 @@ mod tests {
         // (the ship rides them either way): pixels in the sea must change, and by enough to see.
         let (width, height) = (960usize, 540usize);
         let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        // The strike's geometry is set for today's course and sea.
+        scene.set_sea(world::TODAY);
         scene.set_threads(2);
         scene.inject(Kind::Ocean, Some((0f32.to_radians(), 400.0)), 12.0);
         for _ in 0..(22 * 120) {
@@ -3744,7 +3776,7 @@ mod tests {
     fn open_sea_share_probe() {
         let half_fov = (960.0f32 / 1371.0).atan();
         let sees_land = |scene: &Scene, azimuth: f32| {
-            let (x, z) = terrain::ship_position(scene.time);
+            let (x, z) = scene.terrain.sea.ship_position(scene.time);
             let (s, c) = azimuth.sin_cos();
             (2..=200).any(|k| {
                 let d = f64::from(k) * 100.0;
@@ -3784,6 +3816,8 @@ mod tests {
         let (width, height) = (1920usize, 1080usize);
         for (label, after) in [("1 s", 1.0), ("3 s", 3.0)] {
             let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            // The strike's geometry is set for today's course and sea.
+            scene.set_sea(world::TODAY);
             scene.set_threads(4);
             scene.inject(Kind::Ocean, Some((0.0, 450.0)), 12.0);
             for _ in 0..((12.0 + after) * 120.0) as usize {
@@ -4053,6 +4087,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_hull_rides_every_runs_sea_sanely_and_more_as_the_wind_freshens() {
+        // Measured (ship_motion_probe): today 1.9 deg roll, calm runs 1.3-1.6, fresh 6-8.
+        let largest = |sea: world::Sea| {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.shower.scheduled = false;
+            scene.set_sea(sea);
+            let (mut roll, mut pitch, mut heave) = (0.0f32, 0.0f32, 0.0f32);
+            for _ in 0..(90 * 30) {
+                scene.step(1.0 / 30.0);
+                roll = roll.max(scene.ship.roll.abs());
+                pitch = pitch.max(scene.ship.pitch.abs());
+                heave = heave.max(scene.ship.heave.abs());
+            }
+            (roll.to_degrees(), pitch.to_degrees(), heave)
+        };
+        let calm = [0u64, 47].map(|s| largest(world::Sea::for_run(s)));
+        let fresh = [22u64, 41, 3].map(|s| largest(world::Sea::for_run(s)));
+        eprintln!("HULL calm {calm:?} fresh {fresh:?}");
+        for (roll, pitch, heave) in calm.iter().chain(&fresh) {
+            assert!(
+                *roll < 10.0 && *pitch < 6.0 && *heave < 4.0,
+                "{roll} {pitch} {heave}"
+            );
+        }
+        let most = |runs: &[(f32, f32, f32)]| runs.iter().map(|r| r.0 + r.1).fold(0.0f32, f32::max);
+        let least =
+            |runs: &[(f32, f32, f32)]| runs.iter().map(|r| r.0 + r.1).fold(f32::MAX, f32::min);
+        assert!(
+            least(&fresh) > 2.0 * most(&calm),
+            "calm {calm:?} fresh {fresh:?}"
+        );
+    }
+
+    /// `cargo test --release --lib ship_motion_probe -- --ignored --nocapture`: the hull's
+    /// largest roll, pitch and heave over two minutes, meteors off, on today's sea and on the
+    /// sheet's twelve runs from calm to fresh.
+    #[test]
+    #[ignore]
+    fn ship_motion_probe() {
+        let mut runs: Vec<(String, world::Sea)> = vec![("today".into(), world::TODAY)];
+        for seed in [0u64, 47, 5, 15, 35, 14, 1, 21, 33, 22, 41, 3] {
+            runs.push((format!("seed {seed}"), world::Sea::for_run(seed)));
+        }
+        for (name, sea) in runs {
+            let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+            scene.shower.scheduled = false;
+            scene.set_sea(sea);
+            let (mut roll, mut pitch, mut heave) = (0.0f32, 0.0f32, 0.0f32);
+            for _ in 0..(120 * 30) {
+                scene.step(1.0 / 30.0);
+                roll = roll.max(scene.ship.roll.abs());
+                pitch = pitch.max(scene.ship.pitch.abs());
+                heave = heave.max(scene.ship.heave.abs());
+            }
+            eprintln!(
+                "MOTION {name}: wind {:.1} m/s: roll {:.2} deg, pitch {:.2} deg, heave {:.2} m",
+                sea.strength,
+                roll.to_degrees(),
+                pitch.to_degrees(),
+                heave
+            );
+        }
+    }
+
     /// `cargo test --release --lib glade_probe -- --ignored --nocapture`: the moon reel's
     /// moon, the clouds in front of it, the glade's strength and the eye's bearing, every 5 s
     /// for two minutes, on seeds 1 to 4.
@@ -4124,7 +4223,7 @@ mod tests {
             scene.step(1.0 / 30.0);
         }
         assert_eq!(scene.cover_shift(scene.time), 0.0);
-        let rest = ship::rest_yaw(scene.time);
+        let rest = ship::rest_yaw(&scene.terrain.sea.round, scene.time);
         assert!(
             camera::wrap_angle(scene.gaze.yaw - rest).abs() < 0.5,
             "{}",
@@ -4223,6 +4322,9 @@ mod tests {
             .find(|&s| facing(s, &mood::GLOAMING, false).is_none())
             .unwrap();
         let mut scene = Scene::with_mood(free, &mood::GLOAMING);
+        // The swing alone: meteor events turn the eye where they like, and which come depends
+        // on the run's course and sea.
+        scene.shower.scheduled = false;
         let (share, _) = sun_on_screen(&mut scene, 300.0);
         assert!(share < 0.05, "free {share}");
         // The sun reel: out of view at first, in on the swing within half a minute.
@@ -4238,6 +4340,8 @@ mod tests {
     #[test]
     fn the_showcase_plays_its_reel_then_hands_over_to_the_shower() {
         let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        // The reel's events are set for today's course and sea, as `Scene::showcase` plays it.
+        scene.set_sea(world::TODAY);
         scene.shower.showcase(0.0);
         let dt = 1.0 / 30.0;
         let (mut seen, mut struck) = (Vec::new(), Vec::new());

@@ -16,6 +16,7 @@ use super::{
     surf::Surf,
     terrain::{self, Terrain},
     vector::{Band, End, line},
+    world::{Sea, TODAY},
 };
 
 pub const MAX_EVENTS: usize = 24;
@@ -468,6 +469,8 @@ pub struct Shower {
     pub watch: Option<Watch>,
     /// Whitecaps and the shore's foam.
     pub surf: Surf,
+    /// The run's sea: the round the eye rides, the wind, the whitecaps.
+    pub sea: Sea,
 }
 
 /// The unit vector a meteor comes from: one of the radiants, turned a little; the south's
@@ -486,9 +489,9 @@ fn radiant(rng: &mut Rng, south: Option<bool>) -> [f32; 3] {
     [ce * sa, se, ce * ca]
 }
 
-/// The camera's world position at `time`.
-fn eye(time: f64, heave: f32) -> Point {
-    let (x, z) = terrain::ship_position(time);
+/// The camera's world position at `time`, on a ship sailing `sea`'s round.
+fn eye(sea: &Sea, time: f64, heave: f32) -> Point {
+    let (x, z) = sea.ship_position(time);
     Point {
         x,
         y: terrain::CAMERA_HEIGHT + heave,
@@ -532,7 +535,15 @@ impl Shower {
             rings_drawn: std::env::var_os("SKYFALL_RINGS").is_none_or(|v| v != "0"),
             watch: None,
             surf: Surf::default(),
+            sea: TODAY,
         }
+    }
+
+    /// Puts the shower on `sea`: the ship's round its eye rides, the wind its spray drifts on
+    /// and the whitecaps its surf draws.
+    pub fn set_sea(&mut self, sea: Sea) {
+        self.sea = sea;
+        self.splash.wind = sea.wind;
     }
 
     /// The events under way.
@@ -582,7 +593,7 @@ impl Shower {
             }
         }
         // The eye tracks an ocean meteor down to the water, then holds on the splash.
-        let at = eye(now, heave);
+        let at = eye(&self.sea, now, heave);
         for event in self.events.iter().flatten() {
             // From the moment it shows, the eye aims between the meteor (a second or so ahead,
             // for its spring's lag) and the splash to come, leaning onto the splash as it nears,
@@ -821,7 +832,7 @@ impl Shower {
             self.last_look = strike + OCEAN_HOLD - LOOK_GAP;
             return true;
         }
-        let at = eye(now, heave);
+        let at = eye(&self.sea, now, heave);
         let rest = ship::rest_azimuth(now);
         let mut rng = Rng::new(self.rng.next_u64());
         let r = radiant(&mut rng, None);
@@ -1076,7 +1087,7 @@ impl Shower {
         heave: f32,
     ) -> Option<Event> {
         let start = strike - APPROACH;
-        let at = eye(now, heave);
+        let at = eye(&self.sea, now, heave);
         let mut rng = Rng::new(self.rng.next_u64());
         let coast = kind == Kind::Coast;
         let rest = ship::rest_azimuth(now);
@@ -1570,6 +1581,7 @@ impl Shower {
         }
         // Surf is always there, so it fades in with the scene.
         self.surf.draw_list(
+            &self.sea,
             time,
             self.splash.eye(),
             water.map(|c| (c * 1.25).min(255.0) * gain),
@@ -2372,7 +2384,7 @@ mod tests {
                     }
                     found += 1;
                     let event = *shower.events().next().expect("the strike");
-                    let at = eye(now, 0.0);
+                    let at = eye(&TODAY, now, 0.0);
                     let bearing = (event.to.x - at.x).atan2(event.to.z - at.z) as f32;
                     let off = wrap_angle(bearing - ship::rest_azimuth(now));
                     // In view: the frame reaches about 0.6 rad either side of the eye's rest.
@@ -2383,6 +2395,100 @@ mod tests {
                 assert!(found >= 95, "{kind:?} plain {plain}: {found} of 100");
             }
         }
+    }
+
+    /// `cargo test --release --lib ocean_round_probe -- --ignored --nocapture`: ocean spawn
+    /// share per run, for its round as drawn and sailed the other way, on today's waves.
+    #[test]
+    #[ignore]
+    fn ocean_round_probe() {
+        let share = |sea: Sea, shower_seed: u64| {
+            let terrain = Terrain::new(1).with_sea(sea);
+            let mut shower = Shower::new(shower_seed);
+            shower.set_sea(sea);
+            shower.scheduled = false;
+            let mut spawned = 0;
+            for k in 0..80 {
+                let now = 50.0 + f64::from(k) * 31.0;
+                shower.events = [None; MAX_EVENTS];
+                shower.shores = [None; 4];
+                spawned += usize::from(shower.spawn(Kind::Ocean, now, None, &terrain, 0.0));
+            }
+            spawned as f32 / 80.0
+        };
+        for s in [5u64, 6, 7] {
+            eprintln!("PROBE today shower {s}: {:.2}", share(TODAY, s));
+        }
+        for seed in 0..24u64 {
+            let round = Sea::for_run(seed).round;
+            let flipped = super::super::world::Round {
+                sense: -round.sense,
+                ..round
+            };
+            let on = |r: super::super::world::Round| Sea { round: r, ..TODAY };
+            eprintln!(
+                "PROBE seed {seed}: as drawn {:.2}, flipped {:.2}; centre ({:.0},{:.0}) axes ({:.0},{:.0}) sense {}",
+                share(on(round), 5),
+                share(on(flipped), 5),
+                round.centre.0,
+                round.centre.1,
+                round.axes.0,
+                round.axes.1,
+                round.sense
+            );
+        }
+    }
+
+    #[test]
+    fn ocean_strikes_find_water_short_of_the_shore_on_every_runs_course() {
+        // Each run sails its own round: its ocean strikes must still find room between the
+        // ship and the shore, about as often as on today's round, and land on open water.
+        let share = |sea: Sea| {
+            let terrain = Terrain::new(1).with_sea(sea);
+            let mut shower = Shower::new(5);
+            shower.set_sea(sea);
+            shower.scheduled = false;
+            let mut spawned = 0;
+            for k in 0..80 {
+                let now = 50.0 + f64::from(k) * 31.0;
+                shower.events = [None; MAX_EVENTS];
+                shower.shores = [None; 4];
+                if shower.spawn(Kind::Ocean, now, None, &terrain, 0.0) {
+                    let event = *shower.events().next().expect("an ocean event");
+                    assert_eq!(terrain.ground_at(event.to.x, event.to.z)[1], 0.0);
+                    let at = eye(&sea, now, 0.0);
+                    let range = splash_distance(
+                        Point {
+                            y: at.y,
+                            ..event.to
+                        },
+                        at,
+                    );
+                    assert!(range >= STRIKE_NEAR - 1.0, "{range} m from the ship");
+                    spawned += 1;
+                }
+            }
+            spawned as f32 / 80.0
+        };
+        let today = share(TODAY);
+        // Today's own round gives 0.80 to 0.88 over shower seeds (sampling alone); runs vary
+        // with where on their round the strikes fall, and a miss only means the shower picks
+        // again a little later.
+        let (mut worst, mut sum) = ((1.0f32, 0u64), 0.0f32);
+        for seed in 0..24u64 {
+            let s = share(Sea::for_run(seed));
+            sum += s;
+            if s < worst.0 {
+                worst = (s, seed);
+            }
+        }
+        let mean = sum / 24.0;
+        eprintln!(
+            "OCEAN spawn share today {today:.2}, runs' mean {mean:.2}, worst {:.2} (seed {})",
+            worst.0, worst.1
+        );
+        assert!(mean >= today - 0.08, "today {today}, runs' mean {mean}");
+        assert!(worst.0 >= 0.55, "seed {}: {}", worst.1, worst.0);
     }
 
     #[test]
@@ -2400,7 +2506,7 @@ mod tests {
             }
             spawned += 1;
             let event = *shower.events().next().expect("an ocean event");
-            let at = eye(now, 0.0);
+            let at = eye(&TODAY, now, 0.0);
             let range = splash_distance(
                 Point {
                     y: at.y,
@@ -2499,7 +2605,7 @@ mod tests {
             let now = 40.0 + k as f64 * 13.0;
             assert!(shower.spawn(Kind::LowGrazer, now, None, &terrain, 0.0));
             let event = *shower.events().next().expect("a grazer");
-            let at = eye(now, 0.0);
+            let at = eye(&TODAY, now, 0.0);
             // Through the cloud layers' heights all the way, and in from a radiant.
             for step in 0..=20 {
                 let head = event.head(now + LOW_GRAZER_TIME * f64::from(step) / 20.0);
@@ -2525,7 +2631,7 @@ mod tests {
         assert!(shower.spawn(Kind::Earthgrazer, 50.0, None, &terrain, 0.0));
         for step in 0..10 {
             let time = 50.0 + f64::from(step) * 0.08;
-            let lights = shower.cloud_lights(time, eye(time, 0.0), colour);
+            let lights = shower.cloud_lights(time, eye(&TODAY, time, 0.0), colour);
             assert!(lights.iter().all(Option::is_none), "{lights:?}");
         }
     }
