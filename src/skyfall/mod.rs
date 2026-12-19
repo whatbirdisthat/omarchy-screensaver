@@ -4081,6 +4081,40 @@ mod tests {
         assert!(share > 0.1, "{share}");
     }
 
+    /// `cargo test --release --lib sun_share_probe -- --ignored --nocapture`: on the first
+    /// eight gloaming runs that face the low sun, ten minutes each, meteors off, the share of
+    /// time the sun is on screen on each run's own sea and course and on today's.
+    #[test]
+    #[ignore]
+    fn sun_share_probe() {
+        let seeds: Vec<u64> = (1..)
+            .filter(|&s| facing(s, &mood::GLOAMING, false).is_some())
+            .take(8)
+            .collect();
+        let (mut own, mut today) = (0.0, 0.0);
+        for &seed in &seeds {
+            let share = |pin: bool| {
+                let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+                scene.shower.scheduled = false;
+                scene.shower.kings_scheduled = false;
+                if pin {
+                    scene.set_sea(world::TODAY);
+                }
+                sun_on_screen(&mut scene, 600.0).0
+            };
+            let (a, b) = (share(false), share(true));
+            eprintln!("SUNSHARE seed {seed}: own sea {a:.3}, today's {b:.3}");
+            own += a;
+            today += b;
+        }
+        let n = seeds.len() as f64;
+        eprintln!(
+            "SUNSHARE mean: own sea {:.3}, today's {:.3}",
+            own / n,
+            today / n
+        );
+    }
+
     /// `cargo test --release --lib glade_share_probe -- --ignored --nocapture`: over a lunar
     /// month of nights from the reference, Sydney and Melbourne, at 22:00, midnight and 02:00
     /// local (11:00, 13:00 and 15:00 UTC), seeds 1 to 4, five minutes each: the share of
