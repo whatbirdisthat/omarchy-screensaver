@@ -419,6 +419,51 @@ mod tests {
     }
 
     #[test]
+    fn a_faller_splashes_only_on_open_water_clear_of_the_shore() {
+        let terrain = Terrain::new(1);
+        // Along a bearing from the cove's centre, points this far out from its shore (m).
+        let out = |from_shore: f64| {
+            let (s, c) = 0.6f64.sin_cos();
+            let r = (0..40_000)
+                .map(|i| f64::from(i) * 0.25)
+                .find(|&r| world::inland(r * s, r * c).0 >= -from_shore)
+                .expect("the shore");
+            Point {
+                x: r * s,
+                y: 1.0,
+                z: r * c,
+            }
+        };
+        let landing = |at: Point| {
+            let mut f = Fragments::default();
+            f.live[0] = Some(Fragment {
+                pos: at,
+                vel: [0.0, -40.0, 0.0],
+                age: 3.0,
+                burn: 2.0,
+                falls: true,
+                size: 1.0,
+            });
+            let mut landed = [None; 4];
+            f.step(0.1, &terrain, &mut landed);
+            assert!(f.iter().next().is_none(), "it ends there either way");
+            landed[0]
+        };
+        // Open water, well out: a splash, where it came down.
+        let far = out(400.0);
+        assert!(terrain.ground_at(far.x, far.z)[1] == 0.0);
+        let splash = landing(far).expect("a splash out on the water");
+        assert!((splash.at.x - far.x).abs() < 1.0 && splash.at.y == 0.0);
+        // Water inside the shore's foam and a king wave's breaks: none.
+        let near = out(60.0);
+        assert!(
+            terrain.ground_at(near.x, near.z)[1] == 0.0,
+            "still water there"
+        );
+        assert_eq!(landing(near), None);
+    }
+
+    #[test]
     fn a_breakup_throws_five_to_fifteen_fragments_a_few_of_them_falling() {
         let (mut least, mut most, mut fell) = (u32::MAX, 0, 0);
         for seed in 0..200 {
