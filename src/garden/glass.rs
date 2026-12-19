@@ -1022,6 +1022,21 @@ mod tests {
                 // Trees and fiddleheads at the edge, none deep in the bush.
                 assert!(ground.bush_at(p.x, p.z) < 0.97, "{seed}: {p:?}");
             }
+            // Beside the path, so the eye passes close by each form: within 6 m of it.
+            let beside = |k: Kind| {
+                glass
+                    .plants
+                    .iter()
+                    .filter(|p| p.kind == k && near_any(&path, p.x, p.z, 6.0))
+                    .count()
+            };
+            let near = [Kind::Tree, Kind::Fiddlehead, Kind::Bulb].map(beside);
+            eprintln!("seed {seed}: beside the path {near:?}");
+            // Without the path pass no tree stands this close, and few plants of any kind.
+            assert!(
+                near[0] >= 1 && near.iter().sum::<usize>() >= 8,
+                "{seed}: beside the path {near:?}"
+            );
             // Sizes as briefed: trees 2 to 4 m, bulbs low.
             for p in &glass.plants {
                 match p.kind {
@@ -1031,6 +1046,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_bulbs_glow_from_a_heart() {
+        // At night a bulb glows from its heart: without it the bulb is clearly dimmer (its rim
+        // already reaches the ceiling, so the mean tells, not the brightest pixel).
+        let (lit, _) = one_plant(Kind::Bulb, -25.0, 1.6);
+        let (dark, drawn) = one_plant_with(Kind::Bulb, -25.0, 1.6, |glass| {
+            for tube in &mut glass.tubes {
+                tube.look.heart = [0.0; 3];
+            }
+        });
+        assert!(drawn > 40, "{drawn} pixels");
+        let (with, without) = (glass_mean(&lit), glass_mean(&dark));
+        assert!(with > without * 1.08, "heart {with} against none {without}");
     }
 
     #[test]
@@ -1160,7 +1190,18 @@ mod tests {
     /// from `distance` m off at `altitude` degrees of sun: the frame, the depths, and how many
     /// pixels the glass drew.
     fn one_plant(kind: Kind, altitude: f32, distance: f32) -> (Buffers, usize) {
+        one_plant_with(kind, altitude, distance, |_| {})
+    }
+
+    /// One plant of `kind` drawn alone, after `change` has had its way with the glass.
+    fn one_plant_with(
+        kind: Kind,
+        altitude: f32,
+        distance: f32,
+        change: impl Fn(&mut Glass),
+    ) -> (Buffers, usize) {
         let (_, _, _, mut glass) = place(5);
+        change(&mut glass);
         let k = glass
             .plants
             .iter()
