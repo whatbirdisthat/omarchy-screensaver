@@ -506,6 +506,8 @@ pub struct Shower {
     /// King waves rolling in now and then, and whether they come by themselves.
     pub kings: Kings,
     pub kings_scheduled: bool,
+    /// Adaptive quality's share of the run's whitecaps, 0 to 1.
+    pub cap_scale: f32,
     /// A breakup's fragments in flight, and the fallers' splashes on the water.
     pub fragments: Fragments,
     pub ripples: Ripples,
@@ -585,6 +587,7 @@ impl Shower {
             sea: TODAY,
             kings: Kings::new(seed),
             kings_scheduled: true,
+            cap_scale: 1.0,
             fragments: Fragments::default(),
             ripples: Ripples::default(),
             next_shallow,
@@ -1846,8 +1849,13 @@ impl Shower {
             }
         };
         // Surf is always there, so it fades in with the scene.
+        // Whitecaps by quality's share of the run's.
+        let sea = Sea {
+            cap_share: (self.sea.cap_share as f32 * self.cap_scale).round() as u32,
+            ..self.sea
+        };
         self.surf.draw_list(
-            &self.sea,
+            &sea,
             time,
             self.splash.eye(),
             water.map(|c| (c * 1.25).min(255.0) * gain),

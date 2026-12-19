@@ -85,7 +85,7 @@ const BREAKER_MIST: usize = 1;
 /// that surges up in a moment, hangs, then sinks and drifts off as mist; on a cliff a sheet of white water runs up the face for `KING_SHEET.0` s and falls
 /// back by `.1`, `KING_SHEET_HALF` m either side along the shore; and `KING_MIST` puffs of
 /// darker grey mist drift off downwind.
-const MAX_KING_BREAKS: usize = 6;
+pub const MAX_KING_BREAKS: usize = 6;
 const KING_LIFE: f32 = 11.0;
 const KING_DROPS: usize = 12;
 const KING_DROP_LEAST: f32 = 0.9;
@@ -225,6 +225,10 @@ pub struct Splashes {
     pub blocks_drawn: bool,
     /// The wind over the sea, m/s east, up and north: spray and steam drift on it.
     pub wind: [f32; 3],
+    /// Adaptive quality's asks of a king wave's breaks yet to come: at most this many at
+    /// once (those standing live out their lives), and half the spray.
+    pub king_most: usize,
+    pub king_drops_half: bool,
     /// King waves' breaks on the shore, under way.
     kings: [KingBreak; MAX_KING_BREAKS],
 }
@@ -282,6 +286,8 @@ impl Splashes {
             blocks_drawn: true,
             wind: TODAY.wind,
             kings: [KingBreak::default(); MAX_KING_BREAKS],
+            king_most: MAX_KING_BREAKS,
+            king_drops_half: false,
         }
     }
 
@@ -418,17 +424,24 @@ impl Splashes {
             seaward,
             height,
             cliff,
-            KING_DROPS,
+            if self.king_drops_half {
+                KING_DROPS / 2
+            } else {
+                KING_DROPS
+            },
             KING_RISE,
             KING_DROP_LEAST,
             false,
         );
-        let slot = self.kings.iter().position(|k| !k.alive).unwrap_or_else(|| {
-            // The oldest makes way.
-            (0..MAX_KING_BREAKS)
-                .max_by(|&a, &b| self.kings[a].age.total_cmp(&self.kings[b].age))
-                .unwrap_or(0)
-        });
+        let most = self.king_most.min(MAX_KING_BREAKS);
+        let slot = (0..most)
+            .find(|&i| !self.kings[i].alive)
+            .unwrap_or_else(|| {
+                // The oldest makes way.
+                (0..most)
+                    .max_by(|&a, &b| self.kings[a].age.total_cmp(&self.kings[b].age))
+                    .unwrap_or(0)
+            });
         self.kings[slot] = KingBreak {
             alive: true,
             at: point,
@@ -1247,6 +1260,7 @@ fn column(rise: f32, t: f32) -> Column {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const KING_MOST_LOW_TEST: usize = crate::skyfall::quality::KING_MOST_LOW;
 
     #[test]
     fn a_king_breaks_column_surges_up_in_a_moment_then_falls_slowly_and_drifts() {
@@ -1273,6 +1287,38 @@ mod tests {
             "{} {}",
             at(7.5).top,
             at(7.5).drift
+        );
+    }
+
+    #[test]
+    fn under_a_lower_cap_standing_king_breaks_live_out_their_lives() {
+        let mut s = Splashes::new(1);
+        let at = |i: usize| Point {
+            x: i as f64 * 50.0,
+            y: 0.0,
+            z: 1000.0,
+        };
+        for i in 0..MAX_KING_BREAKS {
+            s.king_breaker(at(i), [0.0, -1.0], 3.0, 1.0);
+        }
+        assert_eq!(s.kings.iter().filter(|k| k.alive).count(), MAX_KING_BREAKS);
+        // Older the further in: the oldest under the cap make way first.
+        for (i, k) in s.kings.iter_mut().enumerate() {
+            k.age = 1.0 + i as f32;
+        }
+        let standing: Vec<Point> = s.kings[KING_MOST_LOW_TEST..].iter().map(|k| k.at).collect();
+        s.king_most = KING_MOST_LOW_TEST;
+        for i in 0..KING_MOST_LOW_TEST {
+            s.king_breaker(at(100 + i), [0.0, -1.0], 3.0, 1.0);
+        }
+        // The breaks beyond the cap are untouched; new ones only take the first places.
+        let after: Vec<Point> = s.kings[KING_MOST_LOW_TEST..].iter().map(|k| k.at).collect();
+        assert_eq!(standing, after);
+        assert!(s.kings[KING_MOST_LOW_TEST..].iter().all(|k| k.alive));
+        assert!(
+            s.kings[..KING_MOST_LOW_TEST]
+                .iter()
+                .all(|k| k.at.x >= 100.0 * 50.0)
         );
     }
 

@@ -19,6 +19,7 @@ pub mod mood;
 pub mod noise;
 pub mod palette;
 pub mod profile;
+pub mod quality;
 pub mod ship;
 pub mod sky;
 pub mod splash;
@@ -138,6 +139,10 @@ pub struct Scene {
     targets: Vec<Target>,
     precompute: Duration,
     profile: Option<Profile>,
+    /// Adaptive quality (quality.rs): off unless live or asked for; and where its
+    /// levels have got to: the deck's cover offset as it dissolves.
+    pub quality: quality::Quality,
+    deck_shift: f32,
     /// A view to draw instead of the provisional camera's: tests sweep the horizon with it.
     fixed_view: Option<View>,
     /// Whether to draw the terrain; tests measure the sky's own horizon with it off.
@@ -464,6 +469,8 @@ impl Scene {
             targets: Vec::new(),
             precompute: started.elapsed(),
             profile: Profile::from_env(),
+            quality: quality::Quality::new(quality::Mode::Off),
+            deck_shift: 0.0,
             fixed_view: None,
             terrain_on: true,
             level_cost: [0.0; LEVELS],
@@ -555,6 +562,50 @@ impl Scene {
         self.gaze.look(azimuth, elevation, self.time + SKY_HOLD);
     }
 
+    /// Carries the quality level's asks to the work it lightens, gently: the deck dissolves
+    /// and comes back over `DECK_RAMP` seconds, whitecaps thin over `CAP_RAMP`, and the king
+    /// breaks' cap and spray apply to breaks yet to come.
+    fn apply_quality(&mut self, dt: f32) {
+        let level = self.quality.level();
+        let clear = -clouds::MAX_COVER_SHIFT;
+        self.deck_shift = quality::ramp(
+            self.deck_shift,
+            if level >= 3 { clear } else { 0.0 },
+            clouds::MAX_COVER_SHIFT / quality::DECK_RAMP,
+            dt,
+        );
+        self.shower.cap_scale = quality::ramp(
+            self.shower.cap_scale,
+            if level >= 2 { quality::CAP_LOW } else { 1.0 },
+            (1.0 - quality::CAP_LOW) / quality::CAP_RAMP,
+            dt,
+        );
+        self.shower.splash.king_most = if level >= 1 {
+            quality::KING_MOST_LOW
+        } else {
+            splash::MAX_KING_BREAKS
+        };
+        self.shower.splash.king_drops_half = level >= 1;
+    }
+
+    /// Each cloud layer's cover offset: the reel's, and the deck's as quality dissolves it.
+    fn covers(&self, time: f64) -> [f32; 4] {
+        let base = self.cover_shift(time);
+        let mut covers = [base; 4];
+        covers[clouds::DECK] = (base + self.deck_shift).max(-clouds::MAX_COVER_SHIFT);
+        covers
+    }
+
+    /// The cloud layers drawn: the run's, less the deck once quality has cleared it.
+    fn cloud_layers(&self) -> u8 {
+        let layers = self.clouds.layers();
+        if self.deck_shift <= -clouds::MAX_COVER_SHIFT {
+            layers & !(1 << clouds::DECK)
+        } else {
+            layers
+        }
+    }
+
     /// The clouds' cover offset: the reel clears them, then lets them back from
     /// `CLEAR_UNTIL.0` to `CLEAR_UNTIL.1`; otherwise none.
     fn cover_shift(&self, time: f64) -> f32 {
@@ -633,6 +684,7 @@ impl Scene {
 
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
+        self.apply_quality(dt as f32);
         let slams = self.ship.slams;
         self.ship.kings = self.shower.kings.waves;
         self.ship.step(self.time, dt, &self.shower.rings);
@@ -690,8 +742,8 @@ impl Scene {
                 m.azimuth,
                 m.tan_el,
                 &Clouds::drift(time),
-                [self.cover_shift(time); 4],
-                self.clouds.layers(),
+                self.covers(time),
+                self.cloud_layers(),
             ),
             _ => 1.0,
         }
@@ -766,7 +818,7 @@ impl Scene {
         let index = self.target_index(width, height, margin);
         let (heavens, clouds, halo) = (&self.heavens, &self.clouds, &self.halo);
         let real_sun = self.sun;
-        let cover = self.cover_shift(time);
+        let (covers, cloud_layers) = (self.covers(time), self.cloud_layers());
         let terrain_store = &self.terrain;
         // Canvas-resolution projection onto the frame, margin and all.
         let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
@@ -881,14 +933,14 @@ impl Scene {
         let (sun_sin, sun_cos) = real_sun.azimuth.sin_cos();
         let (qw, qh) = target.quarter_size;
         let cloud_frame = CloudFrame {
-            cover: [cover; 4],
+            cover: covers,
             projector: quarter_projector,
             drift: Clouds::drift(time),
             sun: (sun.x / 2.0, sun.y / 2.0),
             sun_radius: sun.radius / 2.0,
             sun_heading: [sun_sin, sun_cos],
             rows: cloud_rows(target.frames, turning),
-            layers: clouds.layers(),
+            layers: cloud_layers,
             virga: if self.virga_on { mood.virga } else { 0.0 },
             virga_fall: clouds::virga_fall(time),
             lights: cloud_lights,
@@ -1288,6 +1340,7 @@ impl Scene {
         if let Some(profile) = &mut self.profile {
             profile.record(sample);
         }
+        self.quality.observe(time, ms(frame_started));
         Ok(())
     }
 
@@ -2380,6 +2433,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adaptive_quality_is_off_unless_live_or_asked_and_level_0_changes_nothing() {
+        let scene = Scene::new(3);
+        assert_eq!(scene.quality.mode, quality::Mode::Off);
+        // Level 0 asks for nothing: the deck as it is, every whitecap, every king break.
+        let mut fixed = Scene::new(3);
+        fixed.quality = quality::Quality::new(quality::Mode::Fixed(0));
+        for _ in 0..(20 * 30) {
+            fixed.step(1.0 / 30.0);
+        }
+        assert_eq!(fixed.covers(fixed.time), [0.0; 4]);
+        assert_eq!(fixed.cloud_layers(), fixed.clouds.layers());
+        assert_eq!(fixed.shower.cap_scale, 1.0);
+        assert_eq!(fixed.shower.splash.king_most, splash::MAX_KING_BREAKS);
+    }
+
+    #[test]
+    fn at_its_lowest_level_the_deck_dissolves_gradually_then_is_not_drawn() {
+        let seed = (1..).find(|&s| Clouds::has_deck(s)).unwrap();
+        let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+        assert!(scene.clouds.deck, "seed {seed} has a deck");
+        scene.quality = quality::Quality::new(quality::Mode::Fixed(3));
+        let dt = 1.0 / 30.0;
+        let mut last = 0.0f32;
+        for i in 1..=(20 * 30) {
+            scene.step(dt);
+            let deck = scene.covers(scene.time)[clouds::DECK];
+            // Never faster than clear in `DECK_RAMP` seconds: no pop.
+            assert!(
+                last - deck <= clouds::MAX_COVER_SHIFT / quality::DECK_RAMP * dt as f32 * 1.01,
+                "{i}: {last} -> {deck}"
+            );
+            last = deck;
+            let t = i as f32 * dt as f32;
+            if t < quality::DECK_RAMP - 0.5 {
+                assert!(
+                    scene.cloud_layers() & (1 << clouds::DECK) != 0,
+                    "{t}: dropped early"
+                );
+            }
+        }
+        // Clear, and no longer drawn at all; the other layers as they were.
+        assert_eq!(last, -clouds::MAX_COVER_SHIFT);
+        assert_eq!(scene.cloud_layers(), 0b111);
+        assert_eq!(scene.covers(scene.time)[0], 0.0);
+        // Back at full quality, it comes back the same way.
+        scene.quality = quality::Quality::new(quality::Mode::Fixed(0));
+        scene.step(dt);
+        assert!(scene.cloud_layers() & (1 << clouds::DECK) != 0);
+        assert!(scene.covers(scene.time)[clouds::DECK] < -clouds::MAX_COVER_SHIFT * 0.95);
+    }
+
+    #[test]
+    fn at_level_two_the_whitecaps_thin_over_their_ramp() {
+        let mut scene = Scene::new(3);
+        scene.quality = quality::Quality::new(quality::Mode::Fixed(2));
+        let dt = 1.0 / 30.0;
+        for _ in 0..(10 * 30) {
+            scene.step(dt);
+        }
+        let half = scene.shower.cap_scale;
+        assert!((half - 0.8).abs() < 0.01, "{half}");
+        for _ in 0..(15 * 30) {
+            scene.step(dt);
+        }
+        assert_eq!(scene.shower.cap_scale, quality::CAP_LOW);
+        assert_eq!(scene.shower.splash.king_most, quality::KING_MOST_LOW);
     }
 
     #[test]

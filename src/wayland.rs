@@ -327,6 +327,10 @@ impl App {
             None => {
                 let mut animation =
                     Animation::new(self.input.clone(), self.options.clone(), cols, rows)?;
+                // Live, adaptive quality watches the frames unless SKYFALL_QUALITY says.
+                if let Some(scene) = animation.scene_mut() {
+                    scene.quality = crate::skyfall::quality::Quality::from_env(true);
+                }
                 // The overlay is opaque from its first commit, so that commit needs the first frame on it.
                 animation.advance()?;
                 self.animation = Some(animation);

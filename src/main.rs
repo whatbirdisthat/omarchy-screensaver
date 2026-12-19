@@ -78,6 +78,11 @@ fn run_headless(options: Options, input: String) -> Result<i32> {
     impact_from_env(&mut animation, frame_count);
     look_from_env(&mut animation);
     event_from_env(&mut animation, frame_count);
+    // Adaptive quality: off headless, so a dump is the same on any machine, unless
+    // SKYFALL_QUALITY asks (auto, or a level 0 to 3).
+    if let Some(scene) = animation.scene_mut() {
+        scene.quality = skyfall::quality::Quality::from_env(false);
+    }
     if animation.is_scene() {
         return run_headless_scene(animation, frame_count, size);
     }
@@ -153,6 +158,18 @@ fn run_headless_scene(
     );
     if let Some(profile) = animation.scene_mut().and_then(|scene| scene.profile()) {
         print!("{}", profile.report());
+    }
+    // Frames whose work missed a 30 fps frame, and where adaptive quality got to.
+    let budget = Duration::from_secs_f32(skyfall::quality::BUDGET_MS / 1000.0);
+    let overruns = times.iter().filter(|t| **t > budget).count();
+    if let Some(scene) = animation.scene_mut() {
+        println!(
+            "overruns={overruns} of {frame_count} (over {:.1} ms) quality={:?} level={} changes={}",
+            skyfall::quality::BUDGET_MS,
+            scene.quality.mode,
+            scene.quality.level(),
+            scene.quality.changes,
+        );
     }
     if let Some(path) = env::var_os("SSAVER_DUMP_PPM") {
         write_ppm(Path::new(&path), &canvas, width, height)?;
