@@ -20,6 +20,8 @@ const CAP_LIFE: (f32, f32) = (1.0, 3.0);
 /// A crest this high (m) and this steep breaks.
 const CAP_CREST: f32 = 0.5;
 const CAP_STEEP: f32 = 0.10;
+/// No crest stands this high (m): with `CAP_CREST`, the heights a whitecap can have.
+const CAP_HIGHEST: f32 = 50.0;
 /// Shoreline samples: `SHORES` bearings evenly round the cove's land arc from its centre,
 /// each looked for out to `SHORE_SEARCH` metres from the centre, a few new ones a step.
 const SHORES: usize = 64;
@@ -71,6 +73,9 @@ pub struct Surf {
     pub king_cliff_breaks: u32,
     /// The time of the last step, for crests passing between steps.
     last: f64,
+    /// Whether whitecaps behind the eye skip their slope: always, but for a test that
+    /// checks the skip changes nothing.
+    cull_behind: bool,
 }
 
 impl Default for Surf {
@@ -84,6 +89,7 @@ impl Default for Surf {
             king_breaks: 0,
             king_cliff_breaks: 0,
             last: f64::NAN,
+            cull_behind: true,
         }
     }
 }
@@ -263,6 +269,20 @@ impl Surf {
                 if dx * dx + dz * dz > CAP_REACH * CAP_REACH {
                     continue;
                 }
+                // Behind the eye at both ends of the heights it could have, it is behind at
+                // all of them (its depth is linear in height, and only behind the eye is a
+                // point not placed): nothing to draw, so skip its slope, the costly part.
+                if self.cull_behind
+                    && place(Point { x, y: CAP_CREST, z }).is_none()
+                    && place(Point {
+                        x,
+                        y: CAP_HIGHEST,
+                        z,
+                    })
+                    .is_none()
+                {
+                    continue;
+                }
                 let (height, gx, gz) = sea.slope_at(x, z, time);
                 if height < CAP_CREST || gx.hypot(gz) < CAP_STEEP {
                     continue;
@@ -398,6 +418,52 @@ fn find_shore(index: i64, terrain: &Terrain) -> Shore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipping_whitecaps_behind_the_eye_draws_exactly_the_same() {
+        // Views turned all round, pitched up, level and down, on a fresh run's sea (many
+        // caps): the list with the skip is the list without it, item for item.
+        let sea = world::TODAY.with_wind(0.7, 9.0);
+        let eye = Point {
+            x: 0.0,
+            y: 30.0,
+            z: 0.0,
+        };
+        let mut with = Surf::default();
+        let mut without = Surf {
+            cull_behind: false,
+            ..Surf::default()
+        };
+        let push = |out: &mut Vec<Draw>, d: Draw| out.push(d);
+        let mut drawn = 0;
+        for k in 0..24 {
+            let (sy, cy) = (k as f32 * 0.7).sin_cos();
+            let (sp, cp) = ([-0.5f32, 0.0, 0.3][k % 3]).sin_cos();
+            let place = |p: Point| {
+                let (rx, ry, rz) = (p.x as f32, p.y - 30.0, p.z as f32);
+                let (right, forward) = (rx * cy - rz * sy, rx * sy + rz * cy);
+                let depth = ry * sp + forward * cp;
+                let rise = ry * cp - forward * sp;
+                (depth >= 1.0).then(|| {
+                    (
+                        960.0 + 1371.0 * right / depth,
+                        756.0 - 1371.0 * rise / depth,
+                        depth,
+                    )
+                })
+            };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let time = 30.0 + k as f64;
+            for (surf, out) in [(&mut with, &mut a), (&mut without, &mut b)] {
+                surf.draw_list(
+                    &sea, time, eye, [200.0; 3], [200.0; 3], 1.0, &place, out, &push,
+                );
+            }
+            assert_eq!(a, b, "view {k}");
+            drawn += a.len();
+        }
+        assert!(drawn > 200, "{drawn}");
+    }
 
     #[test]
     fn whitecaps_show_round_the_eye() {
