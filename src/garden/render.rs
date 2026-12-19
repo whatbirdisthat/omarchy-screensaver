@@ -1,6 +1,6 @@
 //! Drawing the garden, the skyfall way: the sky and the land in chunky 2x2 pixels at half the
 //! output's resolution with a depth per pixel, doubled into the canvas, then full-resolution
-//! anti-aliased (Wu) lines for the clearing's contours and the stones' outlines, depth-tested
+//! anti-aliased (Wu) lines for the stones' outlines and the ash limbs, depth-tested
 //! against the land, and the clock on top. Buffers are made at a new size; a frame allocates
 //! nothing.
 
@@ -14,6 +14,7 @@ use super::{
     camera::{Drift, Pose},
     clouds,
     flora::Segment,
+    glass,
     heavens::{self, SkyGlow},
     pool::Pool,
     scene::{Ground, Stone, Wall},
@@ -168,10 +169,14 @@ pub(super) const NEAR: f32 = 0.15;
 const FAR: f32 = 1200.0;
 /// Sky pixels whose clouds are sampled at a time.
 const CLOUD_CHUNK: usize = 128;
+/// The veins on the ground glow out to VEIN_REACH metres, fully within VEIN_FULL; their light
+/// and the moss pools', sRGB at full glow.
+const VEIN_REACH: f32 = 30.0;
+const VEIN_FULL: f32 = 10.0;
+const VEIN: [f32; 3] = [14.0, 52.0, 50.0];
+const MOSS: [f32; 3] = [12.0, 34.0, 16.0];
 /// The most threads the land march uses.
 pub const MAX_THREADS: usize = 4;
-/// Contours further than this are not drawn.
-const CONTOUR_RANGE: f32 = 75.0;
 /// The sky's wash, glow and all, eases off above SKY_KNEE luma towards SKY_CEILING: a large
 /// glowing area keeps to the 33-35 % rule whatever the light's own peak.
 const SKY_KNEE: f32 = 0.27;
@@ -771,8 +776,10 @@ impl March<'_> {
     /// Gives the lowest row left open, and the samples taken.
     fn column(&self, x: usize, mut put: impl FnMut(usize, u32, f32)) -> (usize, u32) {
         let (view, light, ground, h) = (self.view, self.light, self.ground, self.h);
-        let clearing = [70.0f32, 80.0, 52.0].map(|c| c / 128.0);
-        let bush = [40.0f32, 58.0, 48.0].map(|c| c / 128.0);
+        // Dark earth in the clearing, the bush beyond near-silhouette.
+        let clearing = [34.0f32, 27.0, 24.0].map(|c| c / 128.0);
+        let bush = [16.0f32, 20.0, 19.0].map(|c| c / 128.0);
+        let emit = glass::emission(light.altitude);
         let u = view.across(x as f32 + 0.5);
         let dir = [
             view.forward[0] + view.right[0] * u,
@@ -801,10 +808,20 @@ impl March<'_> {
                 let (normal, b, tone) = ground.texel(wx, wz);
                 let albedo = mix(clearing, bush, b).map(|c| c * (1.0 + 0.2 * tone));
                 let lit = dot(normal, light.towards_sun).max(0.0);
-                let shade = std::array::from_fn(|i| {
+                let mut shade: [f32; 3] = std::array::from_fn(|i| {
                     albedo[i]
                         * (light.ambient[i] * (0.75 + 0.25 * normal[1]) + light.direct[i] * lit)
                 });
+                // The mycelium veins and the pools of moss light, glowing with the dark; the
+                // veins fade out with distance before their detail would shimmer.
+                if b < 0.97 && z < VEIN_REACH {
+                    let (vein, moss) = ground.glow_at(wx, wz);
+                    let near = ((VEIN_REACH - z) / (VEIN_REACH - VEIN_FULL)).clamp(0.0, 1.0);
+                    let k = emit * (1.0 - b);
+                    for (i, c) in shade.iter_mut().enumerate() {
+                        *c += k * (VEIN[i] * vein * near + MOSS[i] * moss);
+                    }
+                }
                 let colour = haze(shade, light, z);
                 let top = row.max(0.0).ceil() as usize;
                 let bottom = (open as usize).min(h);
@@ -1111,8 +1128,8 @@ pub(super) fn fill(
     }
 }
 
-/// Lines on the full-resolution canvas: the clearing's contours, the stones' and rocks'
-/// outlines, and the plants' fronds and limbs, hidden where something stands nearer.
+/// Lines on the full-resolution canvas: the wall stones' outlines and the ash's limbs, hidden
+/// where something stands nearer.
 #[allow(clippy::too_many_arguments)]
 pub fn lines(
     canvas: &mut [u8],
@@ -1120,8 +1137,7 @@ pub fn lines(
     buffers: &Buffers,
     view: &View,
     light: &Light,
-    contours: &[[[f32; 3]; 2]],
-    things: (&Wall, &[Stone], &[Segment]),
+    things: (&Wall, &[Segment]),
     pool: &Pool,
 ) {
     // Bands of canvas rows, a share each: every share draws every line, clipped to its rows,
@@ -1140,7 +1156,7 @@ pub fn lines(
     let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
     pool.run(&|k| {
         if let Some(mut band) = take(&bands, k) {
-            lines_in(&mut band, buffers, view, light, contours, things);
+            lines_in(&mut band, buffers, view, light, things);
         }
     });
 }
@@ -1151,8 +1167,7 @@ fn lines_in(
     buffers: &Buffers,
     view: &View,
     light: &Light,
-    contours: &[[[f32; 3]; 2]],
-    (wall, rocks, segments): (&Wall, &[Stone], &[Segment]),
+    (wall, segments): (&Wall, &[Segment]),
 ) {
     let (hw, depth) = (buffers.fb.width, &buffers.depth);
     let visible = |x: usize, y: usize, d: f32| {
@@ -1190,7 +1205,6 @@ fn lines_in(
             &visible,
         );
     };
-    let contour_colour = mix(light.line, light.ambient, 0.55);
     let fade = |colour: [f32; 3], range: f32| {
         move |z: f32| {
             let near = (1.0 - z / range).clamp(0.0, 1.0);
@@ -1201,26 +1215,12 @@ fn lines_in(
             )
         }
     };
-    let contour_at = fade(contour_colour, CONTOUR_RANGE);
-    let range2 = CONTOUR_RANGE * CONTOUR_RANGE;
-    for [a, b] in contours {
-        let (dx, dz) = (a[0] - view.eye[0], a[2] - view.eye[2]);
-        if dx * dx + dz * dz > range2 {
-            continue;
-        }
-        let (ca, cb) = (view.camera(*a), view.camera(*b));
-        // Behind the eye, or outside the field: skip early.
-        if ca[2] < NEAR && cb[2] < NEAR {
-            continue;
-        }
-        draw(band, ca, cb, &contour_at);
-    }
     // Stones are outlined where they turn away from the eye, round their tops and at their
     // feet, never across their facets: a little lighter than the face beside the line, and
     // mossy green-grey along the top, so they read as weathered stone and not as crates.
     const R: usize = Stone::RING;
     let rim_moss = [0.58f32, 0.7, 0.52];
-    for stone in wall.stones.iter().chain(rocks) {
+    for stone in &wall.stones {
         if !ahead(view, stone) {
             continue;
         }
@@ -1636,8 +1636,7 @@ mod tests {
                 &buffers,
                 &view,
                 &light,
-                &[],
-                (&wall, &[], &[]),
+                (&wall, &[]),
                 &Pool::new(1),
             );
             for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
@@ -1662,17 +1661,40 @@ mod tests {
         );
     }
 
+    /// A fan of `colour` segments on the ground ahead of `pose`, for the line tests.
+    fn lines_ahead(
+        pose: &super::super::camera::Pose,
+        ground: &super::super::scene::Ground,
+        colour: [f32; 3],
+    ) -> Vec<Segment> {
+        (0..24)
+            .map(|k| {
+                let bearing = pose.yaw + (k as f32 - 11.5) * 0.04;
+                let (s, c) = bearing.sin_cos();
+                let at = |d: f32| {
+                    let (x, z) = (pose.x + s * d, pose.z + c * d);
+                    [x, ground.land(x, z) + 0.05, z]
+                };
+                Segment {
+                    a: at(3.0 + 0.5 * k as f32),
+                    b: at(6.0 + k as f32),
+                    colour,
+                    range: 60.0,
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn lines_and_the_doubling_are_the_same_on_any_number_of_threads() {
         use super::super::{
             camera::Drift,
-            scene::{Ground, Wall, contours},
+            scene::{Ground, Wall},
             sky::light,
         };
         let ground = Ground::new(5);
         let drift = Drift::along(5, f64::from(ground.contour_bearing()));
         let wall = Wall::new(5, &ground, &drift);
-        let lines_on_ground = contours(&ground, 40.0);
         let (width, height) = (641, 361);
         for k in 0..3 {
             let pose = drift.pose(f64::from(k) * 53.0, |x, z| ground.land(x, z));
@@ -1684,6 +1706,7 @@ mod tests {
             stones(&mut buffers, &view, &light, &wall.stones);
             let mut alone = vec![0u8; width * height * 4];
             buffers.fb.upscale_into(&mut alone, width, height, 1);
+            let ahead = lines_ahead(&pose, &ground, [200.0; 3]);
             let drawn = |canvas: &mut Vec<u8>, pool: &Pool| {
                 lines(
                     canvas,
@@ -1691,8 +1714,7 @@ mod tests {
                     &buffers,
                     &view,
                     &light,
-                    &lines_on_ground,
-                    (&wall, &[], &[]),
+                    (&wall, &ahead),
                     pool,
                 );
             };
@@ -1720,14 +1742,13 @@ mod tests {
     fn lines_stay_under_the_sky_ceiling_at_golden_hour() {
         use super::super::{
             camera::Drift,
-            scene::{Ground, Wall, contours},
+            scene::{Ground, Wall},
             sky::light,
         };
         use crate::skyfall::palette::luma_stats;
         let ground = Ground::new(5);
         let drift = Drift::along(5, f64::from(ground.contour_bearing()));
         let wall = Wall::new(5, &ground, &drift);
-        let lines_on_ground = contours(&ground, 40.0);
         let mut brightest = 0.0f32;
         for k in 0..4 {
             // The sun low behind the eye, lighting the hillside's lines their brightest.
@@ -1737,14 +1758,15 @@ mod tests {
             buffers.fit(640, 360);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
             let mut canvas = vec![0u8; 640 * 360 * 4];
+            // Lines far brighter than any the garden draws: the ceiling holds them.
+            let ahead = lines_ahead(&pose, &ground, [255.0; 3]);
             lines(
                 &mut canvas,
                 (640, 360),
                 &buffers,
                 &view,
                 &light,
-                &lines_on_ground,
-                (&wall, &[], &[]),
+                (&wall, &ahead),
                 &Pool::new(1),
             );
             brightest = brightest.max(luma_stats(&canvas).max as f32);
