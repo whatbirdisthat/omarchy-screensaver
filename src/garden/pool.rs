@@ -2,12 +2,40 @@
 //! across all of them and the calling thread together. A job borrows the frame: `run` returns
 //! only once every worker has finished it. No thread is spawned and nothing is allocated per
 //! job, so a frame's threads cost neither spawn jitter nor allocations.
+//!
+//! Between jobs a worker, and the caller waiting on them, spin for a moment before they sleep:
+//! a frame's jobs come close together, and a thread woken from sleep can take longer to come
+//! back than a small job takes to do.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+
+/// How long a worker waits awake for the next job, and the caller for the workers, before
+/// sleeping.
+const SPIN: Duration = Duration::from_micros(500);
+
+/// Spins until `ready()` or SPIN has passed: whether it was ready.
+fn spin_for(ready: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        for _ in 0..64 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() >= SPIN {
+            return ready();
+        }
+    }
+}
 
 /// A job's work, called once with each share's index.
 type Work<'a> = dyn Fn(usize) + Sync + 'a;
@@ -36,6 +64,9 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     done: Condvar,
+    /// The state's round and workers left, as the spinning read them without the lock.
+    posted: AtomicU64,
+    left: AtomicUsize,
 }
 
 impl Shared {
@@ -93,9 +124,12 @@ impl Pool {
             state.round = state.round.wrapping_add(1);
             state.left = self.workers.len();
             state.panicked = false;
+            self.shared.left.store(state.left, Ordering::Release);
+            self.shared.posted.store(state.round, Ordering::Release);
         }
         self.shared.wake.notify_all();
         let mine = catch_unwind(AssertUnwindSafe(|| work(0)));
+        spin_for(|| self.shared.left.load(Ordering::Acquire) == 0);
         let mut state = self.shared.lock();
         while state.left > 0 {
             state = self
@@ -119,6 +153,7 @@ fn work(shared: &Shared, index: usize) {
     let mut seen = 0u64;
     loop {
         let job = {
+            spin_for(|| shared.posted.load(Ordering::Acquire) != seen);
             let mut state = shared.lock();
             while state.round == seen && !state.quit {
                 state = shared.wake.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -136,6 +171,7 @@ fn work(shared: &Shared, index: usize) {
         let mut state = shared.lock();
         state.panicked |= !ok;
         state.left -= 1;
+        shared.left.store(state.left, Ordering::Release);
         if state.left == 0 {
             shared.done.notify_one();
         }
@@ -155,7 +191,6 @@ impl Drop for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn every_share_runs_once_a_job_and_borrows_the_callers_data() {

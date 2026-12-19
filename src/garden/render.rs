@@ -977,6 +977,62 @@ pub fn upscale(fb: &Fb, canvas: &mut [u8], width: usize, height: usize, pool: &P
     });
 }
 
+/// Half-resolution rows a chunk of [`upscale_finishing`] at the least: two quarter-resolution
+/// rows, so a chunk holds whole blocks of the bloom's gather.
+const FINISH_ROWS: usize = 8;
+/// The most chunks [`upscale_finishing`] deals out.
+const MOST_FINISH: usize = 192;
+
+/// What [`upscale_finishing`] runs on each chunk before doubling it: its first half-resolution
+/// row, its rows, and its share of the two quarter-resolution buffers.
+pub type Finish<'a, A, B> = dyn Fn(usize, &mut [u32], (&mut [A], &mut [B])) + Sync + 'a;
+
+/// As [`upscale`], but in chunks of whole half-resolution rows dealt round-robin, each first
+/// finished by `finish` (the fog laid on, the glow gathered) while it is at hand, then
+/// doubled. `quarter` are two buffers of quarter-resolution rows `quarter_width` wide, handed
+/// out alongside: a chunk of half-resolution rows gets the quarter-resolution rows they fall
+/// in. Either may be empty.
+pub fn upscale_finishing<A: Send, B: Send>(
+    (fb, canvas): (&mut Fb, &mut [u8]),
+    (width, height): (usize, usize),
+    pool: &Pool,
+    (a, b, quarter_width): (&mut [A], &mut [B], usize),
+    finish: &Finish<'_, A, B>,
+) {
+    let (fw, fh) = (fb.width, fb.height);
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    let rows = FINISH_ROWS * fh.div_ceil(FINISH_ROWS * MOST_FINISH).max(1);
+    let quarter = rows / FINISH_ROWS * 2 * quarter_width.max(1);
+    let mut canvas = canvas[..row_bytes * height].chunks_mut(2 * rows * row_bytes);
+    let mut pixels = fb.pixels[..fw * fh].chunks_mut(rows * fw);
+    let mut a = a.chunks_mut(quarter);
+    let mut b = b.chunks_mut(quarter);
+    let slots: [_; MOST_FINISH] = std::array::from_fn(|_| {
+        Mutex::new(
+            pixels
+                .next()
+                .zip(canvas.next())
+                .map(|(p, c)| (p, c, a.next(), b.next())),
+        )
+    });
+    let shares = pool.shares().clamp(1, MAX_THREADS);
+    pool.run(&|k| {
+        for c in (k..MOST_FINISH).step_by(shares) {
+            if let Some((pixels, canvas, a, b)) = take(&slots, c) {
+                finish(
+                    c * rows,
+                    pixels,
+                    (a.unwrap_or_default(), b.unwrap_or_default()),
+                );
+                upscale_rows(pixels, fw, canvas, width, 0);
+            }
+        }
+    });
+}
+
 /// Share `k`'s part of a job, handed over once: nothing if there is no such share.
 pub(super) fn take<T>(slots: &[Mutex<Option<T>>], k: usize) -> Option<T> {
     slots
@@ -1450,6 +1506,56 @@ fn lines_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_finishing_upscale_finishes_each_row_once_then_doubles_it() {
+        for (width, height) in [(641usize, 361usize), (64, 2), (1920, 1080)] {
+            let (fw, fh) = (width.div_ceil(2), height.div_ceil(2));
+            let mut fb = Fb {
+                width: fw,
+                height: fh,
+                pixels: vec![0; fw * fh],
+            };
+            for (i, p) in fb.pixels.iter_mut().enumerate() {
+                *p = 0xff00_0000 | (i as u32).wrapping_mul(2_654_435_761) >> 8;
+            }
+            let qw = fw.div_ceil(4);
+            let copy = |fb: &Fb| Fb {
+                width: fb.width,
+                height: fb.height,
+                pixels: fb.pixels.clone(),
+            };
+            let mut counts = vec![0u32; qw * fh.div_ceil(4)];
+            let mut opens = vec![0u8; counts.len()];
+            for shares in [1, 3, 4] {
+                let mut done = copy(&fb);
+                done.pixels.iter_mut().for_each(|p| *p ^= 0x0000_ff00);
+                let mut want = vec![0u8; width * height * 4];
+                upscale(&done, &mut want, width, height, &Pool::new(1));
+                let mut work = copy(&fb);
+                let mut got = vec![0u8; width * height * 4];
+                counts.fill(0);
+                upscale_finishing(
+                    (&mut work, &mut got),
+                    (width, height),
+                    &Pool::new(shares),
+                    (&mut counts, &mut opens, qw),
+                    &|first, rows, (counts, _)| {
+                        assert_eq!(first % 8, 0);
+                        for (r, row) in rows.chunks_mut(fw).enumerate() {
+                            row.iter_mut().for_each(|p| *p ^= 0x0000_ff00);
+                            // Each row finds its own quarter-resolution row in the chunk.
+                            counts[r / 4 * qw] += 1;
+                        }
+                    },
+                );
+                assert!(got == want, "{width}x{height} on {shares}");
+                for (q, row) in counts.chunks(qw).enumerate() {
+                    assert_eq!(row[0] as usize, (fh - 4 * q).min(4), "quarter row {q}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_sky_eases_off_smoothly_under_its_ceiling() {
