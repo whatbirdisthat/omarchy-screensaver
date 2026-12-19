@@ -79,7 +79,7 @@ pub struct Garden {
     bloom: bloom::Bloom,
     /// The time in those three over the frames profiled, for the report: fog, shafts, bloom;
     /// and how many frames.
-    atmosphere_ms: [f64; 3],
+    atmosphere_ms: [f64; 4],
     atmosphere_frames: u32,
     /// Frames the atmosphere has been worked out for: its passes alternate rows.
     atmosphere_tick: u64,
@@ -260,7 +260,7 @@ impl Garden {
             fog,
             shafts: shafts::Shafts::new(),
             bloom: bloom::Bloom::new(),
-            atmosphere_ms: [0.0; 3],
+            atmosphere_ms: [0.0; 4],
             atmosphere_frames: 0,
             atmosphere_tick: 0,
             clouds: clouds::Sky::new(seed),
@@ -531,14 +531,16 @@ impl Garden {
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
         // The bloom round what glows, the shafts toward the moon or the low sun, and the fog,
-        // laid over the frame together before it is doubled.
+        // laid over the frame together as it is doubled, while the frame's own glow is
+        // gathered for the next.
         // Each pass works half its rows a frame, alternately: all of them on the first.
         let parity = (self.atmosphere_tick > 0).then_some((self.atmosphere_tick & 1) as usize);
         self.atmosphere_tick += 1;
         let started = Instant::now();
-        let shafts_due = shafts::strength(&light, self.time) > 0.0;
-        self.bloom
-            .gather(&self.buffers, (&light, shafts_due), parity, &self.pool);
+        // Sized before anything reads its size, so all fit on the first frame.
+        let half = (self.buffers.fb.width, self.buffers.fb.height);
+        self.bloom.fit(half);
+        self.bloom.settle(&self.pool);
         let bloom_ms = ms(started);
         let started = Instant::now();
         self.shafts
@@ -553,19 +555,50 @@ impl Garden {
             parity,
             &self.pool,
         );
-        self.fog.compose(&mut self.buffers, &light, &self.pool);
+        self.fog.settle(&light);
         let fog_ms = ms(started);
+        let started = Instant::now();
+        let shafts_due = shafts::strength(&light, self.time) > 0.0;
+        let gather = self.bloom.plan(half, (&light, shafts_due), parity);
+        let quarter_width = self.bloom.width;
+        let (glow, open) = match gather {
+            Some(_) => self.bloom.sums(),
+            None => (&mut [][..], &mut [][..]),
+        };
+        let (fog, depth) = (&self.fog, &self.buffers.depth);
+        render::upscale_finishing(
+            (&mut self.buffers.fb, canvas),
+            (width, height),
+            &self.pool,
+            (glow, open, quarter_width),
+            &|first, rows, (glow, open)| {
+                for (r, row) in rows.chunks_mut(half.0).enumerate() {
+                    let y = first + r;
+                    // The glow gathered before the fog is laid on.
+                    if let Some(gather) = gather {
+                        let q = (r / bloom::DIV) * quarter_width;
+                        let span = q..q + quarter_width;
+                        gather.row(
+                            y,
+                            (row, &depth[y * half.0..(y + 1) * half.0]),
+                            (&mut glow[span.clone()], &mut open[span]),
+                        );
+                    }
+                    fog.blend(y, row);
+                }
+            },
+        );
+        let finish_ms = ms(started);
         if self.profile.is_some() {
             self.atmosphere_frames += 1;
             for (total, t) in self
                 .atmosphere_ms
                 .iter_mut()
-                .zip([fog_ms, shafts_ms, bloom_ms])
+                .zip([fog_ms, shafts_ms, bloom_ms, finish_ms])
             {
                 *total += f64::from(t);
             }
         }
-        render::upscale(&self.buffers.fb, canvas, width, height, &self.pool);
         mark(Stage::Compose, &mut sample);
         // The stars, the planets, the figures and the moon, where the sky shows.
         let clear = (1.0 - light.fog.powf(0.6)) * self.clouds.showing;
@@ -637,7 +670,10 @@ impl Drop for Garden {
     fn drop(&mut self) {
         if self.profile.is_some() {
             let frames = f64::from(self.atmosphere_frames.max(1));
-            for (name, total) in ["fog", "shafts", "bloom"].iter().zip(self.atmosphere_ms) {
+            for (name, total) in ["fog", "shafts", "bloom", "finish"]
+                .iter()
+                .zip(self.atmosphere_ms)
+            {
                 eprintln!("profile stage=garden.{name} avg_ms={:.3}", total / frames);
             }
         }
