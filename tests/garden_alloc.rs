@@ -85,6 +85,18 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "by night, the lights aloft"
     );
+    // The creatures among the lights, every event in turn: a swarm, a crossing, a cascade and
+    // the spores, 13 + 3 + 7 + 3 + 10 + 3 + 14 seconds of frames.
+    garden.showcase();
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 560),
+        0,
+        "by night, the creatures and their events"
+    );
+    // Positive control: those frames moved and drew the creatures, through every event.
+    let (out, begun) = garden.creatures();
+    assert!(out >= 20, "only {out} creatures out");
+    assert_eq!(begun, 4, "{begun} events begun");
     // 2027-01-22 23:30 AEDT: a full moon up, its halo and its light on the land.
     garden.pin_time(1800621000.0);
     assert_eq!(

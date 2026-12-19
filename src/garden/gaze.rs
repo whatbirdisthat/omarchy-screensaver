@@ -70,6 +70,8 @@ pub struct Gaze {
     plan: Option<Plan>,
     /// A gaze forced for dumps: held from the start to its end time, then eased down.
     forced: Option<Plan>,
+    /// No gaze starts before this, scene seconds: a showcase's events have the first minute.
+    not_before: f64,
 }
 
 /// A small integer hash, as 0..1.
@@ -154,6 +156,11 @@ impl Gaze {
         });
     }
 
+    /// Keeps the eye down until `time`, scene seconds.
+    pub fn hold_off(&mut self, time: f64) {
+        self.not_before = time;
+    }
+
     /// Makes the plan for the period `time` falls in, once, reading the sky through `sky`.
     /// `drift` is the pose the gaze leaves from, for how far it has to turn.
     pub fn plan(&mut self, time: f64, drift: &Pose, choose: impl FnOnce() -> Option<Target>) {
@@ -163,7 +170,8 @@ impl Gaze {
         }
         self.period = Some(period);
         let seed = (period as u32).wrapping_mul(0x9e37_79b9);
-        let start = period as f64 * PERIOD + EARLIEST + EARLIEST_SPREAD * unit(seed);
+        let start =
+            (period as f64 * PERIOD + EARLIEST + EARLIEST_SPREAD * unit(seed)).max(self.not_before);
         let hold = HOLD + HOLD_SPREAD * unit(seed ^ 0x5bd1_e995);
         self.plan = choose().map(|target| {
             let lift = f64::from(target.pitch - drift.pitch.to_degrees()).abs();
@@ -411,5 +419,39 @@ mod tests {
         let up = gaze.turn(10.0, pose);
         assert!((up.pitch.to_degrees() - 50.0).abs() < 1e-3);
         assert!(!gaze.active(30.0 + LONGEST + 0.1));
+    }
+
+    #[test]
+    fn held_off_the_eye_stays_down_until_then_and_still_looks_up() {
+        let drift = Drift::along(1, 0.3);
+        let pose = drift.pose(0.0, |_, _| 0.0);
+        let up = || {
+            Some(Target {
+                pitch: 50.0,
+                azimuth: None,
+            })
+        };
+        // Some seed's first gaze comes inside the first minute; held off to 70 s, none does,
+        // and each still looks up once it may.
+        let mut early = 0;
+        for period in 0..40 {
+            let start = f64::from(period) * PERIOD;
+            let first = |hold: Option<f64>| {
+                let mut gaze = Gaze::default();
+                if let Some(hold) = hold {
+                    gaze.hold_off(start + hold);
+                }
+                gaze.plan(start, &pose, up);
+                (0..PERIOD as i32 * 2)
+                    .map(|t| start + f64::from(t) * 0.5)
+                    .find(|&t| gaze.active(t))
+                    .map(|t| t - start)
+            };
+            let free = first(None).expect("a gaze");
+            early += usize::from(free < 60.0);
+            let held = first(Some(70.0)).expect("a gaze, held off");
+            assert!(held >= 70.0, "period {period}: up at {held} s");
+        }
+        assert!(early > 0, "no gaze came within the first minute anyway");
     }
 }
