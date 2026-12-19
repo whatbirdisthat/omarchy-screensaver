@@ -155,6 +155,8 @@ pub struct Sea {
     pub wind: [f32; 3],
     pub strength: f32,
     pub cap_share: u32,
+    /// About how often a king wave rolls in (s); never, for an infinite gap.
+    pub king_every: f32,
 }
 
 impl Default for Sea {
@@ -178,6 +180,7 @@ pub const TODAY: Sea = Sea {
     wind: [3.0, 0.0, 1.5],
     strength: 3.354,
     cap_share: 160,
+    king_every: f32::INFINITY,
 };
 
 /// Per-run variety: the wind's strength runs from `WIND_RANGE.0` to `.1` m/s, weighted
@@ -205,6 +208,9 @@ const ROUND_AXES_Z: (f64, f64) = (190.0, 245.0);
 /// more on to every chance at the last pair's top.
 const CAPS_FROM: (f32, f32) = (2.2, 4.0);
 const CAPS_MORE: (f32, f32) = (6.0, 10.0);
+/// King waves: about every `KING_EVERY.0` seconds in light air, every `.1` in a fresh
+/// breeze.
+const KING_EVERY: (f32, f32) = (300.0, 120.0);
 
 /// A small, seeded draw for the sea: SplitMix64, as the cove's facing.
 struct Draw(u64);
@@ -329,6 +335,10 @@ impl Sea {
             wind: [strength * ws, 0.0, strength * wc],
             strength,
             cap_share: (caps.round() as u32).min(256),
+            king_every: {
+                let t = ((strength - WIND_RANGE.0) / (WIND_RANGE.1 - WIND_RANGE.0)).clamp(0.0, 1.0);
+                KING_EVERY.0 + (KING_EVERY.1 - KING_EVERY.0) * t
+            },
             ..self
         }
     }

@@ -3,6 +3,7 @@
 //! world cells and time; the cove's shoreline is found once, a few samples a step, and kept.
 
 use super::{
+    king::Kings,
     meteors::{Draw, Point, RING_LIFE, Ring, leading_crest},
     terrain::Terrain,
     vector::End,
@@ -30,6 +31,8 @@ const SHORE_NEW: usize = 3;
 const SHOAL: f32 = 1.8;
 const BREAKS: f32 = 0.25;
 const SURGE_LIFE: f32 = 12.0;
+/// A king wave's crest grows this much as it comes ashore.
+const KING_SHOAL: f32 = 1.4;
 /// At most this many breakers a step.
 pub const BREAKERS: usize = 4;
 
@@ -60,6 +63,11 @@ pub struct Surf {
     /// Of those, how many broke on a cliff (at least half cliff) and on a beach.
     pub cliff_breaks: u32,
     pub beach_breaks: u32,
+    /// King-wave crests broken on shore samples, ever, and of those on cliffs.
+    pub king_breaks: u32,
+    pub king_cliff_breaks: u32,
+    /// The time of the last step, for crests passing between steps.
+    last: f64,
 }
 
 impl Default for Surf {
@@ -70,6 +78,9 @@ impl Default for Surf {
             breaks: 0,
             cliff_breaks: 0,
             beach_breaks: 0,
+            king_breaks: 0,
+            king_cliff_breaks: 0,
+            last: f64::NAN,
         }
     }
 }
@@ -91,18 +102,55 @@ fn unit(h: u32, shift: u32) -> f32 {
 
 impl Surf {
     /// Finds shoreline samples for the stretch of coast round the ship at `now`, a few a step,
-    /// and breaks the `rings` whose leading crests have reached them.
+    /// and breaks the `rings` whose leading crests have reached them. King waves' crests
+    /// that reached a shore sample since the last step go in `kings_broke` (at most
+    /// [`BREAKERS`], every other sample).
     pub fn step(
         &mut self,
         now: f64,
         terrain: &Terrain,
         rings: &[Option<Ring>],
+        kings: &Kings,
+        kings_broke: &mut [Option<Breaker>; BREAKERS],
     ) -> [Option<Breaker>; BREAKERS] {
         let mut breakers = [None; BREAKERS];
         let mut count = 0;
+        *kings_broke = [None; BREAKERS];
+        let mut king_count = 0;
+        let then = self.last;
+        self.last = now;
         for (slot, shore) in self.shores.iter_mut().enumerate() {
             if !shore.found || self.held[slot] != shore.index {
                 continue;
+            }
+            // King waves: each crest breaks on every other sample it reaches.
+            if then.is_finite() && slot % 2 == 0 {
+                for wave in kings.iter() {
+                    for j in 0..wave.crests {
+                        if !wave.reached(j, shore.point.x, shore.point.z, then, now) {
+                            continue;
+                        }
+                        let height = wave.breaking(j, now) * KING_SHOAL;
+                        if height < BREAKS {
+                            continue;
+                        }
+                        shore.surge = shore.surge.max(height);
+                        shore.surge_at = now;
+                        self.king_breaks += 1;
+                        if shore.cliff >= 0.5 {
+                            self.king_cliff_breaks += 1;
+                        }
+                        if king_count < BREAKERS {
+                            kings_broke[king_count] = Some((
+                                shore.point,
+                                [-wave.dir.0, -wave.dir.1],
+                                height,
+                                shore.cliff,
+                            ));
+                            king_count += 1;
+                        }
+                    }
+                }
             }
             for ring in rings.iter().flatten() {
                 let age = now - ring.time;
@@ -148,6 +196,14 @@ impl Surf {
         }
         self.find(terrain);
         breakers
+    }
+
+    /// The shore points where a wave broke at `now` (this step).
+    pub fn surges(&self, now: f64) -> impl Iterator<Item = Point> + '_ {
+        self.shores
+            .iter()
+            .filter(move |s| s.found && s.surge_at == now)
+            .map(|s| s.point)
     }
 
     /// Finds the cove's shoreline samples not yet found, a few a step.
@@ -388,7 +444,13 @@ mod tests {
         let terrain = Terrain::new(1);
         let mut surf = Surf::default();
         for k in 0..40 {
-            surf.step(f64::from(k) * 0.01, &terrain, &[]);
+            surf.step(
+                f64::from(k) * 0.01,
+                &terrain,
+                &[],
+                &crate::skyfall::king::Kings::new(1),
+                &mut [None; BREAKERS],
+            );
         }
         let found: Vec<&Shore> = surf.shores.iter().filter(|s| s.found).collect();
         let distances: Vec<f32> = found

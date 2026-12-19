@@ -6,6 +6,7 @@
 
 use super::{
     camera::View,
+    king::{King, MAX_KINGS},
     meteors::{self, Ring},
     world::{self, Round, Sea, TODAY},
 };
@@ -98,8 +99,9 @@ pub struct Ship {
     pub slam: Option<(f64, f32)>,
     /// The camera's jolt now: pitch (radians) and heave (metres).
     pub jolt: (f32, f32),
-    /// The sea it rides and the round it sails.
+    /// The sea it rides and the round it sails, and the king waves rolling through it.
     pub sea: Sea,
+    pub kings: [Option<King>; MAX_KINGS],
 }
 
 impl Ship {
@@ -143,7 +145,14 @@ impl Ship {
         };
         let sea = |along: f64, across: f64| {
             let (px, pz) = (x + along * s + across * c, z + along * c - across * s);
-            self.sea.height_at(px, pz, time) + ring(along, across)
+            self.sea.height_at(px, pz, time)
+                + ring(along, across)
+                + self
+                    .kings
+                    .iter()
+                    .flatten()
+                    .map(|king| king.height_at(px, pz, time))
+                    .sum::<f32>()
         };
         let (bow, stern) = (sea(LENGTH / 2.0, 0.0), sea(-LENGTH / 2.0, 0.0));
         let (port, starboard) = (sea(0.0, -BEAM / 2.0), sea(0.0, BEAM / 2.0));

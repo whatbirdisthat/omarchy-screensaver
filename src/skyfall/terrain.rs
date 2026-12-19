@@ -19,6 +19,7 @@ use std::{
 pub use super::world::{Sea, TODAY};
 
 use super::{
+    king::{King, MAX_KINGS},
     meteors::{MAX_RINGS, RING_GLOW_HEIGHT, Ring, ring_height, ring_slope},
     mood::{Mood, NIGHT},
     noise::{Perlin, Rng},
@@ -333,6 +334,8 @@ pub struct TerrainFrame {
     pub glade: Option<Glade>,
     /// Ring waves on the sea from ocean impacts.
     pub rings: [Option<Ring>; MAX_RINGS],
+    /// King waves rolling across the cove.
+    pub kings: [Option<King>; MAX_KINGS],
 }
 
 /// The moon's glade: where the moon stands, as a unit vector (x right, y up, z ahead at zero
@@ -945,6 +948,7 @@ impl Terrain {
         let time = frame.time as f32;
         let wave_amp = self.sea.height * (1.0 - smoothstep(16.0, 48.0, s));
         let rings_on = s <= RING_SPACING && frame.rings.iter().any(Option::is_some);
+        let kings_on = s <= RING_SPACING && frame.kings.iter().any(Option::is_some);
         // The coarsest ringed level carries a little less, so the rings fade out with distance
         // rather than end.
         let ring_share = if s > RING_SPACING / 2.0 {
@@ -990,6 +994,18 @@ impl Terrain {
                     0.0
                 };
                 // Ring waves, on levels fine enough to carry their crests.
+                // King waves, on the same levels.
+                let wave = if kings_on && land < 1.0 {
+                    let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                    wave + frame
+                        .kings
+                        .iter()
+                        .flatten()
+                        .map(|king| king.height_at(wx, wz, frame.time))
+                        .sum::<f32>()
+                } else {
+                    wave
+                };
                 let wave = if rings_on && land < 1.0 {
                     let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
                     wave + ring_share
@@ -1126,8 +1142,20 @@ impl Terrain {
                 // Ring-wave crests on the sea catch the light too, by their height, and their
                 // faces are shaded by the ring: crests and slopes towards the sun lit, troughs
                 // dark.
-                let (lift, relief, ringed) = if rings_on && land < 1.0 {
+                let (lift, relief, ringed) = if (rings_on || kings_on) && land < 1.0 {
                     let (wx, wz) = (scale * (i + k) as f64, scale * (k - i) as f64);
+                    // King waves shade the water as rings do, but take no glow.
+                    let (king, kx, kz) = if kings_on {
+                        frame.kings.iter().flatten().fold(
+                            (0.0f32, 0.0f32, 0.0f32),
+                            |(h, x, z), w| {
+                                let (dh, dx, dz) = w.slope_at(wx, wz, frame.time);
+                                (h + dh, x + dx, z + dz)
+                            },
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
                     let (crest, gx, gz) = frame.rings.iter().flatten().fold(
                         (0.0f32, 0.0f32, 0.0f32),
                         |(h, x, z), ring| {
@@ -1136,10 +1164,11 @@ impl Terrain {
                         },
                     );
                     let (crest, gx, gz) = (crest * ring_share, gx * ring_share, gz * ring_share);
-                    let ringed = land == 0.0
-                        && (crest.abs() > RINGED.0 || gx.abs().max(gz.abs()) > RINGED.1);
+                    let (all, gx, gz) = (crest + king, gx + kx, gz + kz);
+                    let ringed =
+                        land == 0.0 && (all.abs() > RINGED.0 || gx.abs().max(gz.abs()) > RINGED.1);
                     let relief = if ringed {
-                        (flat + RING_SHADE * crest / RING_GLOW_HEIGHT
+                        (flat + RING_SHADE * all / RING_GLOW_HEIGHT
                             - RING_TILT * (gx * sun_h.0 + gz * sun_h.1))
                             .clamp(0.0, 1.0)
                     } else {
@@ -1981,6 +2010,7 @@ mod tests {
             sun_glint: 0.0,
             glade: None,
             rings: [None; MAX_RINGS],
+            kings: [None; MAX_KINGS],
         }
     }
 

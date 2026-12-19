@@ -78,6 +78,9 @@ const BREAKER_DROPS: f32 = 120.0;
 const BREAKER_MOST: usize = 360;
 const BREAKER_SPREAD: f32 = 45.0;
 const BREAKER_MIST: usize = 1;
+/// A king wave's break: drops each, and the most its spray rises (m).
+const KING_DROPS: usize = 80;
+const KING_RISE: f32 = 120.0;
 const MIST_SIZE: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -246,6 +249,16 @@ impl Splashes {
         self.drops.iter().filter(|d| d.bit != Bit::Dead).count()
     }
 
+    /// The highest live drop over the sea (m): for tests.
+    #[cfg(test)]
+    pub fn highest(&self) -> f32 {
+        self.drops
+            .iter()
+            .filter(|d| d.bit != Bit::Dead)
+            .map(|d| d.pos.y)
+            .fold(0.0, f32::max)
+    }
+
     /// A strike at `origin`, `now`: `size` about 0.5 to 1, `down` the meteor's travel over the
     /// sea as a unit vector east and north.
     pub fn start(&mut self, origin: Point, now: f64, size: f32, down: [f32; 2]) {
@@ -337,14 +350,33 @@ impl Splashes {
     /// sheet of spray up its face and back out to sea along `seaward` (a unit vector east and
     /// north), a beach a low run-up of foam and spray.
     pub fn breaker(&mut self, point: Point, seaward: [f32; 2], height: f32, cliff: f32) {
+        let count = ((BREAKER_DROPS * height) as usize).min(BREAKER_MOST);
+        self.breaker_with(point, seaward, height, cliff, count, f32::INFINITY);
+    }
+
+    /// A king wave breaking on the shore: as [`Splashes::breaker`], with fewer drops a
+    /// break (a whole coast breaks within seconds) and the spray's rise held to a cliff's
+    /// worth.
+    pub fn king_breaker(&mut self, point: Point, seaward: [f32; 2], height: f32, cliff: f32) {
+        self.breaker_with(point, seaward, height, cliff, KING_DROPS, KING_RISE);
+    }
+
+    fn breaker_with(
+        &mut self,
+        point: Point,
+        seaward: [f32; 2],
+        height: f32,
+        cliff: f32,
+        count: usize,
+        rise_most: f32,
+    ) {
         let Self {
             rng, drops, cursor, ..
         } = self;
         let along = [seaward[1], -seaward[0]];
         // Up to the height a splash-up of this wave would reach against a cliff.
-        let rise = SPLASH_UP * height * (0.25 + 0.75 * cliff);
+        let rise = (SPLASH_UP * height * (0.25 + 0.75 * cliff)).min(rise_most);
         let up = (2.0 * GRAVITY * rise).sqrt();
-        let count = ((BREAKER_DROPS * height) as usize).min(BREAKER_MOST);
         for _ in 0..count {
             let spread = rng.range(-BREAKER_SPREAD, BREAKER_SPREAD);
             let out = rng.range(1.0, 7.0) * (1.0 - 0.5 * cliff);

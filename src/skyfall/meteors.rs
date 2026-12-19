@@ -8,12 +8,13 @@
 use super::{
     camera::wrap_angle,
     clouds::{CloudLight, MAX_LIGHTS},
+    king::Kings,
     mood::Mood,
     noise::Rng,
     palette::{hex, luma},
     ship,
     splash::{self, Splashes},
-    surf::Surf,
+    surf::{self, Surf},
     terrain::{self, Terrain},
     vector::{Band, End, line},
     world::{Sea, TODAY},
@@ -24,6 +25,14 @@ pub const MAX_PARTICLES: usize = 1024;
 pub const MAX_RINGS: usize = 8;
 /// Draw items a frame can hold; more are dropped.
 pub const MAX_DRAW: usize = 6144;
+/// A king wave's crest line: its points across the cove (m either side of the ship's line),
+/// how bright it is against the foam at full height (`KING_LINE_FULL` m), and how far short
+/// of the shore it stops (m).
+const KING_LINE_POINTS: usize = 96;
+const KING_LINE_HALF: f32 = 2400.0;
+const KING_LINE: f32 = 0.55;
+const KING_LINE_FULL: f32 = 3.0;
+const KING_LINE_SHORE: f64 = 20.0;
 
 /// The radiants: where the shower's meteors seem to come from, as world directions. Most
 /// come from high in the north-west; `SOUTH_SHARE` of them from lower in the south. Each
@@ -471,6 +480,9 @@ pub struct Shower {
     pub surf: Surf,
     /// The run's sea: the round the eye rides, the wind, the whitecaps.
     pub sea: Sea,
+    /// King waves rolling in now and then, and whether they come by themselves.
+    pub kings: Kings,
+    pub kings_scheduled: bool,
 }
 
 /// The unit vector a meteor comes from: one of the radiants, turned a little; the south's
@@ -536,6 +548,8 @@ impl Shower {
             watch: None,
             surf: Surf::default(),
             sea: TODAY,
+            kings: Kings::new(seed),
+            kings_scheduled: true,
         }
     }
 
@@ -612,14 +626,20 @@ impl Shower {
             }
         }
         self.watch_ring(now, dt as f32, at, motion);
-        // Rings reaching the shore break there: a splash-up at a cliff, a run-up on a beach.
+        self.kings.step(now, &self.sea, self.kings_scheduled);
+        // Rings reaching the shore break there: a splash-up at a cliff, a run-up on a beach;
+        // king waves' crests the same, taller.
+        let mut kings_broke = [None; surf::BREAKERS];
         for (point, seaward, height, cliff) in self
             .surf
-            .step(now, terrain, &self.rings)
+            .step(now, terrain, &self.rings, &self.kings, &mut kings_broke)
             .into_iter()
             .flatten()
         {
             self.splash.breaker(point, seaward, height, cliff);
+        }
+        for (point, seaward, height, cliff) in kings_broke.into_iter().flatten() {
+            self.splash.king_breaker(point, seaward, height, cliff);
         }
         self.move_particles(dt as f32);
         self.splash.step(now, dt as f32, at);
@@ -1571,6 +1591,52 @@ impl Shower {
                                     y: b.1,
                                     depth: b.2,
                                     colour: water.map(|c| c * lit(hb)),
+                                },
+                            ),
+                        );
+                    }
+                    last = next;
+                }
+            }
+        }
+        // King waves' crests: a grey line of broken water along each, out on the sea.
+        let foam = water.map(|c| (c * 1.25).min(255.0) * gain);
+        for wave in self.kings.iter() {
+            for j in 0..wave.crests {
+                let strength = (wave.breaking(j, time) / KING_LINE_FULL).min(1.0);
+                if strength <= 0.02 {
+                    continue;
+                }
+                let colour = foam.map(|c| c * KING_LINE * strength);
+                let mut last: Option<(f32, f32, f32)> = None;
+                for k in 0..=KING_LINE_POINTS {
+                    let across = KING_LINE_HALF * (2.0 * k as f32 / KING_LINE_POINTS as f32 - 1.0);
+                    let (x, z) = wave.crest_point(j, time, across);
+                    // Out on the water only: the shore and the land beyond end it.
+                    let next = if super::world::inland(x, z).0 < -KING_LINE_SHORE {
+                        place(Point {
+                            x,
+                            y: wave.height_at(x, z, time),
+                            z,
+                        })
+                    } else {
+                        None
+                    };
+                    if let (Some(a), Some(b)) = (last, next) {
+                        push(
+                            out,
+                            Draw::Line(
+                                End {
+                                    x: a.0,
+                                    y: a.1,
+                                    depth: a.2,
+                                    colour,
+                                },
+                                End {
+                                    x: b.0,
+                                    y: b.1,
+                                    depth: b.2,
+                                    colour,
                                 },
                             ),
                         );

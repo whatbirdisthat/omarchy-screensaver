@@ -11,6 +11,7 @@ pub mod clouds;
 pub mod fb;
 pub mod fft;
 pub mod heavens;
+pub mod king;
 pub mod meteors;
 pub mod milkyway;
 pub mod mood;
@@ -404,6 +405,30 @@ impl Scene {
         if heavens::moon_reel_on() {
             scene.moon_reel();
         }
+        if std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "sea") {
+            scene.sea_reel();
+        }
+        // `SKYFALL_KINGWAVE=bearing,delay`: a king wave from `bearing` (degrees, from the open
+        // sea) whose leading crest passes the ship `delay` seconds in.
+        if let Some(spec) = std::env::var_os("SKYFALL_KINGWAVE") {
+            let mut parts = spec
+                .to_string_lossy()
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect::<Vec<_>>()
+                .into_iter();
+            match (parts.next(), parts.next()) {
+                (Some(from), Some(delay)) => {
+                    let sea = scene.sea();
+                    let now = scene.time;
+                    scene
+                        .shower
+                        .kings
+                        .send(&sea, now, from.to_radians(), f64::from(delay));
+                }
+                _ => eprintln!("SKYFALL_KINGWAVE wants bearing,delay"),
+            }
+        }
         scene
     }
 
@@ -466,6 +491,19 @@ impl Scene {
         if self.showcase {
             self.aim_opening();
         }
+    }
+
+    /// Plays the sea reel (`SKYFALL_SHOWCASE=sea`): the run's swell and round in a fresh
+    /// breeze, and a king wave from the south whose leading crest lifts the ship a few seconds
+    /// in, then runs on to break on the cliffs the eye rests on. Nothing turns the eye.
+    pub fn sea_reel(&mut self) {
+        let sea =
+            world::Sea::for_run(self.seed).with_wind(SEA_REEL_WIND.0.to_radians(), SEA_REEL_WIND.1);
+        self.set_sea(sea);
+        let now = self.time;
+        self.shower
+            .kings
+            .send(&sea, now, SEA_REEL_FROM.to_radians(), SEA_REEL_PASS);
     }
 
     /// Plays the moon reel (`SKYFALL_SHOWCASE=moon`): the sky of [`heavens::MOON_REEL_TIME`],
@@ -592,6 +630,7 @@ impl Scene {
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
         let slams = self.ship.slams;
+        self.ship.kings = self.shower.kings.waves;
         self.ship.step(self.time, dt, &self.shower.rings);
         // A slam throws spray from the bow.
         if self.ship.slams != slams
@@ -752,6 +791,7 @@ impl Scene {
             sun: land_sun(mood, real_sun),
             sun_glint: sun_glint(mood),
             glade,
+            kings: self.shower.kings.waves,
             rings: if self.shower.rings_drawn {
                 self.shower.rings
             } else {
@@ -1735,6 +1775,12 @@ fn sun_glint(mood: &Mood) -> f32 {
         mood.glint
     }
 }
+
+/// The sea reel: the wind (degrees it blows towards, m/s), and its king wave's bearing (from,
+/// degrees) and when its leading crest passes the ship (s).
+const SEA_REEL_WIND: (f32, f32) = (20.0, 9.0);
+const SEA_REEL_FROM: f32 = 200.0;
+const SEA_REEL_PASS: f64 = 3.0;
 
 /// The glade fades in as the moon's centre climbs to this tangent of elevation (3 degrees).
 const GLADE_RISE: f32 = 0.0524;
@@ -4119,6 +4165,194 @@ mod tests {
             least(&fresh) > 2.0 * most(&calm),
             "calm {calm:?} fresh {fresh:?}"
         );
+    }
+
+    /// A gloaming scene on run `seed`'s sea in a fresh breeze, meteors off, with a king wave
+    /// from the south passing the ship at 5 s, or none.
+    fn king_scene(seed: u64, king: bool) -> Scene {
+        let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+        scene.shower.scheduled = false;
+        scene.shower.kings_scheduled = false;
+        let sea = world::Sea::for_run(seed).with_wind(20f32.to_radians(), 9.0);
+        scene.set_sea(sea);
+        if king {
+            scene.shower.kings.send(&sea, 0.0, 200f32.to_radians(), 5.0);
+        }
+        scene
+    }
+
+    #[test]
+    fn a_king_wave_lifts_the_ship_as_it_passes_and_breaks_tall_on_cliff_and_beach() {
+        for seed in [1u64, 3] {
+            let (mut with, mut without) = (king_scene(seed, true), king_scene(seed, false));
+            let (mut lift, mut roll, mut highest_spray) = (0.0f32, 0.0f32, 0.0f32);
+            for k in 0..(90 * 30) {
+                with.step(1.0 / 30.0);
+                without.step(1.0 / 30.0);
+                // Round the pass: the hull rides higher than on the same sea without it.
+                if (3.0..9.0).contains(&with.time) {
+                    lift = lift.max(with.ship.heave - without.ship.heave);
+                }
+                roll = roll.max(with.ship.roll.abs());
+                if k % 10 == 0 {
+                    highest_spray = highest_spray.max(with.shower.splash.highest());
+                }
+            }
+            let surf = &with.shower.surf;
+            eprintln!(
+                "KINGWAVE seed {seed}: lift {lift:.2} m, roll {:.2} deg, {} breaks ({} cliff, {} beach), spray up {highest_spray:.0} m",
+                roll.to_degrees(),
+                surf.king_breaks,
+                surf.king_cliff_breaks,
+                surf.king_breaks - surf.king_cliff_breaks
+            );
+            assert!(lift > 1.5, "seed {seed}: lift {lift}");
+            assert!(
+                surf.king_cliff_breaks >= 1 && surf.king_breaks > surf.king_cliff_breaks,
+                "seed {seed}: {} of {} on cliffs",
+                surf.king_cliff_breaks,
+                surf.king_breaks
+            );
+            assert!(
+                roll.to_degrees() < 10.0,
+                "seed {seed}: roll {}",
+                roll.to_degrees()
+            );
+            assert!(
+                surf.king_breaks >= 10,
+                "seed {seed}: {} breaks",
+                surf.king_breaks
+            );
+            // Tall: well past a ring's splash-up, held to a cliff's worth.
+            assert!(
+                (60.0..=160.0).contains(&highest_spray),
+                "seed {seed}: spray {highest_spray}"
+            );
+            // Without it: no king breaks at all.
+            assert_eq!(without.shower.surf.king_breaks, 0);
+        }
+    }
+
+    #[test]
+    fn an_ocean_strike_still_rings_and_breaks_while_a_king_wave_runs() {
+        let mut scene = king_scene(1, true);
+        // Today's course, where the strike test's geometry holds; the king wave on top.
+        scene.set_sea(world::Sea {
+            king_every: f32::INFINITY,
+            ..world::TODAY.with_wind(20f32.to_radians(), 9.0)
+        });
+        let sea = scene.sea();
+        scene
+            .shower
+            .kings
+            .send(&sea, 0.0, 200f32.to_radians(), 12.0);
+        scene.inject(Kind::Ocean, Some((0.0, 400.0)), 10.0);
+        let (mut rings, mut kings_with_rings) = (0usize, 0usize);
+        for _ in 0..(80 * 30) {
+            scene.step(1.0 / 30.0);
+            let r = scene.shower.rings.iter().flatten().count();
+            rings = rings.max(r);
+            if r > 0 && scene.shower.kings.iter().count() > 0 {
+                kings_with_rings += 1;
+            }
+        }
+        let surf = &scene.shower.surf;
+        eprintln!(
+            "KINGRING rings {rings}, steps with both {kings_with_rings}, ring breaks {}, king breaks {}",
+            surf.breaks, surf.king_breaks
+        );
+        assert!(
+            rings >= 1 && kings_with_rings > 30,
+            "{rings} {kings_with_rings}"
+        );
+        assert!(
+            surf.breaks >= 1 && surf.king_breaks >= 10,
+            "{} {}",
+            surf.breaks,
+            surf.king_breaks
+        );
+    }
+
+    #[test]
+    fn a_king_wave_shows_on_the_water_and_keeps_the_caps() {
+        let (w, h) = (960usize, 540usize);
+        let render = |king: bool| {
+            let mut scene = king_scene(3, king);
+            for _ in 0..(6 * 30) {
+                scene.step(1.0 / 30.0);
+            }
+            // Looking along its way, just past the ship.
+            scene.fixed_view = Some(View {
+                yaw: 20f32.to_radians(),
+                pitch: -0.02,
+                ..View::provisional(0.0)
+            });
+            let mut canvas = vec![0u8; w * h * 4];
+            scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+            canvas
+        };
+        let (on, off) = (render(true), render(false));
+        let horizon = (h as f32 * View::provisional(0.0).horizon_y) as usize;
+        let changed = |rows: std::ops::Range<usize>| {
+            rows.flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
+                .filter(|&i| on[i..i + 3] != off[i..i + 3])
+                .count()
+        };
+        // The sky well above the land (whose outline moves with the hull's heave).
+        let (sea, sky) = (changed(horizon + 4..h), changed(0..h / 5));
+        let stats = luma_stats(&on);
+        eprintln!("KINGVIS sea pixels changed {sea}, sky {sky}, {stats:?}");
+        assert!(sea > w * 10, "{sea}");
+        assert_eq!(sky, 0);
+        assert!(stats.peak <= 0.55 && stats.max <= 0.55, "{stats:?}");
+    }
+
+    /// `cargo test --release --lib sea_reel_probe -- --ignored --nocapture`: the sea reel's
+    /// king wave: the hull's motion as it passes, and its breaks on the shore (time, bearing
+    /// from the ship, cliff share, height, and whether in view), for seeds 1 to 3.
+    #[test]
+    #[ignore]
+    fn sea_reel_probe() {
+        for seed in 1..=3u64 {
+            let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+            scene.shower.scheduled = false;
+            scene.sea_reel();
+            let (mut roll, mut heave, mut breaks) = ((0.0f32, 0.0), (0.0f32, 0.0), 0u32);
+            let mut first_view: Option<f64> = None;
+            let mut seen = 0u32;
+            for _ in 0..(120 * 30) {
+                let before = scene.shower.surf.king_breaks;
+                scene.step(1.0 / 30.0);
+                if scene.ship.roll.abs() > roll.0 {
+                    roll = (scene.ship.roll.abs(), scene.time);
+                }
+                if scene.ship.heave.abs() > heave.0 {
+                    heave = (scene.ship.heave.abs(), scene.time);
+                }
+                let broke = scene.shower.surf.king_breaks - before;
+                if broke > 0 {
+                    breaks += broke;
+                    // Where the newest surge is, against the view.
+                    let view = scene.view();
+                    let (sx, sz) = scene.sea().ship_position(scene.time);
+                    for shore in scene.shower.surf.surges(scene.time) {
+                        let bearing = ((shore.x - sx) as f32).atan2((shore.z - sz) as f32);
+                        if camera::wrap_angle(bearing - view.yaw).abs() < 0.55 {
+                            seen += 1;
+                            first_view.get_or_insert(scene.time);
+                        }
+                    }
+                }
+            }
+            let king = scene.shower.kings.iter().next().copied();
+            eprintln!(
+                "SEAREEL seed {seed}: roll peak {:.2} deg at {:.1} s, heave peak {:.2} m at {:.1} s; {breaks} king breaks, {seen} in view, first in view at {first_view:?}; wave {king:?}",
+                roll.0.to_degrees(),
+                roll.1,
+                heave.0,
+                heave.1
+            );
+        }
     }
 
     /// `cargo test --release --lib ship_motion_probe -- --ignored --nocapture`: the hull's
