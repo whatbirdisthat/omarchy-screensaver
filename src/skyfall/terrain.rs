@@ -2422,6 +2422,28 @@ mod tests {
     }
 
     #[test]
+    fn the_land_draws_the_runs_own_sea() {
+        let hash = |terrain: Terrain| {
+            let f = frame(40.0);
+            terrain.warm(f.time);
+            for l in 0..LEVELS {
+                terrain.prepare(l, &f);
+            }
+            (0..LEVELS)
+                .map(|l| terrain.levels[l].read().unwrap().vertex_hash())
+                .collect::<Vec<_>>()
+        };
+        let today = hash(Terrain::new(4));
+        assert_eq!(today, hash(Terrain::new(4).with_sea(TODAY)));
+        // Another run's waves move the sea's vertices, on today's round so the levels sit alike.
+        let other = Sea {
+            round: TODAY.round,
+            ..Sea::for_run(3)
+        };
+        assert_ne!(today, hash(Terrain::new(4).with_sea(other)));
+    }
+
+    #[test]
     fn a_vertex_fits_one_cache_line() {
         // Every level walks thousands a frame; at 68 bytes they straddled lines and each
         // terrain stage paid for it.

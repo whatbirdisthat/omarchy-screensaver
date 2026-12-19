@@ -4134,6 +4134,25 @@ mod tests {
     }
 
     #[test]
+    fn on_every_runs_course_the_eye_rests_on_its_world_bearing_and_the_shower_rides_along() {
+        // A run sailing clockwise, the other way from today's.
+        let seed = (0u64..)
+            .find(|&s| world::Sea::for_run(s).round.sense < 0.0)
+            .expect("a clockwise run");
+        let mut scene = Scene::with_mood(seed, &mood::GLOAMING);
+        scene.shower.scheduled = false;
+        scene.shower.kings_scheduled = false;
+        assert_eq!(scene.shower.sea, scene.sea());
+        assert_eq!(scene.ship.sea, scene.sea());
+        assert_eq!(scene.shower.splash.wind, scene.sea().wind);
+        for _ in 0..(40 * 30) {
+            scene.step(1.0 / 30.0);
+        }
+        let off = camera::wrap_angle(scene.view().yaw - world::rest_azimuth(scene.time));
+        assert!(off.abs() < 0.2, "{} off the rest", off.to_degrees());
+    }
+
+    #[test]
     fn the_hull_rides_every_runs_sea_sanely_and_more_as_the_wind_freshens() {
         // Measured (ship_motion_probe): today 1.9 deg roll, calm runs 1.3-1.6, fresh 6-8.
         let largest = |sea: world::Sea| {
