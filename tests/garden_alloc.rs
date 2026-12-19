@@ -1,6 +1,6 @@
 //! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
-//! ash, glass plants, floating lights, mycelium threads, lines and the clock, by day, at dusk
-//! and by night. Its own test binary, so no other test's allocations land in the count.
+//! ash, glass plants, floating lights, the cracks, the fog, bloom and light shafts, lines and
+//! the clock, by day, at dusk and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -92,6 +92,9 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "under a full moon"
     );
+    // Positive control: those frames drew the fog and gathered the bloom.
+    let (veil, glow) = garden.atmosphere();
+    assert!(veil > 0.0 && glow > 0.0, "fog {veil}, bloom {glow}");
     // Looking up through the gap: the whole frame sky, stars, figures and the moon.
     garden.look(55.0, 71.0, 1.0e6);
     assert_eq!(
