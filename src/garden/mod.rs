@@ -12,6 +12,9 @@ pub mod gaze;
 pub mod glass;
 pub mod heavens;
 pub mod json;
+pub mod lights;
+pub mod materials;
+pub mod mycelium;
 pub mod pool;
 pub mod rain;
 pub mod render;
@@ -62,6 +65,8 @@ pub struct Garden {
     flora: Flora,
     /// The faerie garden's glass plants.
     glass: glass::Glass,
+    mycelium: mycelium::Mycelium,
+    lights: lights::Lights,
     clouds: clouds::Sky,
     heavens: heavens::Heavens,
     /// The eye's slow looks up at the night sky.
@@ -201,7 +206,8 @@ impl Garden {
         let skyline = Skyline::new(&ground, &drift);
         let wall = Wall::new(seed, &ground, &drift);
         let flora = Flora::new(seed, &ground);
-        let glass = glass::Glass::new(seed, &ground, &drift, &wall);
+        let glass = glass::Glass::new(seed, &ground, &drift, &wall, &flora.ash);
+        let mycelium = mycelium::Mycelium::new(seed, &ground);
         let heavens =
             heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
         let real = system_time();
@@ -231,6 +237,8 @@ impl Garden {
             wall,
             flora,
             glass,
+            mycelium,
+            lights: lights::Lights::new(seed),
             clouds: clouds::Sky::new(seed),
             heavens,
             gaze: {
@@ -363,6 +371,11 @@ impl Garden {
         self.glass.ready()
     }
 
+    /// How many floating lights are aloft now: embers, pollen and fireflies together.
+    pub fn lights_aloft(&self) -> usize {
+        self.lights.alive().iter().sum()
+    }
+
     /// Advances by `dt` seconds, taking in any new observation. Allocates nothing.
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
@@ -472,6 +485,12 @@ impl Garden {
         self.glass.prepare(&view, &light, &wind, self.time, half);
         self.glass.draw(&mut self.buffers, &self.pool);
         mark(Stage::LayerHigh, &mut sample);
+        // The floating lights, among the plants.
+        self.lights
+            .update(self.time, &view, &light, &wind, (&self.ground, &self.glass));
+        self.lights
+            .draw(&mut self.buffers, &view, &light, self.time);
+        mark(Stage::CloudThreads, &mut sample);
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
@@ -499,6 +518,17 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::TerrainLines, &mut sample);
+        render::mycelium(
+            canvas,
+            (width, height),
+            &self.buffers,
+            &view,
+            &light,
+            &self.mycelium,
+            self.time,
+            &self.pool,
+        );
+        mark(Stage::ComposeThreads, &mut sample);
         rain::draw(
             canvas,
             (width, height),
@@ -543,13 +573,16 @@ impl Garden {
 /// terrain.vertices the wall's stones, layer.low the ash trunks, layer.mid the crowns,
 /// layer.high the glass plants, objects.draw the ash limbs made ready, compose+upscale the
 /// doubling into the canvas, sun the night sky's points and the moon, terrain.lines the stone
-/// outlines and the limbs, stars the rain, objects.list the clock, and clouds the clouds.
+/// outlines and the limbs, stars the rain, objects.list the clock, clouds the clouds,
+/// clouds.threads the floating lights and compose.threads the mycelium's threads.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
         Stage::Stars => 1,
         Stage::Clouds => 2,
+        Stage::CloudThreads => 3,
         Stage::Compose => 4,
+        Stage::ComposeThreads => 5,
         Stage::Sun => 10,
         Stage::Frame => 6,
         Stage::LayerLow => 7,
@@ -560,7 +593,6 @@ fn stage_index(stage: Stage) -> usize {
         Stage::TerrainLines => 13,
         Stage::ObjectsStep => 14,
         Stage::Objects => 15,
-        _ => unreachable!("walled-garden does not record {stage:?}"),
     }
 }
 
@@ -723,6 +755,10 @@ mod tests {
             glass::Kind::Tree,
             glass::Kind::Fiddlehead,
             glass::Kind::Bulb,
+            glass::Kind::Mushroom,
+            glass::Kind::Pod,
+            glass::Kind::Reed,
+            glass::Kind::Vine,
         ] {
             let mut found = Vec::new();
             for at in (0..3600).step_by(5) {
@@ -735,12 +771,19 @@ mod tests {
                     .glass
                     .plants
                     .iter()
-                    .filter(|p| p.kind == kind)
+                    // Vines: the swags between ash trunks, which hang high.
+                    .filter(|p| p.kind == kind && (kind != glass::Kind::Vine || p.height > 3.0))
                     .map(|p| view.camera([p.x, p.y, p.z]))
                     .filter(|c| c[2] > 1.5 && c[0].abs() < 0.4 * c[2])
                     .map(|c| c[2])
                     .fold(f32::MAX, f32::min);
-                if nearest < 12.0 {
+                if nearest
+                    < if kind == glass::Kind::Vine {
+                        40.0
+                    } else {
+                        12.0
+                    }
+                {
                     found.push((at, nearest as i32));
                 }
             }
@@ -908,7 +951,9 @@ mod tests {
             Stage::Gradient,
             Stage::Stars,
             Stage::Clouds,
+            Stage::CloudThreads,
             Stage::Compose,
+            Stage::ComposeThreads,
             Stage::Sun,
             Stage::Frame,
             Stage::LayerLow,

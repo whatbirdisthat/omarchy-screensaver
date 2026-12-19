@@ -68,6 +68,13 @@ impl Wind {
         long * long * long * (0.55 + 0.45 * short)
     }
 
+    /// How fast (east, north, m/s) the air carries something light, like a mote of pollen,
+    /// at (x, z): the mean wind and the gust there.
+    pub fn drift(&self, x: f32, z: f32) -> [f32; 2] {
+        let speed = 0.6 * self.strength + 0.5 * self.gusts * self.gust_at(x, z);
+        [self.towards[0] * speed, self.towards[1] * speed]
+    }
+
     /// How far (east, north, metres) the wind moves a point at (x, z) that sways `reach`
     /// metres in a full wind, at its own pace `hz` and `phase`.
     pub fn sway(&self, x: f32, z: f32, reach: f32, hz: f32, phase: f32) -> [f32; 2] {

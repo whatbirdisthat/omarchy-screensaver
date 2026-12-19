@@ -1,5 +1,6 @@
 //! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
-//! ash, glass plants, lines and the clock, by day, at dusk and by night. Its own test binary, so no other test's allocations land in the count.
+//! ash, glass plants, floating lights, mycelium threads, lines and the clock, by day, at dusk
+//! and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -69,10 +70,20 @@ fn steady_garden_frames_allocate_nothing() {
     );
     assert_eq!(allocations(&mut garden, &mut canvas, size, 60), 0, "by day");
     garden.pin_time(1_797_523_200.0);
+    // By day no floating lights; at night they rise, puff and wander, from a fixed pool.
+    assert_eq!(garden.lights_aloft(), 0, "lights by day");
     assert_eq!(
         allocations(&mut garden, &mut canvas, size, 60),
         0,
         "by night"
+    );
+    // Positive control: the night frames counted moved and drew the floating lights.
+    let aloft = garden.lights_aloft();
+    assert!(aloft >= 10, "only {aloft} lights aloft");
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "by night, the lights aloft"
     );
     // 2027-01-22 23:30 AEDT: a full moon up, its halo and its light on the land.
     garden.pin_time(1800621000.0);
