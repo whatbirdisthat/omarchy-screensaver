@@ -11,6 +11,7 @@ pub mod config;
 pub mod cracks;
 pub mod flora;
 pub mod fog;
+pub mod framelog;
 pub mod gaze;
 pub mod glass;
 pub mod heavens;
@@ -61,6 +62,8 @@ pub struct Garden {
     weather: Weather,
     refresher: Option<Refresher>,
     profile: Option<Profile>,
+    /// `GARDEN_FRAME_CSV`: every frame's times, for finding what the slow ones are.
+    frame_log: Option<framelog::FrameLog>,
     precompute: Duration,
     ground: Ground,
     drift: Drift,
@@ -247,6 +250,7 @@ impl Garden {
             weather,
             refresher,
             profile: Profile::from_env(),
+            frame_log: framelog::FrameLog::from_env(),
             precompute: started.elapsed(),
             ground,
             drift,
@@ -274,10 +278,13 @@ impl Garden {
                 gaze
             },
             // Made once: a frame on any number of threads spawns and allocates nothing.
+            // `GARDEN_THREADS` (1..=4) in place of one per core, for timing.
             pool: pool::Pool::new(
-                std::thread::available_parallelism()
-                    .map_or(1, |n| n.get())
-                    .min(render::MAX_THREADS),
+                std::env::var("GARDEN_THREADS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+                    .clamp(1, render::MAX_THREADS),
             ),
             buffers: Buffers::new(),
             start,
@@ -457,6 +464,10 @@ impl Garden {
                 width * height * 4
             );
         }
+        if let Some(log) = &mut self.frame_log {
+            self.pool.take_stats();
+            log.begin();
+        }
         let frame_started = Instant::now();
         let mut sample = [0.0f32; STAGES];
         let mut lap = Instant::now();
@@ -500,10 +511,9 @@ impl Garden {
         sample[stage_index(Stage::Clouds)] += clouds_ms;
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
         mark(Stage::TerrainVertices, &mut sample);
-        // The cracks in the earth, before anything stands over them.
+        // The cracks in the earth in view, drawn once the frame is doubled.
         self.cracks
             .prepare(&view, &light, &self.mycelium, self.time);
-        self.cracks.fill(&mut self.buffers, &light, &self.pool);
         mark(Stage::ComposeThreads, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
@@ -612,6 +622,15 @@ impl Garden {
             self.time,
         );
         mark(Stage::Sun, &mut sample);
+        // The cracks in the earth, crisp over the doubled frame, under the stones' outlines
+        // and the limbs.
+        self.cracks.draw(
+            canvas,
+            (width, height),
+            (&self.buffers, &self.fog),
+            &self.pool,
+        );
+        mark(Stage::ComposeThreads, &mut sample);
         render::lines(
             canvas,
             (width, height),
@@ -622,9 +641,6 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::TerrainLines, &mut sample);
-        self.cracks
-            .lips(canvas, (width, height), &self.buffers, &self.pool);
-        mark(Stage::ComposeThreads, &mut sample);
         rain::draw(
             canvas,
             (width, height),
@@ -656,9 +672,16 @@ impl Garden {
             );
         }
         mark(Stage::ObjectsStep, &mut sample);
+        sample[stage_index(Stage::Frame)] = ms(frame_started);
         if let Some(profile) = &mut self.profile {
-            sample[stage_index(Stage::Frame)] = ms(frame_started);
             profile.record(sample);
+        }
+        if let Some(log) = &mut self.frame_log {
+            log.end(
+                &sample,
+                [fog_ms, shafts_ms, bloom_ms, finish_ms],
+                self.pool.take_stats(),
+            );
         }
         Ok(())
     }

@@ -327,12 +327,9 @@ pub(super) fn rows_dealt<A: Send, B: Send>(
     let mut ib = b.chunks_mut(rows * width);
     let slots: [_; MOST_CHUNKS] =
         std::array::from_fn(|_| std::sync::Mutex::new(ia.next().zip(ib.next())));
-    let shares = pool.shares().clamp(1, MAX_THREADS);
-    pool.run(&|k| {
-        for c in (k..MOST_CHUNKS).step_by(shares) {
-            if let Some(pair) = super::render::take(&slots, c) {
-                work(c * rows, pair);
-            }
+    pool.deal(total.div_ceil(rows).min(MOST_CHUNKS), &|_, c| {
+        if let Some(pair) = super::render::take(&slots, c) {
+            work(c * rows, pair);
         }
     });
 }
@@ -352,12 +349,9 @@ pub(super) fn rows_dealt1<A: Send>(
     let rows = rows.max(total.div_ceil(MOST_CHUNKS)).max(1);
     let mut it = a.chunks_mut(rows * width);
     let slots: [_; MOST_CHUNKS] = std::array::from_fn(|_| std::sync::Mutex::new(it.next()));
-    let shares = pool.shares().clamp(1, MAX_THREADS);
-    pool.run(&|k| {
-        for c in (k..MOST_CHUNKS).step_by(shares) {
-            if let Some(chunk) = super::render::take(&slots, c) {
-                work(c * rows, chunk);
-            }
+    pool.deal(total.div_ceil(rows).min(MOST_CHUNKS), &|_, c| {
+        if let Some(chunk) = super::render::take(&slots, c) {
+            work(c * rows, chunk);
         }
     });
 }

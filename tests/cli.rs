@@ -353,7 +353,8 @@ fn garden_luma(date: Option<&str>, time: &str) -> (f64, f64, f64) {
         .env("HOME", &home)
         .env("GARDEN_TIME", time)
         .env_remove("GARDEN_AT")
-        .env_remove("GARDEN_WEATHER")
+        // Clear weather, so the luma is the sky's and not the day's weather, made up or fetched.
+        .env("GARDEN_WEATHER", "0,0,0,5,8,250")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

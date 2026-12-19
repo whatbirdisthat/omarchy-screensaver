@@ -600,7 +600,8 @@ pub fn crowns(
         draw_puffs(&mut band, puffs);
         return;
     }
-    let starts = costed_starts(h, pool.shares(), |y| row_cost[y]);
+    // More bands than shares, dealt as the shares come free.
+    let starts = costed_starts(h, MAX_BANDS, |y| row_cost[y]);
     let mut bands = split_bands(&mut buffers.fb.pixels[..w * h], w, &starts)
         .into_iter()
         .zip(split_bands(&mut buffers.depth[..w * h], w, &starts))
@@ -612,7 +613,7 @@ pub fn crowns(
             first_row: starts[b],
         });
     let bands: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(bands.next()));
-    pool.run(&|b| {
+    pool.deal(MAX_BANDS, &|_, b| {
         if let Some(mut band) = render::take(&bands, b).filter(|band| !band.pixels.is_empty()) {
             draw_puffs(&mut band, puffs);
         }
