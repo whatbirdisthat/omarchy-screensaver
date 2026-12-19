@@ -1,4 +1,4 @@
-//! Steady-state walled-garden frames allocate nothing on one thread: sky, land, stones,
+//! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
 //! plants, lines and the clock, by day and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
@@ -54,7 +54,7 @@ fn steady_garden_frames_allocate_nothing() {
         ..Options::default()
     };
     let mut garden = Garden::new(&options);
-    // One thread: with more, only the scoped threads' spawns allocate.
+    // One thread first, then four.
     garden.set_threads(1);
     let size = (320, 180);
     let mut canvas = vec![0u8; 320 * 180 * 4];
@@ -87,5 +87,22 @@ fn steady_garden_frames_allocate_nothing() {
         allocations(&mut garden, &mut canvas, size, 60),
         0,
         "looking up"
+    );
+    // On four threads: the pool was made with them, so a frame spawns nothing.
+    garden.set_threads(4);
+    garden.pin_time(1_797_559_200.0);
+    // Each worker's first job sets up its thread once.
+    let warm = allocations(&mut garden, &mut canvas, size, 1);
+    assert!(warm <= 3, "the workers' first frame allocated {warm} times");
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "on four threads, by day"
+    );
+    garden.pin_time(1800621000.0);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "on four threads, under a full moon"
     );
 }

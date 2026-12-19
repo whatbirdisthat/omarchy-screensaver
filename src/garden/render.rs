@@ -6,7 +6,7 @@
 
 use std::{
     f32::consts::TAU,
-    sync::{Barrier, RwLock},
+    sync::{Barrier, Mutex, RwLock},
     time::Instant,
 };
 
@@ -15,12 +15,13 @@ use super::{
     clouds,
     flora::Segment,
     heavens::{self, SkyGlow},
+    pool::Pool,
     scene::{Ground, Stone, Wall},
     sky::Light,
 };
 use crate::skyfall::{
     clouds::QuarterRow,
-    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands},
+    fb::{Fb, MAX_BANDS, Starts, costed_starts, split_bands, upscale_rows},
     palette::{bayer_threshold, cap_luma, dither_pixel},
     vector::{Band, End, line},
 };
@@ -395,7 +396,7 @@ pub fn sky(
     light: &Light,
     clouds: Option<clouds::Work>,
     stars: Option<SkyGlow>,
-    threads: usize,
+    pool: &Pool,
 ) -> f32 {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     let sun_elevation = light.altitude.to_radians();
@@ -471,7 +472,12 @@ pub fn sky(
             milky: g.milky.iter().any(|&c| c > 0.0),
         }),
     };
-    let bands = threads.clamp(1, MAX_BANDS);
+    // The barrier waits for every share, so there is a band for each.
+    let bands = pool.shares();
+    assert!(
+        bands <= MAX_BANDS,
+        "{bands} shares, at most {MAX_BANDS} bands"
+    );
     if bands == 1 {
         let rows = clouds.map(|c| {
             c.clouds
@@ -547,23 +553,12 @@ pub fn sky(
         };
         pass.band(pixels, depths, starts[b], showing.map(|s| (&rows, s)));
     };
-    let work = &work;
-    std::thread::scope(|scope| {
-        let mut first = None;
-        for (b, (pixels, depths)) in pixel_bands.into_iter().zip(depth_bands).enumerate() {
-            if b >= bands {
-                break;
-            }
-            if b == 0 {
-                first = Some((pixels, depths));
-            } else {
-                scope.spawn(move || work(b, pixels, depths));
-            }
-        }
-        // This thread draws the first band.
-        if let Some((pixels, depths)) = first {
-            work(0, pixels, depths);
-        }
+    let mut slices = pixel_bands.into_iter().zip(depth_bands);
+    let slices: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(slices.next()));
+    // Every share takes a band, and meets the others at the barrier.
+    pool.run(&|b| {
+        let (pixels, depths) = take(&slices, b).unwrap_or_default();
+        work(b, pixels, depths);
     });
     drawn.into_inner() as f32 / 1.0e6
 }
@@ -842,20 +837,20 @@ pub fn land(
     ground: &Ground,
     skyline: Option<&Skyline>,
 ) -> u32 {
-    land_threaded(buffers, view, light, ground, skyline, 1)
+    land_threaded(buffers, view, light, ground, skyline, &Pool::new(1))
 }
 
 /// The land, marched out from the eye along each half-resolution column, nearest first. With
-/// more than one thread, each marches a run of columns into a column-major scratch and the
-/// frame's row bands are then filled from it, a band a thread: the same pixels either way.
-/// Spawning the scoped threads is the only allocation.
+/// more than one share in the pool, each marches a run of columns into a column-major scratch
+/// and the frame's row bands are then filled from it, a band a share: the same pixels either
+/// way. Allocates nothing.
 pub fn land_threaded(
     buffers: &mut Buffers,
     view: &View,
     light: &Light,
     ground: &Ground,
     skyline: Option<&Skyline>,
-    threads: usize,
+    pool: &Pool,
 ) -> u32 {
     let (w, h) = (buffers.fb.width, buffers.fb.height);
     let table = skyline.and_then(|s| Some((s, s.table(view.eye[0], view.eye[2])?.0)));
@@ -876,8 +871,8 @@ pub fn land_threaded(
         start,
         h,
     };
-    let threads = threads.clamp(1, MAX_THREADS).min(w.max(1));
-    if threads == 1 {
+    let threads = pool.shares().clamp(1, MAX_THREADS);
+    if threads == 1 || w < threads {
         let mut samples = 0;
         let (pixels, depth) = (&mut buffers.fb.pixels, &mut buffers.depth);
         for x in 0..w {
@@ -890,62 +885,88 @@ pub fn land_threaded(
         }
         return samples;
     }
-    // Columns: a contiguous run of them a thread.
+    // Columns: a contiguous run of them a share.
     let per = w.div_ceil(threads);
     let mut counts = [0u32; MAX_THREADS];
-    std::thread::scope(|scope| {
-        let runs = buffers
+    {
+        let mut runs = buffers
             .columns
             .chunks_mut(per * h)
             .zip(buffers.column_depth.chunks_mut(per * h))
             .zip(buffers.open.chunks_mut(per))
-            .zip(counts.iter_mut())
-            .enumerate();
-        for (k, (((pixels, depth), open), count)) in runs {
-            let march = &march;
-            scope.spawn(move || {
-                for (i, open) in open.iter_mut().enumerate() {
-                    let column = i * h;
-                    let (o, steps) = march.column(k * per + i, |y, pixel, z| {
-                        pixels[column + y] = pixel;
-                        depth[column + y] = z;
-                    });
-                    *open = o;
-                    *count += steps;
-                }
-            });
-        }
-    });
-    // Rows: a band a thread, copied from the columns in tiles that stay in the cache. Rows
+            .zip(counts.iter_mut());
+        let runs: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(runs.next()));
+        let march = &march;
+        pool.run(&|k| {
+            let Some((((pixels, depth), open), count)) = take(&runs, k) else {
+                return;
+            };
+            for (i, open) in open.iter_mut().enumerate() {
+                let column = i * h;
+                let (o, steps) = march.column(k * per + i, |y, pixel, z| {
+                    pixels[column + y] = pixel;
+                    depth[column + y] = z;
+                });
+                *open = o;
+                *count += steps;
+            }
+        });
+    }
+    // Rows: a band a share, copied from the columns in tiles that stay in the cache. Rows
     // above a column's open row are the sky's, and left alone.
     let band = h.div_ceil(threads);
     let (columns, column_depth, open) = (&buffers.columns, &buffers.column_depth, &buffers.open);
-    std::thread::scope(|scope| {
-        let bands = buffers
-            .fb
-            .pixels
-            .chunks_mut(band * w)
-            .zip(buffers.depth.chunks_mut(band * w))
-            .enumerate();
-        for (k, (pixels, depth)) in bands {
-            scope.spawn(move || {
-                let first = k * band;
-                let rows = pixels.len() / w;
-                for x0 in (0..w).step_by(32) {
-                    for r in 0..rows {
-                        let y = first + r;
-                        for x in x0..(x0 + 32).min(w) {
-                            if y >= open[x] {
-                                pixels[r * w + x] = columns[x * h + y];
-                                depth[r * w + x] = column_depth[x * h + y];
-                            }
-                        }
+    let mut bands = buffers
+        .fb
+        .pixels
+        .chunks_mut(band * w)
+        .zip(buffers.depth.chunks_mut(band * w));
+    let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.run(&|k| {
+        let Some((pixels, depth)) = take(&bands, k) else {
+            return;
+        };
+        let first = k * band;
+        let rows = pixels.len() / w;
+        for x0 in (0..w).step_by(32) {
+            for r in 0..rows {
+                let y = first + r;
+                for x in x0..(x0 + 32).min(w) {
+                    if y >= open[x] {
+                        pixels[r * w + x] = columns[x * h + y];
+                        depth[r * w + x] = column_depth[x * h + y];
                     }
                 }
-            });
+            }
         }
     });
     counts.iter().sum()
+}
+
+/// The half-resolution frame doubled into `canvas`, `width` x `height` ARGB8888 pixels, a
+/// band of rows a share: the same bytes as `Fb::upscale_into`. Allocates nothing.
+pub fn upscale(fb: &Fb, canvas: &mut [u8], width: usize, height: usize, pool: &Pool) {
+    let row_bytes = width * 4;
+    let canvas = &mut canvas[..row_bytes * height];
+    let shares = pool.shares().clamp(1, MAX_THREADS);
+    // Bands of whole half-resolution rows: an even number of canvas rows each.
+    let band = height.div_ceil(2).div_ceil(shares) * 2;
+    let mut bands = canvas.chunks_mut(band * row_bytes);
+    let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.run(&|k| {
+        if let Some(rows) = take(&bands, k) {
+            upscale_rows(&fb.pixels, fb.width, rows, width, k * band);
+        }
+    });
+}
+
+/// Share `k`'s part of a job, handed over once: nothing if there is no such share.
+pub(super) fn take<T>(slots: &[Mutex<Option<T>>], k: usize) -> Option<T> {
+    slots
+        .get(k)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
 }
 
 /// Up to this many corners after clipping a face at the near plane.
@@ -1092,9 +1113,41 @@ pub(super) fn fill(
 
 /// Lines on the full-resolution canvas: the clearing's contours, the stones' and rocks'
 /// outlines, and the plants' fronds and limbs, hidden where something stands nearer.
+#[allow(clippy::too_many_arguments)]
 pub fn lines(
     canvas: &mut [u8],
     (width, height): (usize, usize),
+    buffers: &Buffers,
+    view: &View,
+    light: &Light,
+    contours: &[[[f32; 3]; 2]],
+    things: (&Wall, &[Stone], &[Segment]),
+    pool: &Pool,
+) {
+    // Bands of canvas rows, a share each: every share draws every line, clipped to its rows,
+    // so the pixels are the same however many share the work.
+    let shares = pool.shares().clamp(1, MAX_THREADS);
+    let rows = height.div_ceil(shares);
+    let mut bands = canvas[..width * height * 4]
+        .chunks_mut(rows * width * 4)
+        .enumerate()
+        .map(|(k, pixels)| Band {
+            rows: pixels.len() / (width * 4),
+            pixels,
+            width,
+            first_row: k * rows,
+        });
+    let bands: [_; MAX_THREADS] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.run(&|k| {
+        if let Some(mut band) = take(&bands, k) {
+            lines_in(&mut band, buffers, view, light, contours, things);
+        }
+    });
+}
+
+/// The lines that cross `band`.
+fn lines_in(
+    band: &mut Band,
     buffers: &Buffers,
     view: &View,
     light: &Light,
@@ -1105,12 +1158,6 @@ pub fn lines(
     let visible = |x: usize, y: usize, d: f32| {
         let i = (y / 2) * hw + x / 2;
         d <= depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
-    };
-    let mut band = Band {
-        pixels: canvas,
-        width,
-        first_row: 0,
-        rows: height,
     };
     let end = |c: [f32; 3], colour: [f32; 3]| {
         let (x, y) = view.screen(c);
@@ -1166,7 +1213,7 @@ pub fn lines(
         if ca[2] < NEAR && cb[2] < NEAR {
             continue;
         }
-        draw(&mut band, ca, cb, &contour_at);
+        draw(band, ca, cb, &contour_at);
     }
     // Stones are outlined where they turn away from the eye, round their tops and at their
     // feet, never across their facets: a little lighter than the face beside the line, and
@@ -1191,7 +1238,7 @@ pub fn lines(
                 colour = mix(colour, tint, 0.5);
             }
             let at = fade(colour.map(|x| x * OUTLINE_LIFT), 140.0);
-            draw(&mut band, view.camera(c[a]), view.camera(c[b]), &at);
+            draw(band, view.camera(c[a]), view.camera(c[b]), &at);
         };
         for k in 0..R {
             let (n, p) = ((k + 1) % R, (k + R - 1) % R);
@@ -1232,12 +1279,7 @@ pub fn lines(
             mix(light.haze_colour, haze(segment.colour, light, z), out)
                 .map(|c| c * (0.4 + 0.6 * out))
         };
-        draw(
-            &mut band,
-            view.camera(segment.a),
-            view.camera(segment.b),
-            &at,
-        );
+        draw(band, view.camera(segment.a), view.camera(segment.b), &at);
     }
 }
 
@@ -1280,7 +1322,7 @@ mod tests {
             // sun's core is under its 0.01 %, the sky's wash is not.
             buffers.fit(1920, 1080);
             let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-            sky(&mut buffers, &view, &light, None, None, 1);
+            sky(&mut buffers, &view, &light, None, None, &Pool::new(1));
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let stats = luma_stats(&canvas);
@@ -1355,7 +1397,7 @@ mod tests {
             let mut clouds = Sky::new(2);
             clouds.set(oktas, &light);
             let work = clouds.work(&view, &light, 30.0, (w, h), h);
-            sky(&mut buffers, &view, &light, Some(work), None, 1);
+            sky(&mut buffers, &view, &light, Some(work), None, &Pool::new(1));
             let mut canvas = vec![0u8; 1920 * 1080 * 4];
             buffers.fb.upscale_into(&mut canvas, 1920, 1080, 1);
             let peak = luma_stats(&canvas).peak as f32;
@@ -1396,9 +1438,9 @@ mod tests {
         // The sky they veil differs from a clear one.
         let mut clear = Buffers::new();
         clear.fit(640, 360);
-        sky(&mut clear, &view, &light, None, None, 1);
+        sky(&mut clear, &view, &light, None, None, &Pool::new(1));
         let work = clouds.work(&view, &light, 40.0, (w, h), 60);
-        sky(&mut buffers, &view, &light, Some(work), None, 1);
+        sky(&mut buffers, &view, &light, Some(work), None, &Pool::new(1));
         let differs = (0..w * 50)
             .filter(|&i| clear.fb.pixels[i] != buffers.fb.pixels[i])
             .count();
@@ -1483,7 +1525,7 @@ mod tests {
             let view = View::new(&pose, w, h);
             let stars = glow.then(|| heavens.glow(&view, 0.0)).flatten();
             assert_eq!(stars.is_some(), glow);
-            sky(&mut buffers, &view, &light, None, stars, 2);
+            sky(&mut buffers, &view, &light, None, stars, &Pool::new(2));
             buffers.fb.pixels.clone()
         };
         let (dark, banded) = (frame(false), frame(true));
@@ -1539,7 +1581,7 @@ mod tests {
             clouds.set(5.0, &light);
             let sky_rows = buffers.sky_extent();
             let work = cloudy.then(|| clouds.work(&view, &light, 40.0, (w, h), sky_rows));
-            sky(&mut buffers, &view, &light, work, None, threads);
+            sky(&mut buffers, &view, &light, work, None, &Pool::new(threads));
             (buffers.fb.pixels.clone(), buffers.depth.clone())
         };
         let one = frame(1, false);
@@ -1596,6 +1638,7 @@ mod tests {
                 &light,
                 &[],
                 (&wall, &[], &[]),
+                &Pool::new(1),
             );
             for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
                 let face = luma(under);
@@ -1617,6 +1660,60 @@ mod tests {
             (1.0..1.5).contains(&median),
             "outlines {median} times the stone under them"
         );
+    }
+
+    #[test]
+    fn lines_and_the_doubling_are_the_same_on_any_number_of_threads() {
+        use super::super::{
+            camera::Drift,
+            scene::{Ground, Wall, contours},
+            sky::light,
+        };
+        let ground = Ground::new(5);
+        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(5, &ground, &drift);
+        let lines_on_ground = contours(&ground, 40.0);
+        let (width, height) = (641, 361);
+        for k in 0..3 {
+            let pose = drift.pose(f64::from(k) * 53.0, |x, z| ground.land(x, z));
+            let light = light(7.0, (pose.yaw.to_degrees() + 180.0).rem_euclid(360.0));
+            let mut buffers = Buffers::new();
+            buffers.fit(width, height);
+            let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+            land(&mut buffers, &view, &light, &ground, None);
+            stones(&mut buffers, &view, &light, &wall.stones);
+            let mut alone = vec![0u8; width * height * 4];
+            buffers.fb.upscale_into(&mut alone, width, height, 1);
+            let drawn = |canvas: &mut Vec<u8>, pool: &Pool| {
+                lines(
+                    canvas,
+                    (width, height),
+                    &buffers,
+                    &view,
+                    &light,
+                    &lines_on_ground,
+                    (&wall, &[], &[]),
+                    pool,
+                );
+            };
+            let mut one = alone.clone();
+            drawn(&mut one, &Pool::new(1));
+            assert!(one != alone, "view {k}: no lines were drawn");
+            for shares in [2, 3, 4] {
+                let pool = Pool::new(shares);
+                let mut doubled = vec![0u8; width * height * 4];
+                upscale(&buffers.fb, &mut doubled, width, height, &pool);
+                assert!(
+                    doubled == alone,
+                    "view {k}: {shares} threads doubled other pixels"
+                );
+                drawn(&mut doubled, &pool);
+                assert!(
+                    doubled == one,
+                    "view {k}: {shares} threads drew other lines"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1648,6 +1745,7 @@ mod tests {
                 &light,
                 &lines_on_ground,
                 (&wall, &[], &[]),
+                &Pool::new(1),
             );
             brightest = brightest.max(luma_stats(&canvas).max as f32);
         }
@@ -1674,7 +1772,14 @@ mod tests {
             for threads in 2..=4 {
                 let mut many = Buffers::new();
                 many.fit(322, 182);
-                let n = land_threaded(&mut many, &view, &light, &ground, Some(&skyline), threads);
+                let n = land_threaded(
+                    &mut many,
+                    &view,
+                    &light,
+                    &ground,
+                    Some(&skyline),
+                    &Pool::new(threads),
+                );
                 assert_eq!(n, samples, "{threads} threads");
                 assert_eq!(many.open, one.open, "{threads} threads");
                 for (i, &o) in one.open.iter().enumerate() {
