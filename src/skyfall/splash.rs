@@ -85,12 +85,12 @@ const BREAKER_MIST: usize = 1;
 /// seconds; on a cliff a sheet of white water runs up the face for `KING_SHEET.0` s and falls
 /// back by `.1`, `KING_SHEET_HALF` m either side along the shore; and `KING_MIST` puffs of
 /// darker grey mist drift off downwind.
-const MAX_KING_BREAKS: usize = 16;
+const MAX_KING_BREAKS: usize = 8;
 const KING_LIFE: f32 = 11.0;
-const KING_DROPS: usize = 120;
+const KING_DROPS: usize = 40;
 const KING_DROP_LEAST: f32 = 0.9;
 const KING_RISE: f32 = 190.0;
-const KING_PLUME: usize = 5;
+const KING_PLUME: usize = 3;
 const KING_TOP: f32 = 3.2;
 const KING_PLUME_ALPHA: f32 = 0.3;
 const KING_SHEET: (f32, f32) = (1.4, 4.0);
@@ -98,10 +98,10 @@ const KING_SHEET_HALF: f32 = 55.0;
 const KING_SHEET_ALPHA: f32 = 0.18;
 /// The white water runs up the face in this many broad tongues, overlapping.
 const KING_TONGUES: usize = 3;
-const KING_MIST: usize = 2;
+const KING_MIST: usize = 1;
 const KING_MIST_ALPHA: f32 = 0.14;
 /// The most a puff of the break spans on screen (half-resolution px at scale 1).
-const KING_PUFF_MOST: f32 = 64.0;
+const KING_PUFF_MOST: f32 = 36.0;
 const MIST_SIZE: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -541,7 +541,7 @@ impl Splashes {
                 top * f,
                 k.seaward[1] * out_to_sea + along[1] * sway,
             ]);
-            let r = (14.0 + 0.2 * k.rise * (1.0 - 0.3 * f)) * (0.5 + 0.5 * grow);
+            let r = (8.0 + 0.12 * k.rise * (1.0 - 0.3 * f)) * (0.5 + 0.5 * grow);
             disc(
                 out,
                 centre,
@@ -607,7 +607,7 @@ impl Splashes {
                     k.wind[2] * m + along[1] * side,
                 ]);
                 let alpha = KING_MIST_ALPHA * (m / 1.5).min(1.0) * fade;
-                disc(out, centre, 30.0 + 9.0 * m, mist, alpha);
+                disc(out, centre, 20.0 + 5.0 * m, mist, alpha);
             }
         }
     }

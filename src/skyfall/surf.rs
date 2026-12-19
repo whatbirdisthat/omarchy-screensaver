@@ -51,6 +51,9 @@ struct Shore {
     rings: [f64; 4],
     surge: f32,
     surge_at: f64,
+    /// The same for king waves, whose surge is drawn in their capped grey.
+    king_surge: f32,
+    king_surge_at: f64,
 }
 
 /// The cove's shore, sampled and kept.
@@ -135,8 +138,8 @@ impl Surf {
                         if height < BREAKS {
                             continue;
                         }
-                        shore.surge = shore.surge.max(height);
-                        shore.surge_at = now;
+                        shore.king_surge = height;
+                        shore.king_surge_at = now;
                         self.king_breaks += 1;
                         if shore.cliff >= 0.5 {
                             self.king_cliff_breaks += 1;
@@ -203,7 +206,7 @@ impl Surf {
     pub fn surges(&self, now: f64) -> impl Iterator<Item = Point> + '_ {
         self.shores
             .iter()
-            .filter(move |s| s.found && s.surge_at == now)
+            .filter(move |s| s.found && (s.surge_at == now || s.king_surge_at == now))
             .map(|s| s.point)
     }
 
@@ -232,6 +235,7 @@ impl Surf {
         time: f64,
         eye: Point,
         foam: [f32; 3],
+        king_foam: [f32; 3],
         scale: f32,
         place: &impl Fn(Point) -> Option<(f32, f32, f32)>,
         out: &mut Vec<Draw>,
@@ -306,9 +310,17 @@ impl Surf {
             } else {
                 0.0
             };
-            let colour = foam.map(|c| {
-                c * ((0.18 + 0.22 * pulse) * (0.7 + 0.3 * shore.cliff) + 0.6 * surge).min(1.0)
-            });
+            let base = (0.18 + 0.22 * pulse) * (0.7 + 0.3 * shore.cliff);
+            let colour = foam.map(|c| c * (base + 0.6 * surge).min(1.0));
+            // A king wave broken here: its surge in the break's grey, held under the cap.
+            let since = (time - shore.king_surge_at) as f32;
+            let colour = if shore.king_surge > 0.0 && (0.0..SURGE_LIFE).contains(&since) {
+                let surge = (shore.king_surge / 1.5).min(1.0) * (1.0 - since / SURGE_LIFE);
+                let king = king_foam.map(|c| c * (base + 0.6 * surge).min(1.0));
+                std::array::from_fn(|i| colour[i].max(king[i]))
+            } else {
+                colour
+            };
             let next = place(Point {
                 y: 0.5,
                 ..shore.point
@@ -410,6 +422,7 @@ mod tests {
                 &world::TODAY,
                 20.0 + f64::from(k),
                 eye,
+                [200.0; 3],
                 [200.0; 3],
                 1.0,
                 &place,

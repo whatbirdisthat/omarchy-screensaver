@@ -1647,12 +1647,25 @@ impl Shower {
                 }
             }
         }
+        // A king wave's break and surge: the foam's grey, held under the mood's cap, so
+        // however many layers overlap no pixel blends past it.
+        let king_grey = {
+            let foam = water.map(|c| (c * 1.25).min(255.0));
+            let y = 0.2126 * foam[0] + 0.7152 * foam[1] + 0.0722 * foam[2];
+            let most = KING_BREAK_CAP * mood.luma_cap * 255.0;
+            if y > most {
+                foam.map(|c| c * most / y)
+            } else {
+                foam
+            }
+        };
         // Surf is always there, so it fades in with the scene.
         self.surf.draw_list(
             &self.sea,
             time,
             self.splash.eye(),
             water.map(|c| (c * 1.25).min(255.0) * gain),
+            king_grey.map(|c| c * gain),
             scale,
             place,
             out,
@@ -1670,18 +1683,7 @@ impl Shower {
                 },
                 steam_warm: ember.map(|c| c * 0.8),
                 steam_cool: std::array::from_fn(|i| (water[i] + hex(mood.haze)[i]) * 0.5),
-                king: {
-                    // The foam's grey, held under the mood's cap: however many layers of a
-                    // king wave's break overlap, no pixel blends past it.
-                    let foam = water.map(|c| (c * 1.25).min(255.0));
-                    let y = 0.2126 * foam[0] + 0.7152 * foam[1] + 0.0722 * foam[2];
-                    let most = KING_BREAK_CAP * mood.luma_cap * 255.0;
-                    if y > most {
-                        foam.map(|c| c * most / y)
-                    } else {
-                        foam
-                    }
-                },
+                king: king_grey,
             },
             scale,
             place,
