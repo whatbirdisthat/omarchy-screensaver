@@ -1302,8 +1302,9 @@ mod tests {
         );
         assert!(bottom - top > 90.0, "{top} {bottom}");
         assert!(tris > 0);
-        // Its time over, nothing of it is left to draw.
-        for i in 90..(90 + (KING_LIFE * 30.0) as i32) {
+        // Its 11 s over (a literal: the check must not move with the constant), nothing of it
+        // is left to draw.
+        for i in 90..(11 * 30 + 3) {
             splashes.step(f64::from(i) * f64::from(dt), dt, eye);
         }
         assert!(

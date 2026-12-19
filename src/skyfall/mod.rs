@@ -4336,9 +4336,9 @@ mod tests {
                 "seed {seed}: {} breaks",
                 surf.king_breaks
             );
-            // Tall: well past a ring's splash-up, storm spray at a cliff, held at 190 m.
+            // Tall: storm spray at a cliff, 150-200 m (measured 180-184), held at 190 m.
             assert!(
-                (100.0..=200.0).contains(&highest_spray),
+                (150.0..=200.0).contains(&highest_spray),
                 "seed {seed}: spray {highest_spray}"
             );
             // Without it: no king breaks at all.
