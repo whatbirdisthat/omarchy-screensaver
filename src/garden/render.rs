@@ -16,8 +16,6 @@ use super::{
     flora::Segment,
     glass,
     heavens::{self, SkyGlow},
-    lights,
-    mycelium::{self, Mycelium},
     pool::Pool,
     scene::{Ground, Stone, Wall},
     sky::Light,
@@ -171,11 +169,9 @@ pub(super) const NEAR: f32 = 0.15;
 const FAR: f32 = 1200.0;
 /// Sky pixels whose clouds are sampled at a time.
 const CLOUD_CHUNK: usize = 128;
-/// The pools of moss light on the ground, out to MOSS_REACH metres, sRGB at full glow; and the
-/// mycelium's threads.
+/// The pools of moss light on the ground, out to MOSS_REACH metres, sRGB at full glow.
 const MOSS_REACH: f32 = 30.0;
 const MOSS: [f32; 3] = [12.0, 34.0, 16.0];
-const THREAD: [f32; 3] = [34.0, 120.0, 110.0];
 /// The glass ruin: what shows through a block, its dim reflection of the light, the moss
 /// light on its tops and the glow in the cracks between blocks, sRGB at full glow.
 const RUIN_TINT: [f32; 3] = [0.34, 0.3, 0.4];
@@ -192,7 +188,7 @@ pub(super) const SKY_CEILING: f32 = 0.345;
 /// Only the sun's small core may be brighter than the sky's ceiling, and never above this.
 pub(super) const DISC_CEILING: f32 = 0.37;
 /// No line, however lit, is brighter than this: under the sky's ceiling.
-const LINE_CEILING: f32 = 0.32;
+pub(super) const LINE_CEILING: f32 = 0.32;
 
 /// `rgb` with its luma eased above SKY_KNEE so that it never reaches SKY_CEILING, and is
 /// unchanged below: smooth, so a gradient stays a gradient rather than a flat plateau.
@@ -818,8 +814,8 @@ impl March<'_> {
                     albedo[i]
                         * (light.ambient[i] * (0.75 + 0.25 * normal[1]) + light.direct[i] * lit)
                 });
-                // The pools of moss light, glowing with the dark. (The mycelium is drawn as
-                // fine lines over the frame.)
+                // The pools of moss light, glowing with the dark. (The mycelium's cracks are
+                // drawn over the land.)
                 if b < 0.97 && z < MOSS_REACH {
                     let k = emit * (1.0 - b) * ground.glow_at(wx, wz);
                     for (i, c) in shade.iter_mut().enumerate() {
@@ -1213,69 +1209,14 @@ pub fn lines(
     });
 }
 
-/// The mycelium's threads, fine full-resolution lines on the ground glowing with the dark,
-/// a faint pulse travelling out along each, fading out with distance before they alias.
-#[allow(clippy::too_many_arguments)]
-pub fn mycelium(
-    canvas: &mut [u8],
-    size: (usize, usize),
-    buffers: &Buffers,
-    view: &View,
-    light: &Light,
-    net: &Mycelium,
-    time: f64,
-    pool: &Pool,
-) {
-    // The threads glow only as the dark comes on: none by day.
-    let emit = lights::share(light.altitude);
-    if emit < 0.02 {
-        return;
-    }
-    let time = time.rem_euclid(10_000.0) as f32;
-    banded(canvas, size, pool, &|band| {
-        let (hw, depth) = (buffers.fb.width, &buffers.depth);
-        let visible = |x: usize, y: usize, d: f32| {
-            let i = (y / 2) * hw + x / 2;
-            d <= depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
-        };
-        let colour = |c: [f32; 3], s: f32, phase: f32| {
-            let near =
-                ((mycelium::REACH - c[2]) / (mycelium::REACH - mycelium::FULL)).clamp(0.0, 1.0);
-            let k = emit * Mycelium::pulse(s, phase, time) * near;
-            THREAD.map(|v| v * k)
-        };
-        for thread in &net.threads {
-            let Some((mut a, mut b)) = Mycelium::near(view, thread) else {
-                continue;
-            };
-            let (mut sa, mut sb) = (thread.s[0], thread.s[1]);
-            if a[2] < NEAR || b[2] < NEAR {
-                let t = (NEAR - a[2]) / (b[2] - a[2]);
-                let cut: [f32; 3] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-                let s = sa + (sb - sa) * t;
-                if a[2] < NEAR {
-                    (a, sa) = (cut, s);
-                } else {
-                    (b, sb) = (cut, s);
-                }
-            }
-            let end = |c: [f32; 3], s: f32| {
-                let (x, y) = view.screen(c);
-                End {
-                    x: x * 2.0,
-                    y: y * 2.0,
-                    depth: c[2],
-                    colour: colour(c, s, thread.phase),
-                }
-            };
-            glow_line(band, end(a, sa), end(b, sb), &visible);
-        }
-    });
-}
-
 /// An anti-aliased line that adds its light to what it crosses, under the line ceiling: a
 /// glowing thread never darkens the ground it lies on, by day or by night.
-fn glow_line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32) -> bool) {
+pub(super) fn glow_line(
+    band: &mut Band,
+    a: End,
+    b: End,
+    visible: &impl Fn(usize, usize, f32) -> bool,
+) {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
     let steep = dy.abs() > dx.abs();
@@ -1325,9 +1266,41 @@ fn glow_line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f3
     }
 }
 
+/// The most canvas chunks [`dealt`] hands out.
+const MOST_DEALT: usize = 96;
+
+/// As [`banded`], but in chunks of a few dozen canvas rows dealt round-robin to the shares, so
+/// that lines crowded low in the frame (on the ground, near the eye) are shared out evenly.
+pub(super) fn dealt(
+    canvas: &mut [u8],
+    (width, height): (usize, usize),
+    pool: &Pool,
+    draw: &(dyn Fn(&mut Band) + Sync),
+) {
+    let shares = pool.shares().clamp(1, MAX_THREADS);
+    let rows = 24.max(height.div_ceil(MOST_DEALT));
+    let mut bands = canvas[..width * height * 4]
+        .chunks_mut(rows * width * 4)
+        .enumerate()
+        .map(|(k, pixels)| Band {
+            rows: pixels.len() / (width * 4),
+            pixels,
+            width,
+            first_row: k * rows,
+        });
+    let bands: [_; MOST_DEALT] = std::array::from_fn(|_| Mutex::new(bands.next()));
+    pool.run(&|k| {
+        for c in (k..MOST_DEALT).step_by(shares) {
+            if let Some(mut band) = take(&bands, c) {
+                draw(&mut band);
+            }
+        }
+    });
+}
+
 /// Runs `draw` over bands of canvas rows, a share each: every share draws every line, clipped
 /// to its rows, so the pixels are the same however many share the work.
-fn banded(
+pub(super) fn banded(
     canvas: &mut [u8],
     (width, height): (usize, usize),
     pool: &Pool,
@@ -1793,61 +1766,6 @@ mod tests {
                 "{threads} threads drew other clouds"
             );
         }
-    }
-
-    #[test]
-    fn the_threads_glow_at_night_never_darken_and_rest_by_day() {
-        use super::super::{camera::Drift, scene::Ground, sky::light};
-        let ground = Ground::new(5);
-        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
-        let net = Mycelium::new(5, &ground);
-        let (mut lit, mut darker, mut by_day, mut top) = (0, 0, 0, 0.0f32);
-        for k in 0..4 {
-            let pose = drift.pose(f64::from(k) * 41.0, |x, z| ground.land(x, z));
-            for altitude in [-25.0f32, 40.0] {
-                let light = light(altitude, 30.0);
-                let mut buffers = Buffers::new();
-                buffers.fit(1280, 720);
-                buffers.fb.pixels.fill(0xff10_1418);
-                buffers.depth.fill(f32::INFINITY);
-                let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
-                let mut canvas = vec![0u8; 1280 * 720 * 4];
-                buffers.fb.upscale_into(&mut canvas, 1280, 720, 1);
-                let before = canvas.clone();
-                let time = f64::from(k) * 3.0;
-                mycelium(
-                    &mut canvas,
-                    (1280, 720),
-                    &buffers,
-                    &view,
-                    &light,
-                    &net,
-                    time,
-                    &Pool::new(1),
-                );
-                for (after, under) in canvas.chunks_exact(4).zip(before.chunks_exact(4)) {
-                    if after == under {
-                        continue;
-                    }
-                    if altitude > 0.0 {
-                        by_day += 1;
-                    } else if (0..3).any(|c| after[c] < under[c]) {
-                        darker += 1;
-                    } else {
-                        lit += 1;
-                        top = top.max(luma([
-                            f32::from(after[2]),
-                            f32::from(after[1]),
-                            f32::from(after[0]),
-                        ]));
-                    }
-                }
-            }
-        }
-        assert!(lit > 2000, "{lit} pixels lit by the threads");
-        assert_eq!(darker, 0, "threads darkened {darker} pixels");
-        assert_eq!(by_day, 0, "threads drawn by day");
-        assert!(top <= LINE_CEILING + 0.01, "{top}");
     }
 
     #[test]
