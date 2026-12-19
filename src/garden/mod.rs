@@ -9,6 +9,7 @@ pub mod clouds;
 pub mod config;
 pub mod flora;
 pub mod gaze;
+pub mod glass;
 pub mod heavens;
 pub mod json;
 pub mod pool;
@@ -44,9 +45,6 @@ use wind::Wind;
 
 pub const NAME: &str = "walled-garden";
 
-/// How far from the middle of the clearing its contours are made.
-const CONTOUR_RADIUS: f32 = 46.0;
-
 pub struct Garden {
     seed: u64,
     time: f64,
@@ -62,13 +60,14 @@ pub struct Garden {
     skyline: Skyline,
     wall: Wall,
     flora: Flora,
+    /// The faerie garden's glass plants.
+    glass: glass::Glass,
     clouds: clouds::Sky,
     heavens: heavens::Heavens,
     /// The eye's slow looks up at the night sky.
     gaze: gaze::Gaze,
     /// The threads that draw each frame, 1..=4 shares.
     pool: pool::Pool,
-    contours: Vec<[[f32; 3]; 2]>,
     buffers: Buffers,
     /// The instant the garden starts at, Unix seconds. Headless, or with `GARDEN_TIME`, the
     /// garden's time runs on from it; live, it follows the system clock.
@@ -201,8 +200,8 @@ impl Garden {
         let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
         let skyline = Skyline::new(&ground, &drift);
         let wall = Wall::new(seed, &ground, &drift);
-        let flora = Flora::new(seed, &ground, &drift, &wall);
-        let contours = scene::contours(&ground, CONTOUR_RADIUS);
+        let flora = Flora::new(seed, &ground);
+        let glass = glass::Glass::new(seed, &ground, &drift, &wall);
         let heavens =
             heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
         let real = system_time();
@@ -231,6 +230,7 @@ impl Garden {
             skyline,
             wall,
             flora,
+            glass,
             clouds: clouds::Sky::new(seed),
             heavens,
             gaze: {
@@ -247,7 +247,6 @@ impl Garden {
                     .map_or(1, |n| n.get())
                     .min(render::MAX_THREADS),
             ),
-            contours,
             buffers: Buffers::new(),
             start,
             from_start: forced.is_some() || date.is_some() || options.headless,
@@ -359,6 +358,11 @@ impl Garden {
         });
     }
 
+    /// How many glass segments the last frame drew.
+    pub fn glass_in_view(&self) -> usize {
+        self.glass.ready()
+    }
+
     /// Advances by `dt` seconds, taking in any new observation. Allocates nothing.
     pub fn step(&mut self, dt: f64) {
         let dt = dt.max(0.0);
@@ -451,7 +455,6 @@ impl Garden {
         sample[stage_index(Stage::Gradient)] -= clouds_ms;
         sample[stage_index(Stage::Clouds)] += clouds_ms;
         render::stones(&mut self.buffers, &view, &light, &self.wall.stones);
-        render::stones(&mut self.buffers, &view, &light, &self.flora.rocks);
         mark(Stage::TerrainVertices, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(&mut self.buffers, &view, &light, &wind, &self.flora);
@@ -465,6 +468,10 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::LayerMid, &mut sample);
+        // The glass last of the half-resolution things: it shows what is behind it.
+        self.glass.prepare(&view, &light, &wind, self.time, half);
+        self.glass.draw(&mut self.buffers, &self.pool);
+        mark(Stage::LayerHigh, &mut sample);
         self.flora
             .prepare(&view, self.buffers.fb.height, &light, &wind);
         mark(Stage::Objects, &mut sample);
@@ -488,8 +495,7 @@ impl Garden {
             &self.buffers,
             &view,
             &light,
-            &self.contours,
-            (&self.wall, &self.flora.rocks, self.flora.segments()),
+            (&self.wall, self.flora.segments()),
             &self.pool,
         );
         mark(Stage::TerrainLines, &mut sample);
@@ -534,10 +540,10 @@ impl Garden {
 
 /// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
 /// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
-/// terrain.vertices the stones and rocks, layer.low the trunks, ferns and tufts, layer.mid the
-/// crowns, objects.draw the plants' lines made ready, compose+upscale the doubling into the
-/// canvas, sun the night sky's points and the moon, terrain.lines the contours, outlines and
-/// fronds, stars the rain, objects.list the clock, and clouds the clouds.
+/// terrain.vertices the wall's stones, layer.low the ash trunks, layer.mid the crowns,
+/// layer.high the glass plants, objects.draw the ash limbs made ready, compose+upscale the
+/// doubling into the canvas, sun the night sky's points and the moon, terrain.lines the stone
+/// outlines and the limbs, stars the rain, objects.list the clock, and clouds the clouds.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
@@ -548,6 +554,7 @@ fn stage_index(stage: Stage) -> usize {
         Stage::Frame => 6,
         Stage::LayerLow => 7,
         Stage::LayerMid => 8,
+        Stage::LayerHigh => 9,
         Stage::TerrainVertices => 11,
         Stage::TerrainFills => 12,
         Stage::TerrainLines => 13,
@@ -703,6 +710,42 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(seed(&given, ferny), 5);
+    }
+
+    #[test]
+    #[ignore = "a probe: prints GARDEN_AT values with each glass form close in front"]
+    fn probe_close_plants() {
+        let garden = Garden::new(&Options {
+            headless: true,
+            ..Options::default()
+        });
+        for kind in [
+            glass::Kind::Tree,
+            glass::Kind::Fiddlehead,
+            glass::Kind::Bulb,
+        ] {
+            let mut found = Vec::new();
+            for at in (0..3600).step_by(5) {
+                // After 240 frames at 30 a second.
+                let pose = garden
+                    .drift
+                    .pose(f64::from(at) + 8.0, |x, z| garden.ground.land(x, z));
+                let view = View::new(&pose, 960, 540);
+                let nearest = garden
+                    .glass
+                    .plants
+                    .iter()
+                    .filter(|p| p.kind == kind)
+                    .map(|p| view.camera([p.x, p.y, p.z]))
+                    .filter(|c| c[2] > 1.5 && c[0].abs() < 0.4 * c[2])
+                    .map(|c| c[2])
+                    .fold(f32::MAX, f32::min);
+                if nearest < 12.0 {
+                    found.push((at, nearest as i32));
+                }
+            }
+            eprintln!("{kind:?}: {found:?}");
+        }
     }
 
     fn headless_garden(seed: u64) -> Garden {
@@ -870,6 +913,7 @@ mod tests {
             Stage::Frame,
             Stage::LayerLow,
             Stage::LayerMid,
+            Stage::LayerHigh,
             Stage::TerrainVertices,
             Stage::TerrainFills,
             Stage::TerrainLines,

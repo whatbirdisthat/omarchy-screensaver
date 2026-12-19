@@ -1,5 +1,6 @@
 //! The garden's place, built once from the seed: a hillside clearing in the bush, rising to the
-//! east, with a low, broken dry-stone wall across it, and the clearing's contour lines.
+//! east, with a low, broken dry-stone wall across it, and the faint glowing mycelium and moss
+//! light on the clearing's dark earth.
 //!
 //! World axes: x east, y up, z north, in metres, the clearing's middle at the origin.
 
@@ -8,6 +9,12 @@ use std::f32::consts::{PI, TAU};
 use super::camera::Drift;
 use crate::skyfall::noise::{Perlin, Rng};
 
+/// The ground's glow: VEIN_GRID x VEIN_GRID texels VEIN_CELL metres apart, centred on the
+/// clearing, of mycelium veins and pools of moss light; and how many pools.
+const VEIN_GRID: usize = 768;
+const VEIN_CELL: f32 = 0.125;
+const VEIN_HALF: f32 = VEIN_GRID as f32 * VEIN_CELL / 2.0;
+const MOSS_POOLS: usize = 9;
 /// The height grid: GRID x GRID samples CELL metres apart, centred on the clearing.
 pub const GRID: usize = 320;
 pub const CELL: f32 = 2.0;
@@ -49,6 +56,36 @@ pub struct Ground {
     normals: Vec<[f32; 3]>,
     /// Ground plus canopy on the coarse far grid.
     far: Vec<f32>,
+    /// The veins and the moss light at each glow texel, 0..=255 each.
+    glow: Vec<[u8; 2]>,
+}
+
+/// The ground's glow table: thin branching veins where two noises cross zero, in patches, and
+/// a few soft pools of moss light in the clearing.
+fn glow_table(rng: &mut Rng) -> Vec<[u8; 2]> {
+    let noise = Perlin::new(rng.next_u64());
+    let pools: [(f32, f32, f32); MOSS_POOLS] = std::array::from_fn(|_| {
+        let (r, a) = (rng.range(3.0, 30.0), rng.range(0.0, TAU));
+        (r * a.cos(), r * a.sin(), rng.range(1.2, 3.0))
+    });
+    let mut glow = Vec::with_capacity(VEIN_GRID * VEIN_GRID);
+    for j in 0..VEIN_GRID {
+        for i in 0..VEIN_GRID {
+            let x = (i as f32 + 0.5) * VEIN_CELL - VEIN_HALF;
+            let z = (j as f32 + 0.5) * VEIN_CELL - VEIN_HALF;
+            let wide = 1.0 - noise.noise2(x / 2.4, z / 2.4).abs();
+            let fine = 1.0 - noise.noise2(x / 1.1 + 31.0, z / 1.1 - 17.0).abs();
+            let patches = smoothstep(-0.25, 0.35, noise.noise2(x / 9.0 + 100.0, z / 9.0));
+            let vein = (smoothstep(0.9, 0.985, wide) + 0.5 * smoothstep(0.93, 0.99, fine)).min(1.0)
+                * patches;
+            let moss: f32 = pools
+                .iter()
+                .map(|&(px, pz, r)| (-((x - px).powi(2) + (z - pz).powi(2)) / (r * r)).exp())
+                .sum();
+            glow.push([(vein * 255.0) as u8, (moss.min(1.0) * 255.0) as u8]);
+        }
+    }
+    glow
 }
 
 fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
@@ -75,6 +112,7 @@ impl Ground {
             tone: Vec::with_capacity(GRID * GRID),
             normals: Vec::with_capacity(GRID * GRID),
             far: Vec::with_capacity(FAR_GRID * FAR_GRID),
+            glow: Vec::new(),
         };
         for j in 0..GRID {
             for i in 0..GRID {
@@ -109,7 +147,18 @@ impl Ground {
                 ground.far.push(ground.land(x, z) + ground.canopy(x, z, b));
             }
         }
+        ground.glow = glow_table(&mut rng);
         ground
+    }
+
+    /// The veins and the moss light at (x, z), each 0..=1; none off the glow's table.
+    pub fn glow_at(&self, x: f32, z: f32) -> (f32, f32) {
+        let (gx, gz) = ((x + VEIN_HALF) / VEIN_CELL, (z + VEIN_HALF) / VEIN_CELL);
+        if !(gx >= 0.0 && gz >= 0.0 && gx < VEIN_GRID as f32 && gz < VEIN_GRID as f32) {
+            return (0.0, 0.0);
+        }
+        let [v, m] = self.glow[gz as usize * VEIN_GRID + gx as usize];
+        (f32::from(v) / 255.0, f32::from(m) / 255.0)
     }
 
     fn grid_point(i: usize, j: usize) -> (f32, f32) {
@@ -640,55 +689,6 @@ pub(super) fn clear_of(path: &[[f32; 2]], stone: &Stone) -> bool {
     })
 }
 
-/// The clearing's contour lines: segments on the bare ground every `INTERVAL` metres of
-/// height, by marching squares, lifted a little off it.
-pub const INTERVAL: f32 = 0.5;
-
-pub fn contours(ground: &Ground, radius: f32) -> Vec<[[f32; 3]; 2]> {
-    let step = CELL;
-    let n = (2.0 * radius / step) as i32;
-    let mut out = Vec::new();
-    for j in 0..n {
-        for i in 0..n {
-            let (x0, z0) = (-radius + i as f32 * step, -radius + j as f32 * step);
-            let corners = [
-                (x0, z0),
-                (x0 + step, z0),
-                (x0 + step, z0 + step),
-                (x0, z0 + step),
-            ];
-            if corners.iter().any(|&(x, z)| ground.bush_at(x, z) > 0.3) {
-                continue;
-            }
-            let h = corners.map(|(x, z)| ground.land(x, z));
-            let lo = h.iter().copied().fold(f32::MAX, f32::min);
-            let hi = h.iter().copied().fold(f32::MIN, f32::max);
-            let mut level = (lo / INTERVAL).ceil() * INTERVAL;
-            while level < hi {
-                let mut ends = [[0.0f32; 3]; 4];
-                let mut count = 0;
-                for e in 0..4 {
-                    let (a, b) = (e, (e + 1) % 4);
-                    let (ha, hb) = (h[a], h[b]);
-                    if (ha < level) != (hb < level) {
-                        let t = (level - ha) / (hb - ha);
-                        let (xa, za) = corners[a];
-                        let (xb, zb) = corners[b];
-                        ends[count] = [xa + (xb - xa) * t, level + 0.03, za + (zb - za) * t];
-                        count += 1;
-                    }
-                }
-                // Two crossings make one segment; four (a saddle) make two.
-                for k in (0..count - count % 2).step_by(2) {
-                    out.push([ends[k], ends[k + 1]]);
-                }
-                level += INTERVAL;
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,17 +928,25 @@ mod tests {
     }
 
     #[test]
-    fn contours_follow_the_ground_in_the_clearing() {
+    fn the_clearing_glows_with_thin_veins_and_a_few_pools_of_moss() {
         let ground = Ground::new(5);
-        let lines = contours(&ground, 40.0);
-        assert!(lines.len() > 200, "{}", lines.len());
-        for [a, b] in &lines {
-            for p in [a, b] {
-                assert!((p[1] - 0.03 - ground.land(p[0], p[2])).abs() < 0.2, "{p:?}");
-                let level = (p[1] - 0.03) / INTERVAL;
-                assert!((level - level.round()).abs() < 1e-3);
+        let (mut veins, mut moss, mut samples) = (0, 0, 0);
+        for j in 0..200 {
+            for i in 0..200 {
+                let (x, z) = (i as f32 * 0.3 - 30.0, j as f32 * 0.3 - 30.0);
+                let (v, m) = ground.glow_at(x, z);
+                samples += 1;
+                veins += usize::from(v > 0.3);
+                moss += usize::from(m > 0.3);
             }
         }
+        // Veins thin: a few hundredths of the ground; the moss pools a little more.
+        let (vs, ms) = (veins as f32 / samples as f32, moss as f32 / samples as f32);
+        assert!((0.01..0.15).contains(&vs), "veins on {vs}");
+        assert!((0.005..0.2).contains(&ms), "moss on {ms}");
+        // Off the table, nothing.
+        assert_eq!(ground.glow_at(400.0, 0.0), (0.0, 0.0));
+        assert_eq!(ground.glow_at(f32::NAN, 0.0), (0.0, 0.0));
     }
 
     #[test]

@@ -1,0 +1,1172 @@
+//! Glass: the faerie garden's plants, each a few chains of glass tubes built once from the
+//! seed. Every frame the chains sway in the smoothed wind and each segment is drawn as a
+//! tapered capsule at half resolution: the thickness through it, t = sqrt(1 - (d/r)^2), and
+//! a fake normal (d/r, t) shade a fresnel rim in the outer colour, sap that pulses slowly up
+//! the tube, a glowing heart in the bulbs, a small glint of the sun or moon, and the frame
+//! behind showing through, bent by the normal and tinted. The glow follows the dark: it is
+//! faint by day and full at night. Nothing allocates per frame.
+
+use std::{f32::consts::TAU, sync::Mutex};
+
+use super::{
+    camera::Drift,
+    flora::near_any,
+    pool::Pool,
+    render::{self, Buffers, NEAR, View},
+    scene::{self, Ground, Wall},
+    sky::Light,
+    wind::Wind,
+};
+use crate::skyfall::{
+    fb::{MAX_BANDS, costed_starts, split_bands},
+    noise::{Perlin, Rng},
+    palette::{bayer_threshold, cap_luma, dither_channel, luma},
+};
+
+/// Plants grow within this far of the clearing's middle, metres.
+const GLASS_RANGE: f32 = 70.0;
+/// Plants stand beside the camera's path about this often, metres.
+const PATH_EVERY: f32 = 9.0;
+/// And are drawn out to here.
+const DRAW_RANGE: f32 = 60.0;
+/// A segment thinner than this, in half-resolution pixels, is not drawn.
+const LEAST_RADIUS: f32 = 0.3;
+/// How far the frame behind is bent, in tube radii at the rim.
+const REFRACT: f32 = 0.6;
+/// The glow by day, of its full strength at night.
+const DAY_EMIT: f32 = 0.22;
+/// The sap's pulses: a table over one period, the pulses per metre, and periods a second.
+const PULSES: usize = 64;
+const PULSE_PER_METRE: f32 = 0.7;
+const PULSE_SPEED: f64 = 0.18;
+/// How strongly the sap and the rim glow at full emission.
+const SAP_GAIN: f32 = 0.5;
+const RIM_GLOW: f32 = 0.9;
+
+/// The three forms of plant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A branching glass tree, 2 to 4 m.
+    Tree,
+    /// A cluster of tall stems curling into fiddleheads.
+    Fiddlehead,
+    /// Low bulbs with glowing hearts.
+    Bulb,
+}
+
+/// How a tube looks: colours in sRGB 0..=255 at full glow; `tint` scales what shows through.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Look {
+    pub rim: [f32; 3],
+    pub sap: [f32; 3],
+    pub tint: [f32; 3],
+    pub body: [f32; 3],
+    pub heart: [f32; 3],
+}
+
+/// A point of a tube's chain, relative to its plant's root: its radius, its distance along
+/// the tube from the tube's start, and how much of the plant's sway it takes.
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    p: [f32; 3],
+    r: f32,
+    s: f32,
+    sway: f32,
+}
+
+/// A chain of nodes, `first..first + count`, drawn as the segments between them.
+#[derive(Clone, Copy, Debug)]
+struct Tube {
+    first: u32,
+    count: u32,
+    length: f32,
+    look: Look,
+}
+
+/// One plant: where it stands, its form and size, and its tubes.
+#[derive(Clone, Copy, Debug)]
+pub struct Plant {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub kind: Kind,
+    pub height: f32,
+    /// How far it spreads from its root, metres.
+    pub reach: f32,
+    phase: f32,
+    tubes: (u32, u32),
+}
+
+/// One segment on the half-resolution screen, ready to draw.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seg {
+    a: [f32; 2],
+    ab: [f32; 2],
+    inv: f32,
+    /// Radii at its ends in pixels, and in metres.
+    r: [f32; 2],
+    wr: [f32; 2],
+    z: [f32; 2],
+    /// Distance along the tube at its ends, metres, and as a share of the tube.
+    s: [f32; 2],
+    v: [f32; 2],
+    bounds: [i32; 4],
+    look: Look,
+    phase: f32,
+    /// What the haze leaves of its own light.
+    own: f32,
+}
+
+/// What every segment shares in one frame.
+#[derive(Clone, Copy, Debug)]
+struct Shading {
+    emit: f32,
+    ambient: f32,
+    glint: f32,
+    /// The half vector between the light and the eye, screen axes: right, up, out.
+    half: [f32; 3],
+    cap: f32,
+    flow: f32,
+    pulses: [f32; PULSES],
+}
+
+/// How strongly the glass glows with the sun at `altitude` degrees: DAY_EMIT by day, rising
+/// through the gloaming to full once it is dark.
+pub fn emission(altitude: f32) -> f32 {
+    let t = ((6.0 - altitude) / 16.0).clamp(0.0, 1.0);
+    DAY_EMIT + (1.0 - DAY_EMIT) * t * t * (3.0 - 2.0 * t)
+}
+
+pub struct Glass {
+    pub plants: Vec<Plant>,
+    tubes: Vec<Tube>,
+    nodes: Vec<Node>,
+    /// This frame's nodes on the screen: column, row, depth, pixels per metre; and whether
+    /// in front of the eye.
+    placed: Vec<([f32; 4], bool)>,
+    segs: Vec<Seg>,
+    /// The frame as it was before the glass, to see through.
+    behind: Vec<u32>,
+    /// About what each half-resolution row of glass costs, for splitting it between threads.
+    row_cost: Vec<f32>,
+    shading: Shading,
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    a.map(|c| c * k)
+}
+
+fn normalise(a: [f32; 3]) -> [f32; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-6);
+    scale(a, 1.0 / l)
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `d` turned by `angle` towards the side at `azimuth` round it.
+fn turn(d: [f32; 3], angle: f32, azimuth: f32) -> [f32; 3] {
+    let side = if d[1].abs() > 0.95 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = normalise(cross(d, side));
+    let v = cross(d, u);
+    let perp = add(scale(u, azimuth.cos()), scale(v, azimuth.sin()));
+    normalise(add(scale(d, angle.cos()), scale(perp, angle.sin())))
+}
+
+/// A colour from `choices`, varied a little.
+fn pick(rng: &mut Rng, choices: &[[f32; 3]]) -> [f32; 3] {
+    let c = choices[rng.below(choices.len())];
+    let k = rng.range(0.92, 1.08);
+    c.map(|v| (v * k).min(255.0))
+}
+
+const TREE_RIMS: [[f32; 3]; 3] = [
+    [92.0, 48.0, 150.0],
+    [110.0, 52.0, 140.0],
+    [76.0, 46.0, 138.0],
+];
+const TREE_SAPS: [[f32; 3]; 3] = [
+    [236.0, 150.0, 44.0],
+    [240.0, 172.0, 64.0],
+    [226.0, 128.0, 40.0],
+];
+const FERN_RIMS: [[f32; 3]; 3] = [
+    [40.0, 160.0, 150.0],
+    [48.0, 140.0, 168.0],
+    [36.0, 170.0, 132.0],
+];
+const FERN_SAPS: [[f32; 3]; 3] = [
+    [236.0, 104.0, 140.0],
+    [244.0, 132.0, 160.0],
+    [226.0, 96.0, 168.0],
+];
+const BULB_RIMS: [[f32; 3]; 2] = [[48.0, 184.0, 104.0], [40.0, 170.0, 120.0]];
+const BULB_HEARTS: [[f32; 3]; 3] = [
+    [255.0, 214.0, 120.0],
+    [236.0, 255.0, 150.0],
+    [255.0, 190.0, 140.0],
+];
+
+/// Builds a plant's tubes into the shared tables.
+struct Builder<'a> {
+    nodes: &'a mut Vec<Node>,
+    tubes: &'a mut Vec<Tube>,
+    height: f32,
+}
+
+impl Builder<'_> {
+    /// A tube through `points` (position, radius), swaying more the higher and wider it is.
+    fn tube(&mut self, points: &[([f32; 3], f32)], look: Look) {
+        if points.len() < 2 {
+            return;
+        }
+        let first = self.nodes.len() as u32;
+        let mut s = 0.0;
+        for (k, &(p, r)) in points.iter().enumerate() {
+            if k > 0 {
+                let q = points[k - 1].0;
+                s += ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+            }
+            let up = (p[1] / self.height).clamp(0.0, 1.0);
+            let out = (p[0].hypot(p[2]) / self.height).min(1.0);
+            self.nodes.push(Node {
+                p,
+                r,
+                s,
+                sway: (up * up.sqrt() + 0.5 * out).min(1.2),
+            });
+        }
+        self.tubes.push(Tube {
+            first,
+            count: points.len() as u32,
+            length: s,
+            look,
+        });
+    }
+
+    /// A branch from `start` along `dir`, bending upward, with children while `depth` lasts.
+    #[allow(clippy::too_many_arguments)]
+    fn branch(
+        &mut self,
+        rng: &mut Rng,
+        start: [f32; 3],
+        dir: [f32; 3],
+        length: f32,
+        radius: f32,
+        depth: u32,
+        look: Look,
+    ) {
+        const STEPS: usize = 4;
+        let mut points = [([0.0f32; 3], 0.0f32); STEPS];
+        let (mut p, mut d) = (start, dir);
+        for (k, point) in points.iter_mut().enumerate() {
+            let f = k as f32 / (STEPS - 1) as f32;
+            *point = (p, radius * (1.0 - 0.55 * f));
+            d = normalise(add(
+                add(d, [0.0, 0.28, 0.0]),
+                [rng.range(-0.15, 0.15), 0.0, rng.range(-0.15, 0.15)],
+            ));
+            p = add(p, scale(d, length / (STEPS - 1) as f32));
+        }
+        self.tube(&points, look);
+        if depth == 0 {
+            return;
+        }
+        for &(at, r) in &points[1..STEPS - 1] {
+            for _ in 0..2 {
+                if rng.unit() < 0.6 {
+                    let child = turn(dir, rng.range(0.5, 0.95), rng.range(0.0, TAU));
+                    let shorter = length * rng.range(0.5, 0.7);
+                    self.branch(rng, at, child, shorter, r * 0.7, depth - 1, look);
+                }
+            }
+        }
+    }
+}
+
+/// A branching glass tree, 2 to 4 m: a dark violet rim and amber sap. Gives its height and
+/// reach.
+fn tree(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f32) {
+    let height = rng.range(2.0, 4.0);
+    let look = Look {
+        rim: pick(rng, &TREE_RIMS),
+        sap: pick(rng, &TREE_SAPS),
+        tint: [0.78, 0.7, 0.95],
+        body: [18.0, 8.0, 28.0],
+        heart: [0.0; 3],
+    };
+    let mut b = Builder {
+        nodes,
+        tubes,
+        height,
+    };
+    let (lean, lean_at) = (rng.range(0.0, 0.12), rng.range(0.0, TAU));
+    let radius = 0.075 * height / 3.0;
+    let trunk_top = 0.6 * height;
+    const TRUNK: usize = 6;
+    let mut trunk = [([0.0f32; 3], 0.0f32); TRUNK];
+    for (k, point) in trunk.iter_mut().enumerate() {
+        let f = k as f32 / (TRUNK - 1) as f32;
+        let y = trunk_top * f - 0.08;
+        let bend = lean * y + 0.03 * (f * 5.0 + lean_at).sin();
+        *point = (
+            [bend * lean_at.cos(), y, bend * lean_at.sin()],
+            radius * (1.0 - 0.45 * f),
+        );
+    }
+    b.tube(&trunk, look);
+    // Main boughs from the upper trunk, and the leader going on up.
+    for &(at, r) in &trunk[2..TRUNK - 1] {
+        let boughs = 1 + usize::from(rng.unit() < 0.5);
+        for _ in 0..boughs {
+            let dir = turn([0.0, 1.0, 0.0], rng.range(0.6, 1.1), rng.range(0.0, TAU));
+            let length = height * rng.range(0.25, 0.38);
+            b.branch(rng, at, dir, length, r * 0.7, 2, look);
+        }
+    }
+    let (top, r) = trunk[TRUNK - 1];
+    b.branch(rng, top, [0.0, 1.0, 0.0], height * 0.32, r, 2, look);
+    (height, 0.45 * height)
+}
+
+/// A cluster of tall stems curling into fiddleheads: a teal rim and rose sap.
+fn fiddleheads(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f32) {
+    let size = rng.range(0.8, 1.25);
+    let look = Look {
+        rim: pick(rng, &FERN_RIMS),
+        sap: pick(rng, &FERN_SAPS),
+        tint: [0.7, 0.94, 0.92],
+        body: [8.0, 24.0, 22.0],
+        heart: [0.0; 3],
+    };
+    let stems = 4 + rng.below(5);
+    let tallest = 2.3 * size;
+    let mut b = Builder {
+        nodes,
+        tubes,
+        height: tallest,
+    };
+    const MOST: usize = 64;
+    let mut points = [([0.0f32; 3], 0.0f32); MOST];
+    for _ in 0..stems {
+        let (r0, a0) = (rng.range(0.0, 0.3), rng.range(0.0, TAU));
+        let base = [r0 * a0.cos(), -0.05, r0 * a0.sin()];
+        let height = rng.range(0.9, 2.2) * size;
+        let away = rng.range(0.0, TAU);
+        let (ex, ez) = (away.cos(), away.sin());
+        let lean = rng.range(0.05, 0.2);
+        let thick = 0.028 * size;
+        // Up the stem, leaning out a little more as it rises.
+        let mut n = 0;
+        let rise = 6;
+        for k in 0..=rise {
+            let f = k as f32 / rise as f32;
+            let y = height * f;
+            let out = lean * y * f;
+            points[n] = ([base[0] + ex * out, base[1] + y, base[2] + ez * out], thick);
+            n += 1;
+        }
+        // Then the coil: a curve whose bend tightens as it goes, outward and over.
+        let (mut p, mut heading) = (points[n - 1].0, (2.0 * lean).atan());
+        let mut bend = 1.0 / (rng.range(0.25, 0.4) * size);
+        let (turns, ds) = (rng.range(1.1, 1.8) * TAU, 0.05 * size);
+        let start = heading;
+        while heading - start < turns && n < MOST {
+            p = [
+                p[0] + ds * heading.sin() * ex,
+                p[1] + ds * heading.cos(),
+                p[2] + ds * heading.sin() * ez,
+            ];
+            points[n] = (p, 0.0);
+            n += 1;
+            heading += bend * ds;
+            bend *= (2.6 * ds / size).exp();
+        }
+        // Thinning from the stem to the coil's tip.
+        let coil_from = rise + 1;
+        for (k, point) in points[..n].iter_mut().enumerate() {
+            let f = if k < coil_from {
+                0.0
+            } else {
+                (k - coil_from + 1) as f32 / (n - coil_from).max(1) as f32
+            };
+            point.1 = thick * (1.0 - 0.6 * f);
+        }
+        b.tube(&points[..n], look);
+    }
+    (tallest, 0.6 * size)
+}
+
+/// Low bulbs: a translucent emerald body with a glowing heart, and a few curled leaves.
+fn bulbs(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f32) {
+    let rim = pick(rng, &BULB_RIMS);
+    let look = Look {
+        rim,
+        sap: scale(rim, 0.5),
+        tint: [0.55, 0.95, 0.68],
+        body: [18.0, 64.0, 34.0],
+        heart: pick(rng, &BULB_HEARTS),
+    };
+    let leaf = Look {
+        heart: [0.0; 3],
+        body: [6.0, 20.0, 10.0],
+        ..look
+    };
+    let count = 1 + rng.below(3);
+    let mut b = Builder {
+        nodes,
+        tubes,
+        height: 0.7,
+    };
+    let mut tallest = 0.0f32;
+    for k in 0..count {
+        let (r0, a0) = if k == 0 {
+            (0.0, 0.0)
+        } else {
+            (rng.range(0.15, 0.35), rng.range(0.0, TAU))
+        };
+        let (bx, bz) = (r0 * a0.cos(), r0 * a0.sin());
+        let stem = rng.range(0.05, 0.25);
+        let big = rng.range(0.09, 0.16);
+        let tilt = rng.range(-0.04, 0.04);
+        let bulb = [
+            ([bx, -0.05, bz], 0.015),
+            ([bx, stem, bz], 0.02),
+            ([bx + tilt, stem + 0.6 * big, bz], big),
+            ([bx + 1.6 * tilt, stem + 1.7 * big, bz], 0.25 * big),
+            ([bx + 2.0 * tilt, stem + 2.2 * big, bz], 0.008),
+        ];
+        tallest = tallest.max(stem + 2.2 * big);
+        b.tube(&bulb, look);
+        for _ in 0..2 {
+            let a = rng.range(0.0, TAU);
+            let (ex, ez) = (a.cos(), a.sin());
+            let reach = rng.range(0.15, 0.3);
+            let curl = [
+                ([bx, 0.0, bz], 0.012),
+                (
+                    [bx + ex * 0.4 * reach, 0.6 * reach, bz + ez * 0.4 * reach],
+                    0.01,
+                ),
+                ([bx + ex * reach, 0.8 * reach, bz + ez * reach], 0.008),
+                (
+                    [bx + ex * 1.2 * reach, 0.55 * reach, bz + ez * 1.2 * reach],
+                    0.005,
+                ),
+            ];
+            b.tube(&curl, leaf);
+        }
+    }
+    (tallest, 0.6)
+}
+
+/// How far a plant of `kind` keeps from the camera's path, metres.
+fn room(kind: Kind) -> f32 {
+    match kind {
+        Kind::Tree => 2.6,
+        Kind::Fiddlehead => 2.0,
+        Kind::Bulb => 1.2,
+    }
+}
+
+/// A plant of `kind` at `at` on the ground, built into the tables.
+fn grow(
+    rng: &mut Rng,
+    ground: &Ground,
+    kind: Kind,
+    [x, z]: [f32; 2],
+    (plants, tubes, nodes): (&mut Vec<Plant>, &mut Vec<Tube>, &mut Vec<Node>),
+) {
+    let first = tubes.len() as u32;
+    let (height, reach) = match kind {
+        Kind::Tree => tree(rng, nodes, tubes),
+        Kind::Fiddlehead => fiddleheads(rng, nodes, tubes),
+        Kind::Bulb => bulbs(rng, nodes, tubes),
+    };
+    plants.push(Plant {
+        x,
+        y: ground.land(x, z),
+        z,
+        kind,
+        height,
+        reach,
+        phase: rng.range(0.0, TAU),
+        tubes: (first, tubes.len() as u32),
+    });
+}
+
+impl Glass {
+    /// The plants for `seed`: trees and fiddleheads at the clearing's shaded edges where the
+    /// tree ferns stood, bulbs out in the clearing, clear of the path and the wall.
+    pub fn new(seed: u64, ground: &Ground, drift: &Drift, wall: &Wall) -> Self {
+        let mut rng = Rng::new(seed ^ 0x9e37_79b9);
+        let clumps = Perlin::new(rng.next_u64());
+        let path = scene::path_points(drift);
+        let (mut plants, mut tubes, mut nodes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut spots = Vec::new();
+        let cell = 2.6;
+        let n = (GLASS_RANGE / cell).ceil() as i32;
+        for j in -n..=n {
+            for i in -n..=n {
+                let x = i as f32 * cell + rng.range(-1.1, 1.1);
+                let z = j as f32 * cell + rng.range(-1.1, 1.1);
+                let roll = rng.unit();
+                let pick = rng.unit();
+                if x.hypot(z) > GLASS_RANGE {
+                    continue;
+                }
+                let b = ground.bush_at(x, z);
+                let edge = (0.03..0.97).contains(&b);
+                let share = if edge {
+                    0.3
+                } else if b < 0.03 {
+                    0.06
+                } else {
+                    0.0
+                };
+                let clump =
+                    (0.75 + 1.5 * clumps.fbm2(x / 18.0, z / 18.0, 2, 2.0, 0.5)).clamp(0.15, 1.0);
+                if roll >= share * clump {
+                    continue;
+                }
+                let kind = match (edge, pick) {
+                    (true, p) if p < 0.5 => Kind::Tree,
+                    (true, p) if p < 0.82 => Kind::Fiddlehead,
+                    (false, p) if p < 0.3 => Kind::Fiddlehead,
+                    _ => Kind::Bulb,
+                };
+                if near_any(&path, x, z, room(kind)) || near_any(&wall.line, x, z, 1.6) {
+                    continue;
+                }
+                spots.push([x, z]);
+                grow(
+                    &mut rng,
+                    ground,
+                    kind,
+                    [x, z],
+                    (&mut plants, &mut tubes, &mut nodes),
+                );
+            }
+        }
+        // And beside the camera's path every PATH_EVERY metres or so, so the eye passes close
+        // by some of each form.
+        let mut k = 0;
+        while k + 1 < path.len() {
+            let ([px, pz], [qx, qz]) = (path[k], path[k + 1]);
+            k += (PATH_EVERY / 0.1) as usize;
+            let (tx, tz) = (qx - px, qz - pz);
+            let l = tx.hypot(tz).max(1e-6);
+            let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+            let off = rng.range(2.8, 5.5);
+            let (x, z) = (px - side * tz / l * off, pz + side * tx / l * off);
+            let pick = rng.unit();
+            let kind = if pick < 0.4 {
+                Kind::Tree
+            } else if pick < 0.75 {
+                Kind::Fiddlehead
+            } else {
+                Kind::Bulb
+            };
+            if rng.unit() > 0.75
+                || near_any(&path, x, z, room(kind))
+                || near_any(&wall.line, x, z, 1.6)
+                || near_any(&spots, x, z, 2.0)
+            {
+                continue;
+            }
+            spots.push([x, z]);
+            grow(
+                &mut rng,
+                ground,
+                kind,
+                [x, z],
+                (&mut plants, &mut tubes, &mut nodes),
+            );
+        }
+        let segments = tubes.iter().map(|t: &Tube| t.count as usize - 1).sum();
+        let pulses = std::array::from_fn(|k| {
+            let w = 0.5 - 0.5 * (TAU * k as f32 / PULSES as f32).cos();
+            w * w * w
+        });
+        Self {
+            placed: vec![([0.0; 4], false); nodes.len()],
+            plants,
+            tubes,
+            nodes,
+            segs: Vec::with_capacity(segments),
+            behind: Vec::new(),
+            row_cost: Vec::new(),
+            shading: Shading {
+                emit: 0.0,
+                ambient: 0.0,
+                glint: 0.0,
+                half: [0.0, 0.0, 1.0],
+                cap: 0.3,
+                flow: 0.0,
+                pulses,
+            },
+        }
+    }
+
+    /// The segments made ready last frame.
+    pub fn ready(&self) -> usize {
+        self.segs.len()
+    }
+
+    /// The segments the plants were built with.
+    pub fn segment_count(&self) -> usize {
+        self.segs.capacity()
+    }
+
+    /// This frame's segments made ready, swayed by `wind` at `time` and culled to `view`
+    /// on a `rows`-high frame `columns` wide. Allocates nothing once the frame's size is set.
+    pub fn prepare(
+        &mut self,
+        view: &View,
+        light: &Light,
+        wind: &Wind,
+        time: f64,
+        (columns, rows): (usize, usize),
+    ) {
+        if self.row_cost.len() != rows + 1 {
+            // Only when the frame's size changes.
+            self.row_cost = vec![0.0; rows + 1];
+        }
+        self.row_cost.fill(0.0);
+        let capacity = self.segs.capacity();
+        self.segs.clear();
+        // The light: the sun's, or the moon's once it has gone.
+        let t = light.towards_sun;
+        let towards = normalise([
+            t[0] * view.right[0] + t[2] * view.right[2],
+            t[1],
+            -(t[0] * view.forward[0] + t[2] * view.forward[2]),
+        ]);
+        let shining = if t[1] > -0.05 {
+            luma(light.direct).min(1.0)
+        } else {
+            0.0
+        };
+        self.shading = Shading {
+            emit: emission(light.altitude),
+            ambient: (luma(light.ambient) / 0.25).min(1.0),
+            glint: shining,
+            half: normalise(add(towards, [0.0, 0.0, 1.0])),
+            cap: light.peak,
+            flow: (time * PULSE_SPEED).rem_euclid(1.0) as f32,
+            pulses: self.shading.pulses,
+        };
+        let (w, h) = (columns as f32, rows as f32);
+        for plant in &self.plants {
+            let (dx, dz) = (plant.x - view.eye[0], plant.z - view.eye[2]);
+            let distance = dx.hypot(dz);
+            if distance > DRAW_RANGE {
+                continue;
+            }
+            let middle = view.camera([plant.x, plant.y + 0.5 * plant.height, plant.z]);
+            let size = plant.reach + plant.height;
+            if middle[2] < -size || middle[0].abs() > middle[2].max(0.0) * view.half_field() + size
+            {
+                continue;
+            }
+            let (hz, reach) = match plant.kind {
+                Kind::Tree => (0.35, 0.06 * plant.height),
+                Kind::Fiddlehead => (0.5, 0.1 * plant.height),
+                Kind::Bulb => (0.8, 0.05),
+            };
+            let [sx, sz] = wind.sway(plant.x, plant.z, reach, hz, plant.phase);
+            let haze = (1.0 - (-distance / light.haze).exp()) * light.haze_most;
+            for tube in &self.tubes[plant.tubes.0 as usize..plant.tubes.1 as usize] {
+                let range = tube.first as usize..(tube.first + tube.count) as usize;
+                for k in range.clone() {
+                    let node = &self.nodes[k];
+                    let p = [
+                        plant.x + node.p[0] + sx * node.sway,
+                        plant.y + node.p[1],
+                        plant.z + node.p[2] + sz * node.sway,
+                    ];
+                    let c = view.camera(p);
+                    if c[2] < NEAR {
+                        self.placed[k].1 = false;
+                        continue;
+                    }
+                    let (px, py) = view.screen(c);
+                    self.placed[k] = ([px, py, c[2], view.scale(c)], true);
+                }
+                for k in range.start..range.end - 1 {
+                    let ((a, a_in), (b, b_in)) = (self.placed[k], self.placed[k + 1]);
+                    if !(a_in && b_in) || self.segs.len() == capacity {
+                        continue;
+                    }
+                    let (na, nb) = (&self.nodes[k], &self.nodes[k + 1]);
+                    let r = [na.r * a[3], nb.r * b[3]];
+                    if r[0].max(r[1]) < LEAST_RADIUS {
+                        continue;
+                    }
+                    let pad = r[0].max(r[1]) + 1.0;
+                    let x0 = (a[0].min(b[0]) - pad).max(0.0);
+                    let x1 = (a[0].max(b[0]) + pad).min(w);
+                    let y0 = (a[1].min(b[1]) - pad).max(0.0);
+                    let y1 = (a[1].max(b[1]) + pad).min(h);
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    let ab = [b[0] - a[0], b[1] - a[1]];
+                    let bounds = [x0 as i32, y0 as i32, x1.ceil() as i32, y1.ceil() as i32];
+                    let cost = (bounds[2] - bounds[0]) as f32;
+                    self.row_cost[bounds[1] as usize] += cost;
+                    self.row_cost[bounds[3] as usize] -= cost;
+                    self.segs.push(Seg {
+                        a: [a[0], a[1]],
+                        ab,
+                        inv: 1.0 / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-6),
+                        r,
+                        wr: [na.r, nb.r],
+                        z: [a[2], b[2]],
+                        s: [na.s, nb.s],
+                        v: [na.s / tube.length.max(1e-3), nb.s / tube.length.max(1e-3)],
+                        bounds,
+                        look: tube.look,
+                        phase: plant.phase / TAU,
+                        own: 1.0 - haze,
+                    });
+                }
+            }
+        }
+        // The cost of each row, from its changes.
+        let mut running = 0.0;
+        for c in &mut self.row_cost {
+            running += *c;
+            *c = running.max(0.0) + 1.0;
+        }
+    }
+
+    /// The segments made ready, drawn over `buffers` in bands of rows, one a share of `pool`.
+    pub fn draw(&mut self, buffers: &mut Buffers, pool: &Pool) {
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        if self.segs.is_empty() {
+            return;
+        }
+        if self.behind.len() != w * h {
+            // Only when the frame's size changes.
+            self.behind = vec![0; w * h];
+        }
+        self.behind.copy_from_slice(&buffers.fb.pixels[..w * h]);
+        let frame = Frame {
+            segs: &self.segs,
+            behind: &self.behind,
+            shading: &self.shading,
+            width: w,
+            height: h,
+        };
+        if pool.shares() <= 1 {
+            frame.band(
+                &mut buffers.fb.pixels[..w * h],
+                &mut buffers.depth[..w * h],
+                0,
+            );
+            return;
+        }
+        let row_cost = &self.row_cost;
+        let starts = costed_starts(h, pool.shares(), |y| row_cost[y]);
+        let mut bands = split_bands(&mut buffers.fb.pixels[..w * h], w, &starts)
+            .into_iter()
+            .zip(split_bands(&mut buffers.depth[..w * h], w, &starts))
+            .enumerate()
+            .map(|(b, (pixels, depth))| (pixels, depth, starts[b]));
+        let bands: [_; MAX_BANDS] = std::array::from_fn(|_| Mutex::new(bands.next()));
+        pool.run(&|b| {
+            if let Some((pixels, depth, first)) =
+                render::take(&bands, b).filter(|band| !band.0.is_empty())
+            {
+                frame.band(pixels, depth, first);
+            }
+        });
+    }
+}
+
+/// What the bands share while the glass is drawn.
+struct Frame<'a> {
+    segs: &'a [Seg],
+    behind: &'a [u32],
+    shading: &'a Shading,
+    width: usize,
+    height: usize,
+}
+
+fn unpack(p: u32) -> [f32; 3] {
+    [
+        ((p >> 16) & 0xff) as f32,
+        ((p >> 8) & 0xff) as f32,
+        (p & 0xff) as f32,
+    ]
+}
+
+impl Frame<'_> {
+    /// Draws every segment that reaches the rows of `pixels` and `depths`, from `first_row`.
+    fn band(&self, pixels: &mut [u32], depths: &mut [f32], first_row: usize) {
+        let w = self.width;
+        let rows = pixels.len() / w.max(1);
+        let (top, bottom) = (first_row as i32, (first_row + rows) as i32);
+        let sh = self.shading;
+        for seg in self.segs {
+            let [x0, y0, x1, y1] = seg.bounds;
+            let (from, to) = (y0.max(top), y1.min(bottom));
+            for y in from..to {
+                let py = y as f32 + 0.5;
+                let row = (y - top) as usize * w;
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    let (dx, dy) = (px - seg.a[0], py - seg.a[1]);
+                    let along = ((dx * seg.ab[0] + dy * seg.ab[1]) * seg.inv).clamp(0.0, 1.0);
+                    let r = seg.r[0] + (seg.r[1] - seg.r[0]) * along;
+                    let (qx, qy) = (dx - seg.ab[0] * along, dy - seg.ab[1] * along);
+                    let d2 = qx * qx + qy * qy;
+                    let edge = r + 0.5;
+                    if d2 >= edge * edge {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let u = (d / r.max(1e-3)).min(1.0);
+                    let t = (1.0 - u * u).sqrt();
+                    let wr = seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along;
+                    let z = seg.z[0] + (seg.z[1] - seg.z[0]) * along - t * wr;
+                    let i = row + x as usize;
+                    if z > depths[i] + 0.02 {
+                        continue;
+                    }
+                    self.shade(
+                        seg,
+                        sh,
+                        (x, y),
+                        (qx, qy, d),
+                        (u, t, along, r),
+                        z,
+                        &mut pixels[i],
+                        &mut depths[i],
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn shade(
+        &self,
+        seg: &Seg,
+        sh: &Shading,
+        (x, y): (i32, i32),
+        (qx, qy, d): (f32, f32, f32),
+        (u, t, along, r): (f32, f32, f32, f32),
+        z: f32,
+        pixel: &mut u32,
+        depth: &mut f32,
+    ) {
+        let look = &seg.look;
+        // The normal across the tube on the screen: out from its axis, as far as the rim.
+        let (nx, ny) = if d > 1e-4 {
+            (qx / d * u, qy / d * u)
+        } else {
+            (0.0, 0.0)
+        };
+        // What shows through, bent by the normal and tinted, the thick middle darker.
+        let bent = |dx: f32, dy: f32| {
+            let sx = (x as f32 + dx).clamp(0.0, (self.width - 1) as f32) as usize;
+            let sy = (y as f32 + dy).clamp(0.0, (self.height - 1) as f32) as usize;
+            unpack(self.behind[sy * self.width + sx])
+        };
+        let back = bent(nx * REFRACT * r, ny * REFRACT * r);
+        let through = 0.9 - 0.35 * t;
+        let mut c = [
+            back[0] * look.tint[0] * through,
+            back[1] * look.tint[1] * through,
+            back[2] * look.tint[2] * through,
+        ];
+        // Its own light: the rim, the body, the sap pulsing up, the heart, the glint.
+        let fresnel = (1.0 - t) * (1.0 - t) * (1.0 - t);
+        let rim = fresnel * (0.6 * sh.ambient + RIM_GLOW * sh.emit);
+        let s = seg.s[0] + (seg.s[1] - seg.s[0]) * along;
+        let f = (s * PULSE_PER_METRE - sh.flow + seg.phase).rem_euclid(1.0);
+        let pulse = sh.pulses[((f * PULSES as f32) as usize).min(PULSES - 1)];
+        let sap = t * (0.3 + 0.7 * pulse) * sh.emit * SAP_GAIN;
+        let body = (0.4 + 0.6 * t) * sh.emit;
+        let v = seg.v[0] + (seg.v[1] - seg.v[0]) * along - 0.5;
+        let heart = t * t * sh.emit * (-(v * v) / 0.04).exp();
+        // The fake normal in screen axes, up being minus the row.
+        let n = [nx, -ny, t];
+        let facing = n[0] * sh.half[0] + n[1] * sh.half[1] + n[2] * sh.half[2];
+        let glint = if sh.glint > 0.0 && facing > 0.9 {
+            let g = (facing - 0.9) * 10.0;
+            g * g * g * g * sh.glint * 160.0
+        } else {
+            0.0
+        };
+        for (k, c) in c.iter_mut().enumerate() {
+            *c += seg.own
+                * (look.rim[k] * rim
+                    + look.body[k] * body
+                    + look.sap[k] * sap
+                    + look.heart[k] * heart
+                    + glint);
+        }
+        let c = cap_luma(c, sh.cap);
+        // The edge, anti-aliased over what was there.
+        let cover = (r + 0.5 - d).clamp(0.0, 1.0);
+        let c = if cover < 1.0 {
+            let was = unpack(*pixel);
+            std::array::from_fn(|k| was[k] + (c[k] - was[k]) * cover)
+        } else {
+            c
+        };
+        let threshold = bayer_threshold(x as usize, y as usize);
+        *pixel = 0xff00_0000
+            | u32::from(dither_channel(c[0], threshold)) << 16
+            | u32::from(dither_channel(c[1], threshold)) << 8
+            | u32::from(dither_channel(c[2], threshold));
+        if cover >= 0.5 {
+            *depth = z.min(*depth);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::garden::{camera::Pose, scene::Ground, sky};
+
+    fn place(seed: u64) -> (Ground, Drift, Wall, Glass) {
+        let ground = Ground::new(seed);
+        let drift = Drift::along(seed, f64::from(ground.contour_bearing()));
+        let wall = Wall::new(seed, &ground, &drift);
+        let glass = Glass::new(seed, &ground, &drift, &wall);
+        (ground, drift, wall, glass)
+    }
+
+    #[test]
+    fn the_glow_follows_the_dark() {
+        assert!((emission(30.0) - DAY_EMIT).abs() < 1e-6);
+        assert!((emission(-20.0) - 1.0).abs() < 1e-6);
+        let gloaming = emission(-2.0);
+        assert!(gloaming > DAY_EMIT + 0.2 && gloaming < 0.95, "{gloaming}");
+        // Never falling as the sun goes down.
+        let mut last = 0.0;
+        for a in (-200..=400).rev() {
+            let e = emission(a as f32 / 10.0);
+            assert!(e >= last - 1e-6);
+            last = e;
+        }
+    }
+
+    #[test]
+    fn three_forms_grow_round_the_clearing_clear_of_the_path_and_the_wall() {
+        for seed in [1, 7, 42] {
+            let (ground, drift, wall, glass) = place(seed);
+            let count = |k: Kind| glass.plants.iter().filter(|p| p.kind == k).count();
+            let (trees, ferns, bulbs) = (
+                count(Kind::Tree),
+                count(Kind::Fiddlehead),
+                count(Kind::Bulb),
+            );
+            eprintln!(
+                "seed {seed}: {trees} trees, {ferns} fiddleheads, {bulbs} bulbs, {} segments",
+                glass.segment_count()
+            );
+            assert!(
+                trees >= 15 && ferns >= 15 && bulbs >= 15,
+                "{seed}: {trees} {ferns} {bulbs}"
+            );
+            let path = scene::path_points(&drift);
+            for p in &glass.plants {
+                assert!(!near_any(&path, p.x, p.z, 1.1), "{seed}: {p:?} on the path");
+                assert!(
+                    !near_any(&wall.line, p.x, p.z, 1.5),
+                    "{seed}: {p:?} on the wall"
+                );
+                // Trees and fiddleheads at the edge, none deep in the bush.
+                assert!(ground.bush_at(p.x, p.z) < 0.97, "{seed}: {p:?}");
+            }
+            // Sizes as briefed: trees 2 to 4 m, bulbs low.
+            for p in &glass.plants {
+                match p.kind {
+                    Kind::Tree => assert!((2.0..=4.0).contains(&p.height)),
+                    Kind::Bulb => assert!(p.height < 0.7, "{p:?}"),
+                    Kind::Fiddlehead => assert!(p.height < 3.0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_tube_is_a_chain_tapering_from_its_root() {
+        let (_, _, _, glass) = place(3);
+        for tube in &glass.tubes {
+            assert!(tube.count >= 2);
+            let nodes = &glass.nodes[tube.first as usize..(tube.first + tube.count) as usize];
+            assert_eq!(nodes[0].s, 0.0);
+            assert!((nodes[nodes.len() - 1].s - tube.length).abs() < 1e-4);
+            assert!(nodes.iter().all(|n| n.r > 0.0 && n.r < 0.2));
+            assert!(nodes.windows(2).all(|w| w[1].s > w[0].s));
+        }
+        // The fiddleheads coil: some stem's tip turns back down below its highest point.
+        let curled = glass
+            .plants
+            .iter()
+            .filter(|p| p.kind == Kind::Fiddlehead)
+            .any(|p| {
+                glass.tubes[p.tubes.0 as usize..p.tubes.1 as usize]
+                    .iter()
+                    .any(|t| {
+                        let nodes = &glass.nodes[t.first as usize..(t.first + t.count) as usize];
+                        let top = nodes.iter().map(|n| n.p[1]).fold(f32::MIN, f32::max);
+                        nodes[nodes.len() - 1].p[1] < top - 0.05
+                    })
+            });
+        assert!(curled);
+    }
+
+    /// A frame of plain sky colour with every plant of `kind` but one moved away, looked at
+    /// from `distance` m off at `altitude` degrees of sun: the frame, the depths, and how many
+    /// pixels the glass drew.
+    fn one_plant(kind: Kind, altitude: f32, distance: f32) -> (Buffers, usize) {
+        let (_, _, _, mut glass) = place(5);
+        let k = glass
+            .plants
+            .iter()
+            .position(|p| p.kind == kind)
+            .expect("a plant");
+        let mut plant = glass.plants[k];
+        plant.x = 0.0;
+        plant.y = 0.0;
+        plant.z = distance;
+        glass.plants.clear();
+        glass.plants.push(plant);
+        let pose = Pose {
+            x: 0.0,
+            y: 0.5 * plant.height,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let mut buffers = Buffers::new();
+        buffers.fit(480, 270);
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        buffers.fb.pixels.fill(0xff10_1420);
+        buffers.depth.fill(f32::INFINITY);
+        let view = View::new(&pose, w, h);
+        let light = sky::light(altitude, 90.0);
+        glass.prepare(&view, &light, &Wind::still(), 10.0, (w, h));
+        glass.draw(&mut buffers, &Pool::new(1));
+        let drawn = buffers.depth.iter().filter(|d| d.is_finite()).count();
+        (buffers, drawn)
+    }
+
+    fn brightest(buffers: &Buffers) -> f32 {
+        buffers
+            .fb
+            .pixels
+            .iter()
+            .map(|&p| luma(unpack(p)))
+            .fold(0.0, f32::max)
+    }
+
+    /// The mean luma of the pixels the glass drew.
+    fn glass_mean(buffers: &Buffers) -> f32 {
+        let (sum, n) = buffers
+            .fb
+            .pixels
+            .iter()
+            .zip(&buffers.depth)
+            .filter(|(_, d)| d.is_finite())
+            .fold((0.0, 0), |(s, n), (&p, _)| (s + luma(unpack(p)), n + 1));
+        sum / n.max(1) as f32
+    }
+
+    #[test]
+    fn each_form_draws_glass_that_glows_brighter_at_night_under_the_ceiling() {
+        for kind in [Kind::Tree, Kind::Fiddlehead, Kind::Bulb] {
+            let distance = if kind == Kind::Bulb { 1.5 } else { 5.0 };
+            let (day, drawn) = one_plant(kind, 40.0, distance);
+            let (night, night_drawn) = one_plant(kind, -25.0, distance);
+            assert!(drawn > 40, "{kind:?}: {drawn} pixels");
+            assert_eq!(drawn, night_drawn);
+            // Over the glass, the night's glow outshines the day's reflections.
+            let (d, n) = (glass_mean(&day), glass_mean(&night));
+            assert!(n > 1.3 * d, "{kind:?}: night {n} day {d}");
+            // Each under its frame's ceiling.
+            let (bd, bn) = (brightest(&day), brightest(&night));
+            assert!(bn <= sky::light(-25.0, 90.0).peak + 0.01, "{kind:?}: {bn}");
+            assert!(bd <= sky::light(40.0, 90.0).peak + 0.01, "{kind:?}: {bd}");
+        }
+    }
+
+    #[test]
+    fn the_glass_is_the_same_on_any_number_of_threads() {
+        let (_, _, _, glass_one) = place(9);
+        let (_, _, _, glass_four) = place(9);
+        let (ground, drift, ..) = place(9);
+        let pose = drift.pose(30.0, |x, z| ground.land(x, z));
+        let mut frames = Vec::new();
+        for (mut glass, threads) in [(glass_one, 1), (glass_four, 4)] {
+            let mut buffers = Buffers::new();
+            buffers.fit(640, 360);
+            let (w, h) = (buffers.fb.width, buffers.fb.height);
+            for (k, p) in buffers.fb.pixels.iter_mut().enumerate() {
+                *p = 0xff00_0000 | ((k as u32).wrapping_mul(2_654_435_761) >> 8) & 0x003f_3f3f;
+            }
+            buffers.depth.fill(f32::INFINITY);
+            let view = View::new(&pose, w, h);
+            glass.prepare(&view, &sky::light(-20.0, 0.0), &Wind::still(), 3.0, (w, h));
+            assert!(!glass.segs.is_empty());
+            glass.draw(&mut buffers, &Pool::new(threads));
+            frames.push((buffers.fb.pixels.clone(), buffers.depth.clone()));
+        }
+        assert!(frames[0].0 == frames[1].0 && frames[0].1 == frames[1].1);
+    }
+
+    #[test]
+    fn nearer_things_hide_the_glass() {
+        let (_, drawn) = one_plant(Kind::Tree, -25.0, 5.0);
+        assert!(drawn > 0);
+        // A wall of depth 1 m in front: nothing of the glass shows.
+        let (_, _, _, mut glass) = place(5);
+        let k = glass
+            .plants
+            .iter()
+            .position(|p| p.kind == Kind::Tree)
+            .unwrap();
+        let mut plant = glass.plants[k];
+        (plant.x, plant.y, plant.z) = (0.0, 0.0, 5.0);
+        glass.plants.clear();
+        glass.plants.push(plant);
+        let pose = Pose {
+            x: 0.0,
+            y: 1.5,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let mut buffers = Buffers::new();
+        buffers.fit(480, 270);
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        buffers.fb.pixels.fill(0xff10_1420);
+        buffers.depth.fill(1.0);
+        let view = View::new(&pose, w, h);
+        glass.prepare(&view, &sky::light(-25.0, 0.0), &Wind::still(), 1.0, (w, h));
+        glass.draw(&mut buffers, &Pool::new(1));
+        assert!(buffers.fb.pixels.iter().all(|&p| p == 0xff10_1420));
+    }
+}
