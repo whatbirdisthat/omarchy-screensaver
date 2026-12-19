@@ -355,11 +355,17 @@ mod tests {
         }
 
         /// Runs at 30 fps for `seconds`: the most cuts made at once, each cut's seconds made,
-        /// and the times cuts were made or undone.
-        fn run(&self, q: &mut Quality, seconds: f64) -> (u8, [f64; CUTS], Vec<(f64, u8)>) {
+        /// the times the number of cuts changed, and when the deck was cut.
+        #[allow(clippy::type_complexity)]
+        fn run(
+            &self,
+            q: &mut Quality,
+            seconds: f64,
+        ) -> (u8, [f64; CUTS], Vec<(f64, u8)>, Vec<f64>) {
             let mut since = [0.0; CUTS];
             let mut made = [0.0; CUTS];
             let (mut most, mut last, mut changes) = (0, [false; CUTS], Vec::new());
+            let mut decks = Vec::new();
             for frame in 0..(seconds * 30.0) as u64 {
                 let t = frame as f64 / 30.0;
                 q.observe(t, self.work(q, &since, frame, t));
@@ -367,6 +373,9 @@ mod tests {
                     let on = q.cut(c);
                     if on && !last[c as usize] {
                         since[c as usize] = t;
+                        if c == Cut::Deck {
+                            decks.push(t);
+                        }
                     }
                     if on {
                         made[c as usize] += 1.0 / 30.0;
@@ -378,7 +387,7 @@ mod tests {
                     changes.push((t, q.level()));
                 }
             }
-            (most, made, changes)
+            (most, made, changes, decks)
         }
     }
 
@@ -407,13 +416,22 @@ mod tests {
             jitter: 4.0,
         };
         let mut q = Quality::new(Mode::Auto);
-        let (most, made, _) = machine.run(&mut q, 1800.0);
+        let (most, made, _, decks) = machine.run(&mut q, 1800.0);
         // It tries, sees no help, undoes, and holds off: never two cuts at once, never one
         // kept, and the deck there for all but a few trials' worth of the half hour.
         assert_eq!(most, 1, "{q:?}");
         assert_eq!(q.level(), 0);
         assert!(q.refused >= 2, "{q:?}");
         assert!(made[Cut::Deck as usize] < 0.15 * 1800.0, "{made:?}");
+        // Each try at the deck waits at least as long as the one before, and the waits grow
+        // (the first is set by the hold while the other cuts have their turn).
+        let gaps: Vec<f64> = decks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.len() >= 3
+                && gaps.windows(2).all(|g| g[1] >= g[0])
+                && gaps[gaps.len() - 1] >= 1.8 * gaps[0],
+            "{decks:?}"
+        );
     }
 
     #[test]
@@ -425,7 +443,7 @@ mod tests {
             jitter: 4.0,
         };
         let mut q = Quality::new(Mode::Auto);
-        let (_, _, changes) = machine.run(&mut q, 90.0);
+        let (_, _, changes, _) = machine.run(&mut q, 90.0);
         assert!(
             q.cut(Cut::Deck) && !q.cut(Cut::Caps) && !q.cut(Cut::Kings),
             "{q:?}"
@@ -459,7 +477,7 @@ mod tests {
             jitter: 4.0,
         };
         let mut q = Quality::new(Mode::Auto);
-        let (_, _, changes) = machine.run(&mut q, 400.0);
+        let (_, _, changes, _) = machine.run(&mut q, 400.0);
         assert_eq!(q.level(), 0, "{changes:?}");
         assert!(
             changes.iter().any(|&(t, l)| t > 180.0 && l == 0),
@@ -511,8 +529,10 @@ mod tests {
             let mut q = Quality::new(mode);
             for frame in 0..1800 {
                 q.observe(frame as f64 / 30.0, 50.0);
+                // Not once, on any frame.
+                assert_eq!(q.level(), level, "{mode:?} at frame {frame}");
             }
-            assert_eq!(q.level(), level, "{mode:?}");
+            assert_eq!(q.changes, 0, "{mode:?}");
         }
         // Fixed levels cut in the order king breaks, whitecaps, deck.
         let two = Quality::new(Mode::Fixed(2));
