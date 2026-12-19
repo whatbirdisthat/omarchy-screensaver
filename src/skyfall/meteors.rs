@@ -17,7 +17,7 @@ use super::{
     splash::{self, Splashes},
     surf::{self, Surf},
     terrain::{self, Terrain},
-    vector::{Band, End, line},
+    vector::{Band, End, line, streak},
     world::{Sea, TODAY},
 };
 
@@ -1969,7 +1969,7 @@ fn shallow(
         if let (Some(a), Some(b)) = (place(a), place(b)) {
             push(
                 out,
-                Draw::Line(
+                Draw::Streak(
                     End {
                         x: a.0,
                         y: a.1,
@@ -2088,7 +2088,7 @@ fn fragments_and_ripples(
         };
         push(
             out,
-            Draw::Line(
+            Draw::Streak(
                 End {
                     x: q.0,
                     y: q.1,
@@ -2156,14 +2156,14 @@ fn fragments_and_ripples(
         if lit <= 0.01 {
             continue;
         }
-        let colour = water.map(|c| c * 0.8 * lit);
+        let colour = foam.map(|c| c * 0.8 * lit);
         let mut last = place(breakup::ripple_point(ripple, r, 0));
         for k in 1..=breakup::RING_POINTS {
             let next = place(breakup::ripple_point(ripple, r, k));
             if let (Some(a), Some(b)) = (last, next) {
                 push(
                     out,
-                    Draw::Line(
+                    Draw::Streak(
                         End {
                             x: a.0,
                             y: a.1,
@@ -2396,6 +2396,9 @@ fn find_target(
 pub enum Draw {
     /// A Wu line, as the wireframe's.
     Line(End, End),
+    /// A Wu line that only lightens what is behind it: a meteor's streak or train, which
+    /// fades into the sky, never darker than it.
+    Streak(End, End),
     /// A chunky square sprite laid over the scene.
     Square {
         x: f32,
@@ -2445,7 +2448,7 @@ pub fn draw(
     let width = band.width;
     for item in items {
         match *item {
-            Draw::Line(a, b) => {
+            Draw::Line(a, b) | Draw::Streak(a, b) => {
                 if (a.y < top - 2.0 && b.y < top - 2.0)
                     || (a.y > bottom + 2.0 && b.y > bottom + 2.0)
                 {
@@ -2469,7 +2472,11 @@ pub fn draw(
                         ..b
                     },
                 );
-                line(band, a, b, visible);
+                if matches!(item, Draw::Streak(..)) {
+                    streak(band, a, b, visible);
+                } else {
+                    line(band, a, b, visible);
+                }
             }
             Draw::Square {
                 x,
@@ -3383,6 +3390,99 @@ mod tests {
             breakup |= with.events().any(|e| e.kind == Kind::Breakup);
         }
         assert!(skip && breakup);
+    }
+
+    /// The darkest a meteor of `kind`, spawned at `now` over seed `seed`'s shower and drawn
+    /// every 1/15 s for `seconds` over a plain sky of `sky` (red, green, blue) under `mood`,
+    /// leaves any pixel against the same frame drawn by the same shower without it: the most
+    /// luma it takes away (0 if it never does), when, and how many pixels it lit at all.
+    fn darkest(
+        kind: Kind,
+        seed: u64,
+        now: f64,
+        seconds: f64,
+        mood: &Mood,
+        sky: [u8; 3],
+    ) -> (f32, f64, usize) {
+        let terrain = Terrain::new(1);
+        let mut shower = Shower::new(seed);
+        shower.scheduled = false;
+        // The same shower without it: its surf and the rest drawn the same.
+        let mut without = Shower::new(seed);
+        without.scheduled = false;
+        // Straight ahead at rest, so it is in view.
+        shower.inject(kind, Some((0.0, -1.0)), now + kind.lead());
+        let (w, h) = (960usize, 540usize);
+        let focal = 685.0f32;
+        let horizon = 0.7 * h as f32;
+        let (mut out, mut out_without) = (Vec::new(), Vec::new());
+        let mut pixels = vec![0u8; w * h * 4];
+        let mut behind = vec![0u8; w * h * 4];
+        let (mut worst, mut when, mut lit) = (0.0f32, 0.0, 0);
+        let dt = 1.0 / 15.0;
+        let mut time = now - 0.5;
+        while time < now + seconds {
+            shower.step(time, dt, &terrain, 0.0, 0.0);
+            without.step(time, dt, &terrain, 0.0, 0.0);
+            time += dt;
+            let at = eye(&TODAY, time, 0.0);
+            let rest = ship::rest_azimuth(time);
+            let (sr, cr) = rest.sin_cos();
+            let place = |p: Point| {
+                let (dx, dy, dz) = ((p.x - at.x) as f32, p.y - at.y, (p.z - at.z) as f32);
+                // Into the view's frame: forward along the rest bearing, right, up.
+                let fwd = dx * sr + dz * cr;
+                let right = dx * cr - dz * sr;
+                (fwd > 1.0).then(|| {
+                    (
+                        w as f32 / 2.0 + focal * right / fwd,
+                        horizon - focal * dy / fwd,
+                        fwd,
+                    )
+                })
+            };
+            shower.draw_list(time, mood, 0.5, 1.0, &place, &mut out);
+            without.draw_list(time, mood, 0.5, 1.0, &place, &mut out_without);
+            for (canvas, items) in [(&mut pixels, &out), (&mut behind, &out_without)] {
+                for px in canvas.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[sky[2], sky[1], sky[0], 255]);
+                }
+                let mut band = Band {
+                    pixels: canvas,
+                    width: w,
+                    first_row: 0,
+                    rows: h,
+                };
+                draw(items, &mut band, &|_, _, _| true, mood.luma_cap);
+            }
+            let y = |px: &[u8]| luma([px[2], px[1], px[0]].map(f32::from));
+            for (px, under) in pixels.chunks_exact(4).zip(behind.chunks_exact(4)) {
+                let (now_y, under_y) = (y(px), y(under));
+                if now_y < under_y - worst {
+                    (worst, when) = (under_y - now_y, time - now);
+                }
+                lit += usize::from(now_y > under_y + 0.002);
+            }
+        }
+        (worst, when, lit)
+    }
+
+    #[test]
+    fn a_skips_or_a_breakups_trains_never_draw_darker_than_the_sky_behind_them() {
+        use super::super::mood::{GLOAMING, NIGHT};
+        for (mood, sky) in [(&NIGHT, [30u8, 25, 55]), (&GLOAMING, [120, 105, 170])] {
+            for (kind, seconds) in [(Kind::Skip, 6.0 + 3.5), (Kind::Breakup, 2.6 + 9.0)] {
+                for seed in [1, 4, 9] {
+                    let (worst, when, lit) = darkest(kind, seed, 40.0, seconds, mood, sky);
+                    // Shown (it lit pixels), and never darker than the sky, at any age.
+                    assert!(lit > 200, "{kind:?} seed {seed}: lit {lit}");
+                    assert!(
+                        worst <= 1.0 / 255.0,
+                        "{kind:?} seed {seed} at {when:.2}: {worst}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

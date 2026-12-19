@@ -24,6 +24,22 @@ pub struct Band<'a> {
 /// Draws a Wu line from `a` to `b`. `visible(x, y, depth)` says whether the scenery at canvas
 /// pixel (x, y) lets a line point at `depth` show.
 pub fn line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32) -> bool) {
+    wu::<false>(band, a, b, visible);
+}
+
+/// Draws a Wu line from `a` to `b` that only lightens: each channel of each pixel it touches
+/// moves towards the line's colour by its coverage only where that is brighter, so a streak
+/// fading towards black fades into what is behind it, never darker than it.
+pub fn streak(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32) -> bool) {
+    wu::<true>(band, a, b, visible);
+}
+
+fn wu<const LIGHTEN: bool>(
+    band: &mut Band,
+    a: End,
+    b: End,
+    visible: &impl Fn(usize, usize, f32) -> bool,
+) {
     let (mut a, mut b) = (a, b);
     let steep = (b.y - a.y).abs() > (b.x - a.x).abs();
     if steep {
@@ -88,9 +104,9 @@ pub fn line(band: &mut Band, a: End, b: End, visible: &impl Fn(usize, usize, f32
         colour_step: std::array::from_fn(|i| (b.colour[i] - a.colour[i]) * inv_dx),
     };
     if steep {
-        run.steps::<true>(band, visible);
+        run.steps::<true, LIGHTEN>(band, visible);
     } else {
-        run.steps::<false>(band, visible);
+        run.steps::<false, LIGHTEN>(band, visible);
     }
 }
 
@@ -110,7 +126,7 @@ struct Run {
 
 impl Run {
     /// Steps the line; `STEEP` swaps the axes back, as its own copy of the loop.
-    fn steps<const STEEP: bool>(
+    fn steps<const STEEP: bool, const LIGHTEN: bool>(
         self,
         band: &mut Band,
         visible: &impl Fn(usize, usize, f32) -> bool,
@@ -149,7 +165,7 @@ impl Run {
             for (offset, weight) in [(0i64, 1.0 - frac), (1, frac)] {
                 let m = whole + offset;
                 let (x, y) = if STEEP { (m, major) } else { (major, m) };
-                plot(band, x, y, depth, bgr, weight * reach, visible);
+                plot::<LIGHTEN>(band, x, y, depth, bgr, weight * reach, visible);
             }
         }
     }
@@ -168,7 +184,7 @@ pub fn ceil(x: f32) -> i64 {
 }
 
 #[inline(always)]
-fn plot(
+fn plot<const LIGHTEN: bool>(
     band: &mut Band,
     x: i64,
     y: i64,
@@ -191,6 +207,9 @@ fn plot(
     let a = (cover * 256.0) as i32;
     for (byte, c) in px.iter_mut().zip(bgr) {
         let v = i32::from(*byte);
+        if LIGHTEN && c <= v {
+            continue;
+        }
         *byte = (v + (((c - v) * a + 128) >> 8)) as u8;
     }
 }
@@ -198,6 +217,55 @@ fn plot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streak_only_ever_lightens_what_is_behind_it() {
+        let mut pixels = vec![0u8; 64 * 8 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[90, 60, 40, 255]);
+        }
+        let before = pixels.clone();
+        // From a bright gold head to black: the dark end must leave the sky as it was.
+        let end = |x: f32, colour: [f32; 3]| End {
+            x,
+            y: 4.0,
+            depth: 1.0,
+            colour,
+        };
+        let mut band = Band {
+            pixels: &mut pixels,
+            width: 64,
+            first_row: 0,
+            rows: 8,
+        };
+        streak(
+            &mut band,
+            end(2.0, [0.0, 0.0, 0.0]),
+            end(60.0, [255.0, 200.0, 80.0]),
+            &|_, _, _| true,
+        );
+        let mut lighter = 0;
+        for (new, old) in pixels.iter().zip(&before) {
+            assert!(new >= old, "{new} < {old}");
+            lighter += usize::from(new > old);
+        }
+        assert!(lighter > 40, "{lighter}");
+        // The plain line, by contrast, darkens towards its dark end.
+        let mut plain = before.clone();
+        let mut band = Band {
+            pixels: &mut plain,
+            width: 64,
+            first_row: 0,
+            rows: 8,
+        };
+        line(
+            &mut band,
+            end(2.0, [0.0, 0.0, 0.0]),
+            end(60.0, [255.0, 200.0, 80.0]),
+            &|_, _, _| true,
+        );
+        assert!(plain.iter().zip(&before).any(|(n, o)| n < o));
+    }
 
     fn canvas(width: usize, rows: usize) -> Vec<u8> {
         vec![0u8; width * rows * 4]
