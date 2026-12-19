@@ -1,5 +1,5 @@
 //! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
-//! plants, lines and the clock, by day and by night. Its own test binary, so no other test's allocations land in the count.
+//! ash, glass plants, lines and the clock, by day, at dusk and by night. Its own test binary, so no other test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -88,6 +88,24 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "looking up"
     );
+    // At dusk, with the glass plants close and glowing: on until the eye is among them.
+    garden.look(0.0, 0.0, 0.0);
+    garden.pin_time(1_797_587_400.0);
+    for _ in 0..200 {
+        if garden.glass_in_view() >= 200 {
+            break;
+        }
+        garden.step(7.0);
+        garden.render(&mut canvas, size.0, size.1, 1).unwrap();
+    }
+    // Positive control: the frames counted draw the glass.
+    let near = garden.glass_in_view();
+    assert!(near >= 200, "only {near} glass segments in view");
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "among the glass at dusk"
+    );
     // On four threads: the pool was made with them, so a frame spawns nothing.
     garden.set_threads(4);
     garden.pin_time(1_797_559_200.0);
@@ -105,4 +123,11 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "on four threads, under a full moon"
     );
+    garden.pin_time(1_797_587_400.0);
+    assert_eq!(
+        allocations(&mut garden, &mut canvas, size, 60),
+        0,
+        "on four threads, among the glass at dusk"
+    );
+    assert!(garden.glass_in_view() > 0);
 }
