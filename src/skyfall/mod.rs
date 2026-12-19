@@ -4145,11 +4145,16 @@ mod tests {
         assert_eq!(scene.shower.sea, scene.sea());
         assert_eq!(scene.ship.sea, scene.sea());
         assert_eq!(scene.shower.splash.wind, scene.sea().wind);
-        for _ in 0..(40 * 30) {
+        // Every second from 10 s on, all the way round a quarter of its round.
+        let mut worst = 0.0f32;
+        for k in 0..(200 * 30) {
             scene.step(1.0 / 30.0);
+            if k >= 300 && k % 30 == 0 {
+                let off = camera::wrap_angle(scene.view().yaw - world::rest_azimuth(scene.time));
+                worst = worst.max(off.abs());
+            }
         }
-        let off = camera::wrap_angle(scene.view().yaw - world::rest_azimuth(scene.time));
-        assert!(off.abs() < 0.2, "{} off the rest", off.to_degrees());
+        assert!(worst < 0.2, "{} off the rest", worst.to_degrees());
     }
 
     #[test]
@@ -4295,22 +4300,28 @@ mod tests {
     #[test]
     fn a_king_wave_shows_on_the_water_and_keeps_the_caps() {
         let (w, h) = (960usize, 540usize);
-        let render = |king: bool| {
-            let mut scene = king_scene(3, king);
-            for _ in 0..(6 * 30) {
-                scene.step(1.0 / 30.0);
-            }
-            // Looking along its way, just past the ship.
-            scene.fixed_view = Some(View {
-                yaw: 20f32.to_radians(),
-                pitch: -0.02,
-                ..View::provisional(0.0)
-            });
+        let mut scene = king_scene(3, true);
+        for _ in 0..(6 * 30) {
+            scene.step(1.0 / 30.0);
+        }
+        // Looking along its way, just past the ship.
+        scene.fixed_view = Some(View {
+            yaw: 20f32.to_radians(),
+            pitch: -0.02,
+            ..View::provisional(0.0)
+        });
+        let render = |scene: &mut Scene| {
             let mut canvas = vec![0u8; w * h * 4];
             scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
             canvas
         };
-        let (on, off) = (render(true), render(false));
+        let on = render(&mut scene);
+        // The same moment with the wave hidden from the drawing only: the hull and the spray
+        // are as they were, so what changes is the water and the crest's line.
+        let waves = scene.shower.kings.waves;
+        scene.shower.kings.waves = [None; king::MAX_KINGS];
+        let off = render(&mut scene);
+        scene.shower.kings.waves = waves;
         let horizon = (h as f32 * View::provisional(0.0).horizon_y) as usize;
         let changed = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
@@ -4321,7 +4332,9 @@ mod tests {
         let (sea, sky) = (changed(horizon + 4..h), changed(0..h / 5));
         let stats = luma_stats(&on);
         eprintln!("KINGVIS sea pixels changed {sea}, sky {sky}, {stats:?}");
-        assert!(sea > w * 10, "{sea}");
+        // The water's lift and shading change tens of thousands of pixels; the crest's line on
+        // its own, a few thousand.
+        assert!(sea > w * 30, "{sea}");
         assert_eq!(sky, 0);
         assert!(stats.peak <= 0.55 && stats.max <= 0.55, "{stats:?}");
     }

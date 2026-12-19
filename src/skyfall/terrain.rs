@@ -2435,12 +2435,48 @@ mod tests {
         };
         let today = hash(Terrain::new(4));
         assert_eq!(today, hash(Terrain::new(4).with_sea(TODAY)));
-        // Another run's waves move the sea's vertices, on today's round so the levels sit alike.
-        let other = Sea {
-            round: TODAY.round,
-            ..Sea::for_run(3)
+        // Another run's waves move the sea's vertices, on today's round so the levels sit alike:
+        // its wavevectors alone, and its weights alone.
+        let other = Sea::for_run(3);
+        let waves = Sea {
+            waves: other.waves,
+            ..TODAY
         };
-        assert_ne!(today, hash(Terrain::new(4).with_sea(other)));
+        let weights = Sea {
+            weights: other.weights,
+            ..TODAY
+        };
+        assert_ne!(today, hash(Terrain::new(4).with_sea(waves)));
+        assert_ne!(today, hash(Terrain::new(4).with_sea(weights)));
+    }
+
+    #[test]
+    fn a_king_wave_lifts_and_shades_the_water_it_crosses() {
+        let f = frame(40.0);
+        let king = |height: f32| super::super::king::King {
+            pass: (f.camera_x, f.camera_z + 300.0),
+            pass_time: f.time,
+            dir: (0.0, 1.0),
+            height,
+            crests: 1,
+        };
+        let shaded = |kings: [Option<super::super::king::King>; MAX_KINGS]| {
+            let terrain = prepared(4, &TerrainFrame { kings, ..f });
+            let data = terrain.levels[1].read().unwrap();
+            let ringed = (0..SIDE)
+                .flat_map(|r| {
+                    let (lo, hi) = data.spans[r];
+                    (lo as usize..hi as usize).map(move |c| (r, c))
+                })
+                .filter(|&(r, c)| data.vertex(r, c).ringed)
+                .count();
+            (ringed, data.vertex_hash())
+        };
+        let (none, plain) = shaded([None; MAX_KINGS]);
+        let (with, lifted) = shaded([Some(king(4.0)), None, None]);
+        eprintln!("KINGWATER ringed vertices {none} without, {with} with");
+        assert_ne!(plain, lifted);
+        assert!(with > none + 50, "{none} {with}");
     }
 
     #[test]
