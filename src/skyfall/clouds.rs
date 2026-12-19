@@ -422,6 +422,9 @@ pub struct CloudFrame {
     pub cover: [f32; 4],
 }
 
+/// The mip level [`Clouds::clear_toward`] looks up.
+const CLEAR_LOD: f32 = 1.0;
+
 /// The most a layer's cover threshold moves either way.
 /// At the most negative, a clear sky.
 pub const MAX_COVER_SHIFT: f32 = 2.0;
@@ -607,6 +610,46 @@ impl Clouds {
     /// The layers this run draws, bit i for `LAYERS[i]`.
     pub fn layers(&self) -> u8 {
         0b111 | if self.deck { 1 << DECK } else { 0 }
+    }
+
+    /// How much of the light from world direction (`azimuth`, `tan_el`) comes through the
+    /// clouds, 0 to 1, as [`Clouds::render_rows`] covers it: each drawn layer's cover where
+    /// the ray crosses its plane, with the layers' drift and cover offsets of a frame. One
+    /// lookup per layer, slightly blurred (a mip level up), for something the size of the
+    /// moon. Below the horizon, nothing is in the way.
+    pub fn clear_toward(
+        &self,
+        azimuth: f32,
+        tan_el: f32,
+        drift: &[Drift; 4],
+        cover: [f32; 4],
+        layers: u8,
+    ) -> f32 {
+        if tan_el <= 0.0 {
+            return 1.0;
+        }
+        let (s, c) = azimuth.sin_cos();
+        let mut transmit = 1.0f32;
+        for index in DRAW_ORDER {
+            let layer = &LAYERS[index];
+            if layers & (1 << index) == 0 || tan_el >= layer.top.1 {
+                continue;
+            }
+            let fade = unit_smooth((tan_el - layer.fade.0) / (layer.fade.1 - layer.fade.0))
+                * (1.0 - unit_smooth((tan_el - layer.top.0) / (layer.top.1 - layer.top.0)));
+            if fade <= 0.0 {
+                continue;
+            }
+            let reach = layer.altitude / tan_el;
+            let [u, v] = field_point(&self.warp, layer, &drift[index], s * reach, c * reach);
+            let cover_low = layer.threshold
+                - layer.softness
+                - cover[index].clamp(-MAX_COVER_SHIFT, MAX_COVER_SHIFT);
+            let [value, ..] = self.textures[layer.field].mip(CLEAR_LOD).sample(u, v);
+            let covered = unit_smooth((value - cover_low) * (0.5 / layer.softness));
+            transmit *= 1.0 - covered * layer.opacity * fade;
+        }
+        transmit
     }
 
     /// Draws every layer into `out`, a `width` x `height` row-major quarter-resolution buffer
@@ -1495,6 +1538,73 @@ mod tests {
                 "DECKEMPTY seed {seed}: table {:.2} empty, texels {:.2} under cover",
                 empty as f32 / clouds.deck_max.len() as f32,
                 raw as f32 / (FIELD * FIELD) as f32
+            );
+        }
+    }
+
+    #[test]
+    fn the_light_through_toward_a_direction_is_what_the_render_lets_through_there() {
+        for seed in [1u64, 4] {
+            let clouds = Clouds::new(seed, &crate::skyfall::mood::NIGHT);
+            let view = crate::skyfall::camera::View::provisional(5.0);
+            // A 1080p frame's quarter buffer, which the moon's glade is seen beside.
+            let (width, height) = (480, 270);
+            let projector = Projector::new(&view, width, height);
+            for cover in [0.0f32, 0.3] {
+                let frame = CloudFrame {
+                    cover: [cover; 4],
+                    projector,
+                    drift: Clouds::drift(30.0),
+                    sun: (-100.0, -100.0),
+                    sun_radius: 1.0,
+                    sun_heading: [0.2, 0.98],
+                    rows: Rows::All,
+                    layers: clouds.layers(),
+                    virga: 0.0,
+                    virga_fall: 0.0,
+                    lights: [None; MAX_LIGHTS],
+                };
+                let mut out = vec![[0.0f32; 4]; width * height];
+                clouds.render(&mut out, width, height, &frame, 1, &BandClock::new(false));
+                let (mut n, mut diff, mut far) = (0usize, 0.0f32, 0usize);
+                for y in 0..height {
+                    let (up, forward) = projector.row_ray(y as f32 + 0.5);
+                    for x in 0..width {
+                        let dx = (x as f32 + 0.5 - projector.cx) / projector.focal;
+                        let tan_el = up / (dx * dx + forward * forward).sqrt();
+                        if tan_el < 0.02 {
+                            continue;
+                        }
+                        let azimuth = projector.yaw + dx.atan2(forward);
+                        let got = clouds.clear_toward(
+                            azimuth,
+                            tan_el,
+                            &frame.drift,
+                            frame.cover,
+                            frame.layers,
+                        );
+                        let d = (got - out[y * width + x][3]).abs();
+                        n += 1;
+                        diff += d;
+                        far += usize::from(d > 0.3);
+                    }
+                }
+                let (mean, far) = (diff / n as f32, far as f32 / n as f32);
+                eprintln!(
+                    "CLEAR seed {seed} cover {cover}: {n} px, mean diff {mean:.3}, past 0.3 {far:.3}"
+                );
+                // The lookup is a mip level blurrier than the render's finest rows, so cloud
+                // edges differ a little (measured: mean 0.05, 3.5% past 0.3, seed 1 clear).
+                assert!(n > 20_000, "{n}");
+                assert!(
+                    mean < 0.08 && far < 0.06,
+                    "seed {seed} cover {cover}: {mean} {far}"
+                );
+            }
+            // Below the horizon nothing is in the way.
+            assert_eq!(
+                clouds.clear_toward(0.3, -0.01, &Clouds::drift(30.0), [0.0; 4], 0b1111),
+                1.0
             );
         }
     }

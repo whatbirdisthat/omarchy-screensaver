@@ -50,7 +50,7 @@ use self::{
     profile::{BandClock, Profile, STAGES, Stage, ms},
     ship::{Gaze, Ship},
     sky::{STAR_LAYERS, Star, Sun, gradient, halo_at, smoothstep, twinkle},
-    terrain::{FillBand, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
+    terrain::{FillBand, Glade, Impact, LEVELS, LevelData, MAX_IMPACTS, Terrain, TerrainFrame},
     vector::Band,
 };
 
@@ -162,6 +162,9 @@ pub struct Scene {
     shower_ms: f32,
     /// `SKYFALL_VIRGA=0` draws no virga, for A/B dumps and profiles.
     virga_on: bool,
+    /// How much of the moon's light the clouds let through to the sea, followed over
+    /// `GLADE_CLEARING` seconds; None until first worked out.
+    glade_clear: Option<f32>,
 }
 
 /// The stars' pixels and the Milky Way's glow on one frame size: worked out as the first job
@@ -398,6 +401,9 @@ impl Scene {
         if heavens::showcase_on() {
             scene.showcase();
         }
+        if heavens::moon_reel_on() {
+            scene.moon_reel();
+        }
         scene
     }
 
@@ -441,6 +447,7 @@ impl Scene {
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
             shower_ms: 0.0,
             virga_on: std::env::var_os("SKYFALL_VIRGA").is_none_or(|v| v != "0"),
+            glade_clear: None,
         }
     }
 
@@ -455,6 +462,15 @@ impl Scene {
         if self.showcase {
             self.aim_opening();
         }
+    }
+
+    /// Plays the moon reel (`SKYFALL_SHOWCASE=moon`): the sky of [`heavens::MOON_REEL_TIME`],
+    /// the full moon low over the eye's resting swing, its glade on the water ahead. Nothing
+    /// else changes: the eye swings as on any run.
+    pub fn moon_reel(&mut self) {
+        let start = crate::celestial::time::parse_iso8601(heavens::MOON_REEL_TIME)
+            .expect("a valid moon reel time");
+        self.set_sky(heavens::REFERENCE.0, start);
     }
 
     /// Plays the showcase reel: the sky of [`heavens::SHOWCASE_TIME`] with the eye on it
@@ -589,6 +605,7 @@ impl Scene {
         }
         self.time += dt;
         self.heavens.update(self.time);
+        self.follow_glade_clear(dt);
         // Strikes on the ground send a shockwave through the wireframe.
         for (kind, at) in self.shower.strikes.into_iter().flatten() {
             if kind != Kind::Airburst {
@@ -599,6 +616,29 @@ impl Scene {
                 });
             }
         }
+    }
+
+    /// How much of the moon's light the clouds let through at `time`, 0 to 1: 1 with no moon
+    /// up on a night run, where there is no glade to dim.
+    fn moon_clear(&self, time: f64) -> f32 {
+        match self.heavens.moon() {
+            Some(m) if self.mood.name == "night" => self.clouds.clear_toward(
+                m.azimuth,
+                m.tan_el,
+                &Clouds::drift(time),
+                [self.cover_shift(time); 4],
+                self.clouds.layers(),
+            ),
+            _ => 1.0,
+        }
+    }
+
+    /// Follows the clouds in front of the moon over `GLADE_CLEARING` seconds, so a passing
+    /// cloud dims the glade and lets it back gradually.
+    fn follow_glade_clear(&mut self, dt: f64) {
+        let now = self.moon_clear(self.time);
+        let keep = (-dt / GLADE_CLEARING).exp() as f32;
+        self.glade_clear = Some(self.glade_clear.map_or(now, |was| now + (was - now) * keep));
     }
 
     /// Asks for a meteor event of `kind` striking at `strike` scene seconds, at `place`
@@ -668,6 +708,11 @@ impl Scene {
         let full = Projector::new(&view, width, height).shifted(margin.0 as f32, margin.1 as f32);
         let (sin_yaw, cos_yaw) = view.yaw.sin_cos();
         let (camera_x, camera_z) = terrain::ship_position(time);
+        let glade = glade(
+            heavens.moon(),
+            mood,
+            self.glade_clear.unwrap_or_else(|| self.moon_clear(time)),
+        );
         let terrain_frame = TerrainFrame {
             camera_x,
             camera_z,
@@ -684,6 +729,8 @@ impl Scene {
             impacts: self.impacts,
             mood,
             sun: land_sun(mood, real_sun),
+            sun_glint: sun_glint(mood),
+            glade,
             rings: if self.shower.rings_drawn {
                 self.shower.rings
             } else {
@@ -1656,6 +1703,46 @@ fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
 /// dark; dawn and gloaming light it from the real bearing.
 fn land_sun(mood: &Mood, real: Sun) -> Sun {
     if mood.name == "night" { mood.sun } else { real }
+}
+
+/// How strongly the sea catches the sun's glint: the mood's at dawn and gloaming; none at
+/// night, when the sun is well down and only the moon lays a path on the sea.
+fn sun_glint(mood: &Mood) -> f32 {
+    if mood.name == "night" {
+        0.0
+    } else {
+        mood.glint
+    }
+}
+
+/// The glade fades in as the moon's centre climbs to this tangent of elevation (3 degrees).
+const GLADE_RISE: f32 = 0.0524;
+/// Seconds over which the glade follows the clouds passing in front of the moon.
+const GLADE_CLEARING: f64 = 2.0;
+/// What a full moon in a clear sky adds to the brightness of sea lines that mirror it
+/// squarely (line brightness runs 0 to 1).
+const GLADE_BRIGHT: f32 = 1.0;
+
+/// The moon's glade on a night run: toward the real moon, `GLADE_BRIGHT` at full moon and
+/// falling with the square of the lit share (a half moon is much fainter than half a full
+/// one), fading in as the moon clears the horizon, and dimmed by `clear`, the share of its
+/// light the clouds let through. None by day, or with no moon up.
+fn glade(moon: Option<heavens::MoonSky>, mood: &Mood, clear: f32) -> Option<Glade> {
+    if mood.name != "night" {
+        return None;
+    }
+    let moon = moon?;
+    let lit = moon.illuminated.clamp(0.0, 1.0);
+    let strength =
+        GLADE_BRIGHT * lit * lit * smoothstep(0.0, GLADE_RISE, moon.tan_el) * clear.clamp(0.0, 1.0);
+    (strength > 0.0).then(|| {
+        let (sa, ca) = moon.azimuth.sin_cos();
+        let (se, ce) = moon.tan_el.atan().sin_cos();
+        Glade {
+            light: [sa * ce, se, ca * ce],
+            strength,
+        }
+    })
 }
 
 /// One band's slices of the frame's buffers: scenery pixels, canvas rows, terrain depth and
@@ -3745,6 +3832,253 @@ mod tests {
                     }
                 }
                 std::fs::write(format!("{dir}/drops-{}.ppm", after as u32), ppm).unwrap();
+            }
+        }
+    }
+
+    /// The moon reel's sky over the reference place.
+    fn moon_reel_start() -> f64 {
+        crate::celestial::time::parse_iso8601(heavens::MOON_REEL_TIME).expect("a valid time")
+    }
+
+    /// Whether the moon's glade shows on the frame: strong enough to see, the moon's bearing
+    /// within 30 degrees of the view's centre, and its mirror point near the frame. That
+    /// stands as far below the horizon as the moon is above it. Past the frame's lower edge,
+    /// about 9 degrees down at rest, the glade fades by the tilt it takes to reach the edge.
+    fn glade_on_screen(scene: &Scene) -> bool {
+        let Some(moon) = scene.heavens.moon() else {
+            return false;
+        };
+        let Some(g) = glade(Some(moon), scene.mood, scene.glade_clear.unwrap_or(1.0)) else {
+            return false;
+        };
+        let off = camera::wrap_angle(moon.azimuth - scene.view().yaw).abs();
+        let past = (moon.tan_el.atan() - 0.16).max(0.0) / 2.0 / terrain::GLADE_SPREAD;
+        off < 30f32.to_radians() && g.strength * (-past * past).exp() >= 0.1
+    }
+
+    #[test]
+    fn the_glade_follows_the_real_moon_by_phase_height_and_cloud() {
+        let moon = |el: f32, lit: f32| heavens::MoonSky {
+            azimuth: 0.8,
+            tan_el: el.to_radians().tan(),
+            illuminated: lit,
+            limb: [1.0, 0.0],
+        };
+        let strength = |el: f32, lit: f32, clear: f32| {
+            glade(Some(moon(el, lit)), &NIGHT, clear).map_or(0.0, |g| g.strength)
+        };
+        // Toward the moon, at full strength when full, high enough and clear.
+        let full = glade(Some(moon(10.0, 1.0)), &NIGHT, 1.0).expect("a full moon's glade");
+        assert!((full.strength - GLADE_BRIGHT).abs() < 1e-6, "{full:?}");
+        assert!(
+            (full.light[0].atan2(full.light[2]) - 0.8).abs() < 1e-5,
+            "{full:?}"
+        );
+        assert!(
+            (full.light[1].asin().to_degrees() - 10.0).abs() < 1e-3,
+            "{full:?}"
+        );
+        // By the square of the lit share, and by the light the clouds let through.
+        assert!((strength(10.0, 0.5, 1.0) - 0.25 * GLADE_BRIGHT).abs() < 1e-6);
+        assert!((strength(10.0, 1.0, 0.3) - 0.3 * GLADE_BRIGHT).abs() < 1e-6);
+        // Fading in as the moon clears the horizon.
+        assert_eq!(strength(-0.5, 1.0, 1.0), 0.0);
+        let rising = strength(1.5, 1.0, 1.0);
+        assert!(
+            rising > 0.2 * GLADE_BRIGHT && rising < 0.8 * GLADE_BRIGHT,
+            "{rising}"
+        );
+        // None with no moon, a new moon, or a sky that hides it.
+        assert!(glade(None, &NIGHT, 1.0).is_none());
+        assert!(glade(Some(moon(10.0, 0.0)), &NIGHT, 1.0).is_none());
+        assert!(glade(Some(moon(10.0, 1.0)), &NIGHT, 0.0).is_none());
+        // Only at night; dawn and gloaming keep the sun's glint, and night has none.
+        for mood in [&mood::DAWN, &mood::GLOAMING] {
+            assert!(
+                glade(Some(moon(10.0, 1.0)), mood, 1.0).is_none(),
+                "{}",
+                mood.name
+            );
+            assert_eq!(sun_glint(mood), mood.glint, "{}", mood.name);
+        }
+        assert_eq!(sun_glint(&NIGHT), 0.0);
+    }
+
+    #[test]
+    fn the_glade_follows_a_passing_cloud_over_two_seconds() {
+        let mut scene = Scene::with_mood(4, &NIGHT);
+        scene.set_sky(heavens::REFERENCE.0, moon_reel_start());
+        // The reel's cleared sky lets all the moon's light through.
+        scene.showcase = true;
+        assert!((scene.moon_clear(0.0) - 1.0).abs() < 1e-6);
+        // From dark, two seconds later it has come most of the way: 1 - 1/e.
+        scene.glade_clear = Some(0.0);
+        for _ in 0..60 {
+            scene.step(1.0 / 30.0);
+        }
+        let clear = scene.glade_clear.expect("followed");
+        assert!((clear - (1.0 - (-1.0f32).exp())).abs() < 0.02, "{clear}");
+    }
+
+    #[test]
+    fn the_glade_lights_the_sea_under_the_moon_within_the_night_caps() {
+        let (w, h) = (960usize, 540usize);
+        let mut scene = Scene::with_mood(4, &NIGHT);
+        scene.shower.scheduled = false;
+        scene.set_sky(heavens::REFERENCE.0, moon_reel_start());
+        scene.step(5.0);
+        let moon = scene.heavens.moon().expect("up");
+        let view = View {
+            yaw: moon.azimuth,
+            pitch: 0.0,
+            ..View::provisional(0.0)
+        };
+        scene.fixed_view = Some(view);
+        let render = |scene: &mut Scene| {
+            let mut canvas = vec![0u8; w * h * 4];
+            scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+            canvas
+        };
+        let lit = render(&mut scene);
+        let clear = scene.glade_clear;
+        scene.glade_clear = Some(0.0);
+        let dark = render(&mut scene);
+        scene.glade_clear = clear;
+        let luma = |c: &[u8], x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            (0.2126 * f32::from(c[i + 2]) + 0.7152 * f32::from(c[i + 1]) + 0.0722 * f32::from(c[i]))
+                / 255.0
+        };
+        let horizon = (h as f32 * view.horizon_y) as usize;
+        let block = |x0: usize, x1: usize| {
+            let (mut sum, mut most, mut n) = (0.0f32, 0.0f32, 0usize);
+            for y in horizon + 2..h {
+                for x in x0..x1 {
+                    sum += luma(&lit, x, y) - luma(&dark, x, y);
+                    if lit[(y * w + x) * 4..][..3] != dark[(y * w + x) * 4..][..3] {
+                        most = most.max(luma(&lit, x, y));
+                    }
+                    n += 1;
+                }
+            }
+            (sum / n as f32, most)
+        };
+        let (under, brightest) = block(w / 2 - 40, w / 2 + 40);
+        let (aside, _) = block(0, 120);
+        eprintln!("GLADE under {under:.4} aside {aside:.4} brightest {brightest:.3}");
+        // Seen under the moon, not off to the side, and fainter than the moon itself
+        // (measured: a third of a point over the block, brightest 23%).
+        assert!(under > 0.002, "under the moon {under}");
+        assert!(aside.abs() < under / 10.0, "aside {aside} under {under}");
+        assert!(brightest <= 0.30, "{brightest}");
+        // Nothing above the horizon changes, and the frame keeps the night's caps.
+        assert_eq!(lit[..(horizon - 2) * w * 4], dark[..(horizon - 2) * w * 4]);
+        let stats = luma_stats(&lit);
+        assert!(stats.peak <= 0.35 && stats.max <= 0.50, "{stats:?}");
+    }
+
+    #[test]
+    fn the_moon_reel_shows_the_glade_without_turning_the_eye() {
+        let mut reel = Scene::with_mood(4, &NIGHT);
+        reel.moon_reel();
+        let mut plain = Scene::with_mood(4, &NIGHT);
+        let (mut shown, mut first) = (0usize, None);
+        let frames = 120 * 30;
+        for i in 0..frames {
+            reel.step(1.0 / 30.0);
+            plain.step(1.0 / 30.0);
+            // The eye goes where it would under any sky.
+            assert_eq!(reel.view(), plain.view(), "at {}", reel.time);
+            if glade_on_screen(&reel) {
+                shown += 1;
+                first.get_or_insert(i);
+            }
+        }
+        let share = shown as f32 / frames as f32;
+        eprintln!("MOONREEL glade on screen {share:.3}, first at frame {first:?}");
+        assert!(first.is_some_and(|f| f < 10 * 30), "first {first:?}");
+        assert!(share > 0.1, "{share}");
+    }
+
+    /// `cargo test --release --lib glade_share_probe -- --ignored --nocapture`: over a lunar
+    /// month of nights from the reference, Sydney and Melbourne, at 22:00, midnight and 02:00
+    /// local (11:00, 13:00 and 15:00 UTC), seeds 1 to 4, five minutes each: the share of
+    /// night frames with the glade on screen, and of those with the moon up.
+    #[test]
+    #[ignore]
+    fn glade_share_probe() {
+        let places = [
+            ("Sydney", heavens::REFERENCE.0),
+            (
+                "Melbourne",
+                crate::celestial::Observer {
+                    latitude: -37.81,
+                    longitude: 144.96,
+                },
+            ),
+        ];
+        let base = crate::celestial::time::parse_iso8601(heavens::REFERENCE.1).expect("valid");
+        for (name, observer) in places {
+            let (mut frames, mut up, mut shown) = (0usize, 0usize, 0usize);
+            let mut nights_shown = 0usize;
+            for night in 0..30 {
+                let mut any = false;
+                for hours in [-2.0f64, 0.0, 2.0] {
+                    for seed in 1..=4 {
+                        let mut scene = Scene::with_mood(seed, &NIGHT);
+                        scene.shower.scheduled = false;
+                        scene.set_sky(
+                            observer,
+                            base + f64::from(night) * 86_400.0 + hours * 3600.0,
+                        );
+                        for _ in 0..(300 * 5) {
+                            scene.step(0.2);
+                            frames += 1;
+                            up += usize::from(scene.heavens.moon().is_some_and(|m| m.tan_el > 0.0));
+                            if glade_on_screen(&scene) {
+                                shown += 1;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                nights_shown += usize::from(any);
+            }
+            eprintln!(
+                "SHARE {name}: glade on screen {:.3} of night frames, {:.3} of moon-up frames; on {nights_shown} of 30 nights",
+                shown as f32 / frames as f32,
+                shown as f32 / up.max(1) as f32
+            );
+        }
+    }
+
+    /// `cargo test --release --lib glade_probe -- --ignored --nocapture`: the moon reel's
+    /// moon, the clouds in front of it, the glade's strength and the eye's bearing, every 5 s
+    /// for two minutes, on seeds 1 to 4.
+    #[test]
+    #[ignore]
+    fn glade_probe() {
+        let start = crate::celestial::time::parse_iso8601(heavens::MOON_REEL_TIME).expect("valid");
+        for seed in 1..=4 {
+            let mut scene = Scene::with_mood(seed, &NIGHT);
+            scene.set_sky(heavens::REFERENCE.0, start);
+            for tick in 0..(120 * 30) {
+                scene.step(1.0 / 30.0);
+                if tick % 150 == 149 {
+                    let m = scene.heavens.moon().expect("up");
+                    let clear = scene.glade_clear.unwrap_or(f32::NAN);
+                    let g = glade(Some(m), scene.mood, clear).map_or(0.0, |g| g.strength);
+                    eprintln!(
+                        "GLADE seed {seed} t {:.0}: moon az {:.1} el {:.1} lit {:.3} clear {clear:.3} strength {g:.3} eye yaw {:.1} pitch {:.1}",
+                        scene.time,
+                        m.azimuth.to_degrees(),
+                        m.tan_el.atan().to_degrees(),
+                        m.illuminated,
+                        scene.view().yaw.to_degrees(),
+                        scene.view().pitch.to_degrees()
+                    );
+                }
             }
         }
     }

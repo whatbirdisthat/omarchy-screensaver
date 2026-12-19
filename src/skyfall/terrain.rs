@@ -314,6 +314,9 @@ pub struct Vertex {
     pub ringed: bool,
     /// The land's cover here, as a tint: see [`biome_tint`].
     pub tint: [f32; 4],
+    /// How much of the moon's glade this vertex's lines carry, 0 to 1: their colour goes
+    /// that far toward [`GLADE_COLOUR`].
+    pub glade: f32,
 }
 
 /// What a frame's terrain needs from the scene.
@@ -339,8 +342,62 @@ pub struct TerrainFrame {
     pub mood: &'static Mood,
     /// The sun: the mood's, at the real day's bearing.
     pub sun: Sun,
+    /// How strongly sea lines catch the sun's glint: the mood's, but none at night, when the
+    /// sun is well down.
+    pub sun_glint: f32,
+    /// The moon's path of light on the sea, when the moon is up on a night run.
+    pub glade: Option<Glade>,
     /// Ring waves on the sea from ocean impacts.
     pub rings: [Option<Ring>; MAX_RINGS],
+}
+
+/// The moon's glade: where the moon stands, as a unit vector (x right, y up, z ahead at zero
+/// yaw, as [`Sun::light`]), and how strongly sea lines facing it catch its light, 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glade {
+    pub light: [f32; 3],
+    pub strength: f32,
+}
+
+/// The spread of the sea's facets, in radians of tilt: the small waves the grid does not
+/// carry, on a calm night. A vertex catches the moon by how far its normal (the grid's own
+/// waves) stands from the one that would mirror the moon into the eye, in these units.
+pub const GLADE_SPREAD: f32 = 0.15;
+/// The moonlight a sea line in the glade takes on, as sRGB values: a cool silver of about 28%
+/// luma, under the moon's own disc and the night's cap.
+pub const GLADE_COLOUR: [f32; 3] = [62.0, 72.0, 80.0];
+/// Past this tangent of the angle off the moon's bearing, no facet within reach mirrors it.
+const GLADE_WIDE: f32 = 2.0;
+/// Past this many squared spreads the glitter is under a thousandth: not worth an exp.
+const GLADE_REACH: f32 = 7.0;
+
+/// How brightly a sea vertex `to_vertex` from the eye (metres: x, up, z), its surface normal
+/// `normal` (not unit, length `normal_len`), mirrors the glade's moon into the eye, 0 to 1.
+#[inline(always)]
+fn glitter(glade: &Glade, to_vertex: [f32; 3], normal: [f32; 3], normal_len: f32) -> f32 {
+    let [x, up, z] = to_vertex;
+    let m = glade.light;
+    let horizontal = (m[0] * m[0] + m[2] * m[2]).sqrt().max(1e-6);
+    let (hs, hc) = (m[0] / horizontal, m[2] / horizontal);
+    // Only toward the moon's bearing, and not far off it.
+    let ahead = x * hs + z * hc;
+    let across = x * hc - z * hs;
+    if ahead <= 0.0 || across.abs() > GLADE_WIDE * ahead {
+        return 0.0;
+    }
+    // The halfway direction between the eye's and the moon's, from the vertex.
+    let inv = 1.0 / (x * x + up * up + z * z).sqrt();
+    let half = [m[0] - x * inv, m[1] - up * inv, m[2] - z * inv];
+    let half_len = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+    let cos = (normal[0] * half[0] + normal[1] * half[1] + normal[2] * half[2])
+        / (normal_len * half_len).max(1e-6);
+    // 2 (1 - cos) is the tilt squared, for small tilts.
+    let tilt2 = 2.0 * (1.0 - cos) / (GLADE_SPREAD * GLADE_SPREAD);
+    if tilt2 < GLADE_REACH {
+        (-tilt2).exp()
+    } else {
+        0.0
+    }
 }
 
 /// The view wedge on the ground: the two half-planes inside the field of view, as normals on
@@ -1017,7 +1074,7 @@ impl Terrain {
                 let inv = 1.0 / along.max(1.0);
                 let distance = along.max(1.0);
                 let mut bright = line_bright(distance, shade);
-                if land < 1.0 {
+                if land < 1.0 && frame.sun_glint > 0.0 {
                     // A gentle glint where the sun's reflection lies, shimmering with the
                     // waves rather than flickering.
                     let off = (xc * inv - sun_tan) / 0.08;
@@ -1026,7 +1083,22 @@ impl Terrain {
                         let toward = (-off * off).exp();
                         let shimmer =
                             0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
-                        bright += frame.mood.glint * toward * shimmer * (1.0 - land);
+                        bright += frame.sun_glint * toward * shimmer * (1.0 - land);
+                    }
+                }
+                // The moon's glade: the facets that mirror it into the eye, by the waves' own
+                // tilt, so it breaks up and moves with them. Its lines brighten and take on
+                // the moon's silver.
+                let mut glade_share = 0.0;
+                if land < 1.0
+                    && let Some(glade) = &frame.glade
+                {
+                    let shine = glitter(glade, [x, up, z], n, len);
+                    if shine > 0.0 {
+                        let shimmer =
+                            0.5 + 0.5 * self.sin(x * 0.05 + z * 0.04 + shimmer_base - shimmer_time);
+                        glade_share = (glade.strength * shine * shimmer * (1.0 - land)).min(1.0);
+                        bright += glade_share;
                     }
                 }
                 let lift = frame
@@ -1091,6 +1163,7 @@ impl Terrain {
                     crest: true,
                     ringed,
                     tint,
+                    glade: glade_share,
                 };
             }
         }
@@ -1817,7 +1890,17 @@ pub fn draw_lines(
             x: v.sx,
             y: v.sy,
             depth: v.depth,
-            colour: line_colour(bright, v.land, v.lift, v.tint, mood).map(|c| c * gain),
+            colour: {
+                let colour = line_colour(bright, v.land, v.lift, v.tint, mood);
+                // In the moon's glade, toward its silver, as far as the line shows.
+                let share = v.glade * fade * rock;
+                if share > 0.0 {
+                    std::array::from_fn(|i| colour[i] + (GLADE_COLOUR[i] - colour[i]) * share)
+                } else {
+                    colour
+                }
+            }
+            .map(|c| c * gain),
         };
         line(band, end(a, ba), end(b, bb), visible);
     };
@@ -1883,6 +1966,8 @@ mod tests {
             impacts: [None; MAX_IMPACTS],
             mood: &NIGHT,
             sun: NIGHT.sun,
+            sun_glint: 0.0,
+            glade: None,
             rings: [None; MAX_RINGS],
         }
     }
@@ -2292,6 +2377,65 @@ mod tests {
             })
             .sum();
         assert!(lifted > 0, "no vertex on the ring was lifted");
+    }
+
+    /// Every visible vertex of every level after `prepared`, as (screen x, glade share).
+    fn glade_shares(terrain: &Terrain) -> Vec<(f32, f32)> {
+        (0..LEVELS)
+            .flat_map(|l| {
+                let data = terrain.levels[l].read().unwrap();
+                (0..SIDE)
+                    .flat_map(|r| {
+                        let (lo, hi) = data.spans[r];
+                        (lo as usize..hi as usize).map(move |c| (r, c))
+                    })
+                    .map(|(r, c)| *data.vertex(r, c))
+                    .filter(|v| v.visible)
+                    .map(|v| (v.sx, v.glade))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_glade_lies_on_the_sea_under_the_moon_and_nowhere_else() {
+        let moon = |bearing: f32| {
+            let (s, c) = bearing.sin_cos();
+            let (se, ce) = 6.0f32.to_radians().sin_cos();
+            Glade {
+                light: [s * ce, se, c * ce],
+                strength: 1.0,
+            }
+        };
+        let base = frame(40.0);
+        for bearing in [-0.25f32, 0.25] {
+            let f = TerrainFrame {
+                glade: Some(moon(bearing)),
+                ..base
+            };
+            let shares = glade_shares(&prepared(4, &f));
+            let total: f32 = shares.iter().map(|s| s.1).sum();
+            let centre = shares.iter().map(|s| s.0 * s.1).sum::<f32>() / total;
+            let under = f.cx + f.focal * bearing.tan();
+            eprintln!(
+                "GLADE bearing {bearing}: total {total:.1}, centre {centre:.0}, moon over {under:.0}"
+            );
+            assert!(total > 20.0, "bearing {bearing}: glade total {total}");
+            assert!(
+                (centre - under).abs() < 120.0,
+                "bearing {bearing}: centre {centre} under {under}"
+            );
+            // Only sea lines carry it, and never past full.
+            assert!(shares.iter().all(|s| (0.0..=1.0).contains(&s.1)));
+        }
+        // No moon, or a moon behind the eye: no glade anywhere.
+        for glade in [None, Some(moon(std::f32::consts::PI))] {
+            let f = TerrainFrame { glade, ..base };
+            assert!(
+                glade_shares(&prepared(4, &f)).iter().all(|s| s.1 == 0.0),
+                "{glade:?}"
+            );
+        }
     }
 
     #[test]

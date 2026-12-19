@@ -49,6 +49,17 @@ pub fn sun_reel_on() -> bool {
     std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "sun")
 }
 
+/// The moon reel's sky (`SKYFALL_SHOWCASE=moon`), from the reference place: 21:45 on
+/// Christmas Eve 2026, the moon full and rising, 10 degrees up at bearing 47, over the eye's
+/// resting swing, so its glade lies on the water ahead now and then without the eye being
+/// turned to it (`moon_reel_probe`).
+pub const MOON_REEL_TIME: &str = "2026-12-24T10:45:00Z";
+
+/// Whether this run plays the moon reel: see [`MOON_REEL_TIME`].
+pub fn moon_reel_on() -> bool {
+    std::env::var_os("SKYFALL_SHOWCASE").is_some_and(|v| v == "moon")
+}
+
 /// Where and when the sky is, for a run: `SKYFALL_TIME` (an ISO 8601 UTC time) and
 /// `--location` win; otherwise live runs take the time now and the system time zone's place,
 /// and headless runs keep the [`REFERENCE`] (None), so their frames are reproducible.
@@ -752,6 +763,98 @@ mod tests {
                 cross.azimuth
             );
         }
+    }
+
+    /// `cargo test --release --lib moon_reel_probe -- --ignored --nocapture`: dark hours of
+    /// the year from the reference when a bright moon stands low over the eye's resting swing
+    /// (cove bearings 15 to 55 degrees, 6 to 16 up, at least 85% lit), best first: nearest
+    /// bearing 35, 10 up, full.
+    #[test]
+    #[ignore]
+    fn moon_reel_probe() {
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        let observer = REFERENCE.0;
+        let mut best = Vec::new();
+        for step in 0..24 * 4 * 365 {
+            let unix = start + f64::from(step) * 900.0;
+            let jd = julian_day(unix);
+            let lst = local_sidereal(jd, observer.longitude);
+            if to_horizontal(sun(jd).place, lst, observer.latitude).altitude > -15.0 {
+                continue;
+            }
+            let Some(m) = moon_sky(observer, unix) else {
+                continue;
+            };
+            let (alt, az) = (
+                m.tan_el.atan().to_degrees(),
+                m.azimuth.to_degrees().rem_euclid(360.0),
+            );
+            if !(6.0..=16.0).contains(&alt) || !(15.0..=55.0).contains(&az) || m.illuminated < 0.85
+            {
+                continue;
+            }
+            let score = ((az - 35.0) / 20.0).powi(2)
+                + ((alt - 10.0) / 5.0).powi(2)
+                + ((1.0 - m.illuminated) / 0.15).powi(2);
+            best.push((score, step, alt, az, m.illuminated));
+        }
+        best.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (score, step, alt, az, lit) in best.iter().take(12) {
+            eprintln!(
+                "MOONREEL {score:.2} at +{:.2} h: alt {alt:.1} az {az:.1} lit {lit:.3}",
+                f64::from(*step) / 4.0
+            );
+        }
+    }
+
+    /// `cargo test --release --lib moon_phase_probe -- --ignored --nocapture`: for each phase
+    /// (full, half, crescent), the first dark hour in the 60 days from the reference with the
+    /// moon that lit, 5 to 20 degrees up at any bearing; and the first dark hour with the
+    /// moon down. Lines `PHASE name unix bearing elevation` for render-m510a.sh.
+    #[test]
+    #[ignore]
+    fn moon_phase_probe() {
+        let start = parse_iso8601(REFERENCE.1).expect("a valid reference time");
+        let observer = REFERENCE.0;
+        let bands = [
+            ("full", 0.95, 1.0),
+            ("half", 0.4, 0.6),
+            ("crescent", 0.1, 0.3),
+        ];
+        let mut found = [false; 4];
+        for step in 0..24 * 4 * 60 {
+            let unix = start + f64::from(step) * 900.0;
+            let jd = julian_day(unix);
+            let lst = local_sidereal(jd, observer.longitude);
+            if to_horizontal(sun(jd).place, lst, observer.latitude).altitude > -15.0 {
+                continue;
+            }
+            let Some(m) = moon_sky(observer, unix) else {
+                if !found[3] {
+                    found[3] = true;
+                    println!("PHASE down {unix:.0} 35 4");
+                }
+                continue;
+            };
+            let (alt, az) = (
+                m.tan_el.atan().to_degrees(),
+                m.azimuth.to_degrees().rem_euclid(360.0),
+            );
+            if !(5.0..=20.0).contains(&alt) {
+                continue;
+            }
+            for (i, (name, lo, hi)) in bands.iter().enumerate() {
+                if !found[i] && (*lo..=*hi).contains(&m.illuminated) {
+                    found[i] = true;
+                    println!(
+                        "PHASE {name} {unix:.0} {az:.1} {:.1} lit {:.3} alt {alt:.1}",
+                        (alt - 4.0).max(2.0),
+                        m.illuminated
+                    );
+                }
+            }
+        }
+        assert!(found.iter().all(|&f| f), "found {found:?}");
     }
 
     /// `cargo test --release --lib moon_probe -- --ignored --nocapture`: where the moon
