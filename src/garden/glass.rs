@@ -40,8 +40,8 @@ const PULSES: usize = 64;
 const PULSE_PER_METRE: f32 = 0.7;
 const PULSE_SPEED: f64 = 0.18;
 /// How strongly the sap and the rim glow at full emission.
-const SAP_GAIN: f32 = 0.5;
-const RIM_GLOW: f32 = 0.9;
+const SAP_GAIN: f32 = 0.9;
+const RIM_GLOW: f32 = 1.3;
 
 /// The three forms of plant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +79,9 @@ struct Node {
 struct Tube {
     first: u32,
     count: u32,
+    /// Distance along the sap's path where the tube starts: the limb's own distance at the
+    /// point a branch grows from it, so the pulses flow on into the branch without a step.
+    start: f32,
     length: f32,
     look: Look,
 }
@@ -229,12 +232,12 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     /// A tube through `points` (position, radius), swaying more the higher and wider it is.
-    fn tube(&mut self, points: &[([f32; 3], f32)], look: Look) {
+    fn tube(&mut self, points: &[([f32; 3], f32)], look: Look, start: f32) {
         if points.len() < 2 {
             return;
         }
         let first = self.nodes.len() as u32;
-        let mut s = 0.0;
+        let mut s = start;
         for (k, &(p, r)) in points.iter().enumerate() {
             if k > 0 {
                 let q = points[k - 1].0;
@@ -252,7 +255,8 @@ impl Builder<'_> {
         self.tubes.push(Tube {
             first,
             count: points.len() as u32,
-            length: s,
+            start,
+            length: s - start,
             look,
         });
     }
@@ -268,6 +272,7 @@ impl Builder<'_> {
         radius: f32,
         depth: u32,
         look: Look,
+        start_s: f32,
     ) {
         const STEPS: usize = 4;
         let mut points = [([0.0f32; 3], 0.0f32); STEPS];
@@ -281,16 +286,18 @@ impl Builder<'_> {
             ));
             p = add(p, scale(d, length / (STEPS - 1) as f32));
         }
-        self.tube(&points, look);
+        let first = self.nodes.len();
+        self.tube(&points, look, start_s);
         if depth == 0 {
             return;
         }
-        for &(at, r) in &points[1..STEPS - 1] {
+        for (k, &(at, r)) in points.iter().enumerate().take(STEPS - 1).skip(1) {
+            let s = self.nodes[first + k].s;
             for _ in 0..2 {
                 if rng.unit() < 0.6 {
                     let child = turn(dir, rng.range(0.5, 0.95), rng.range(0.0, TAU));
                     let shorter = length * rng.range(0.5, 0.7);
-                    self.branch(rng, at, child, shorter, r * 0.7, depth - 1, look);
+                    self.branch(rng, at, child, shorter, r * 0.7, depth - 1, look, s);
                 }
             }
         }
@@ -327,18 +334,21 @@ fn tree(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f3
             radius * (1.0 - 0.45 * f),
         );
     }
-    b.tube(&trunk, look);
+    let first = b.nodes.len();
+    b.tube(&trunk, look, 0.0);
     // Main boughs from the upper trunk, and the leader going on up.
-    for &(at, r) in &trunk[2..TRUNK - 1] {
+    for (k, &(at, r)) in trunk.iter().enumerate().take(TRUNK - 1).skip(2) {
+        let s = b.nodes[first + k].s;
         let boughs = 1 + usize::from(rng.unit() < 0.5);
         for _ in 0..boughs {
             let dir = turn([0.0, 1.0, 0.0], rng.range(0.6, 1.1), rng.range(0.0, TAU));
             let length = height * rng.range(0.25, 0.38);
-            b.branch(rng, at, dir, length, r * 0.7, 2, look);
+            b.branch(rng, at, dir, length, r * 0.7, 2, look, s);
         }
     }
     let (top, r) = trunk[TRUNK - 1];
-    b.branch(rng, top, [0.0, 1.0, 0.0], height * 0.32, r, 2, look);
+    let s = b.nodes[first + TRUNK - 1].s;
+    b.branch(rng, top, [0.0, 1.0, 0.0], height * 0.32, r, 2, look, s);
     (height, 0.45 * height)
 }
 
@@ -405,7 +415,7 @@ fn fiddleheads(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (
             };
             point.1 = thick * (1.0 - 0.6 * f);
         }
-        b.tube(&points[..n], look);
+        b.tube(&points[..n], look, 0.0);
     }
     (tallest, 0.6 * size)
 }
@@ -450,7 +460,7 @@ fn bulbs(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f
             ([bx + 2.0 * tilt, stem + 2.2 * big, bz], 0.008),
         ];
         tallest = tallest.max(stem + 2.2 * big);
-        b.tube(&bulb, look);
+        b.tube(&bulb, look, 0.0);
         for _ in 0..2 {
             let a = rng.range(0.0, TAU);
             let (ex, ez) = (a.cos(), a.sin());
@@ -467,7 +477,7 @@ fn bulbs(rng: &mut Rng, nodes: &mut Vec<Node>, tubes: &mut Vec<Tube>) -> (f32, f
                     0.005,
                 ),
             ];
-            b.tube(&curl, leaf);
+            b.tube(&curl, leaf, 0.0);
         }
     }
     (tallest, 0.6)
@@ -737,7 +747,10 @@ impl Glass {
                         wr: [na.r, nb.r],
                         z: [a[2], b[2]],
                         s: [na.s, nb.s],
-                        v: [na.s / tube.length.max(1e-3), nb.s / tube.length.max(1e-3)],
+                        v: [
+                            (na.s - tube.start) / tube.length.max(1e-3),
+                            (nb.s - tube.start) / tube.length.max(1e-3),
+                        ],
                         bounds,
                         look: tube.look,
                         phase: plant.phase / TAU,
@@ -831,7 +844,13 @@ impl Frame<'_> {
                 for x in x0..x1 {
                     let px = x as f32 + 0.5;
                     let (dx, dy) = (px - seg.a[0], py - seg.a[1]);
-                    let along = ((dx * seg.ab[0] + dy * seg.ab[1]) * seg.inv).clamp(0.0, 1.0);
+                    let along = (dx * seg.ab[0] + dy * seg.ab[1]) * seg.inv;
+                    // No start caps: the segment before, or the limb a branch grows from,
+                    // covers the joint with its own round end, so no seam rings the knuckle.
+                    if along < 0.0 {
+                        continue;
+                    }
+                    let along = along.clamp(0.0, 1.0);
                     let r = seg.r[0] + (seg.r[1] - seg.r[0]) * along;
                     let (qx, qy) = (dx - seg.ab[0] * along, dy - seg.ab[1] * along);
                     let d2 = qx * qx + qy * qy;
@@ -890,7 +909,7 @@ impl Frame<'_> {
             unpack(self.behind[sy * self.width + sx])
         };
         let back = bent(nx * REFRACT * r, ny * REFRACT * r);
-        let through = 0.9 - 0.35 * t;
+        let through = 0.85 - 0.5 * t;
         let mut c = [
             back[0] * look.tint[0] * through,
             back[1] * look.tint[1] * through,
@@ -902,10 +921,14 @@ impl Frame<'_> {
         let s = seg.s[0] + (seg.s[1] - seg.s[0]) * along;
         let f = (s * PULSE_PER_METRE - sh.flow + seg.phase).rem_euclid(1.0);
         let pulse = sh.pulses[((f * PULSES as f32) as usize).min(PULSES - 1)];
-        let sap = t * (0.3 + 0.7 * pulse) * sh.emit * SAP_GAIN;
-        let body = (0.4 + 0.6 * t) * sh.emit;
+        // The sap is a thin bright thread down the middle, not the whole body.
+        let t2 = t * t;
+        let core = t2 * t2 * t2 * t2;
+        let sap = core * (0.15 + 0.85 * pulse) * sh.emit * SAP_GAIN;
+        let body = (0.15 + 0.35 * t) * sh.emit;
         let v = seg.v[0] + (seg.v[1] - seg.v[0]) * along - 0.5;
-        let heart = t * t * sh.emit * (-(v * v) / 0.04).exp();
+        let t4 = t2 * t2;
+        let heart = t4 * t4 * t4 * t4 * sh.emit * (-(v * v) / 0.02).exp();
         // The fake normal in screen axes, up being minus the row.
         let n = [nx, -ny, t];
         let facing = n[0] * sh.half[0] + n[1] * sh.half[1] + n[2] * sh.half[2];
@@ -1011,13 +1034,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sap_flows_on_from_a_limb_into_its_branches() {
+        // A branch starts its distance where its limb is at the joint, so the pulses climb on
+        // into it without a step in the glow.
+        let (_, _, _, glass) = place(3);
+        let mut branches = 0;
+        for plant in glass.plants.iter().filter(|p| p.kind == Kind::Tree) {
+            let tubes = &glass.tubes[plant.tubes.0 as usize..plant.tubes.1 as usize];
+            for (i, tube) in tubes.iter().enumerate().skip(1) {
+                let root = glass.nodes[tube.first as usize];
+                let limb = tubes[..i]
+                    .iter()
+                    .flat_map(|t| &glass.nodes[t.first as usize..(t.first + t.count) as usize]);
+                let joint = limb
+                    .filter(|n| n.p == root.p)
+                    .any(|n| (n.s - root.s).abs() < 1e-5);
+                assert!(joint, "a branch starting at s={} has no limb there", root.s);
+                assert!(root.s > 0.0);
+                branches += 1;
+            }
+        }
+        assert!(branches > 100, "only {branches} branches");
+    }
+
+    #[test]
     fn every_tube_is_a_chain_tapering_from_its_root() {
         let (_, _, _, glass) = place(3);
         for tube in &glass.tubes {
             assert!(tube.count >= 2);
             let nodes = &glass.nodes[tube.first as usize..(tube.first + tube.count) as usize];
-            assert_eq!(nodes[0].s, 0.0);
-            assert!((nodes[nodes.len() - 1].s - tube.length).abs() < 1e-4);
+            assert_eq!(nodes[0].s, tube.start);
+            assert!((nodes[nodes.len() - 1].s - tube.start - tube.length).abs() < 1e-4);
             assert!(nodes.iter().all(|n| n.r > 0.0 && n.r < 0.2));
             assert!(nodes.windows(2).all(|w| w[1].s > w[0].s));
         }
