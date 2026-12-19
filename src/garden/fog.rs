@@ -12,7 +12,7 @@ use super::{
     bloom::{Bloom, DIV, rows_dealt1},
     lights,
     pool::Pool,
-    render::{Buffers, MAX_THREADS, View, take},
+    render::{Buffers, View},
     scene::Ground,
     shafts::Shafts,
     sky::Light,
@@ -92,8 +92,8 @@ pub struct Fog {
     fixed: Vec<[i32; 4]>,
     /// Per quarter-resolution row, whether anything in it changes the frame.
     busy: Vec<bool>,
-    /// Per share of the compose pass, one quarter-resolution row mixed between two.
-    scratch: Vec<[i32; 4]>,
+    /// The frame's peak, as the blend's integer luma reads it.
+    cap: i32,
 }
 
 impl Fog {
@@ -152,7 +152,7 @@ impl Fog {
             height: 0,
             fixed: Vec::new(),
             busy: Vec::new(),
-            scratch: Vec::new(),
+            cap: 0,
         }
     }
 
@@ -167,16 +167,11 @@ impl Fog {
         o[1] = (o[1] + 0.5 * v[1] * dt).rem_euclid(TILE);
     }
 
-    fn fit(&mut self, w: usize, h: usize, shares: usize) {
+    fn fit(&mut self, w: usize, h: usize) {
         if (w, h) != (self.width, self.height) {
             (self.width, self.height) = (w, h);
             self.fixed = vec![[0; 4]; w * h];
             self.busy = vec![false; h];
-        }
-        // A line for each share there could be, so a change of threads allocates nothing.
-        let need = w * shares.max(MAX_THREADS);
-        if self.scratch.len() < need {
-            self.scratch = vec![[0; 4]; need];
         }
     }
 
@@ -192,7 +187,7 @@ impl Fog {
         pool: &Pool,
     ) {
         let (w, h) = (bloom.width, bloom.height);
-        self.fit(w, h, pool.shares().clamp(1, MAX_THREADS));
+        self.fit(w, h);
         let emit = lights::share(light.altitude);
         // By day the faerie fog keeps to the hollows, thinly; the weather's fog is always in.
         // The pools gather as the dark comes on, and by day only in the weather's fog, which
@@ -227,14 +222,20 @@ impl Fog {
                     let d = depth[fy * hw + fx];
                     let i = y * w + x;
                     let glow = bloom.glow[i];
-                    let mut extra = glow.map(|c| c * BLOOM);
                     // March out to what the ray meets, and not above the fog's top.
                     let mut far = d.min(FAR);
                     if rise > 1e-4 {
                         far = far.min((eye_ground + TOP - eye[1]) / rise);
                     }
+                    let fogged = marching && far > 0.05;
+                    // Nothing to march, nothing glowing, no shafts: nothing here.
+                    if !fogged && !shaft_on && glow == [0.0; 3] {
+                        *f = [0; 4];
+                        continue;
+                    }
+                    let mut extra = glow.map(|c| c * BLOOM);
                     let (mut light_in, mut through) = ([0.0f32; 3], 1.0f32);
-                    if marching && far > 0.05 {
+                    if fogged {
                         let dir = [
                             view.forward[0] + view.right[0] * across,
                             rise,
@@ -271,7 +272,6 @@ impl Fog {
                     let lit: [f32; 3] =
                         std::array::from_fn(|c| light_in[c] + veil * GLOWS * glow[c]);
                     let lit = cap_luma(lit, ceiling * veil.max(1e-3));
-
                     if shaft_on {
                         let s = shafts.at(x, y) * SHAFT * (veil + 0.5 * light.fog).min(1.0);
                         for (e, colour) in extra.iter_mut().zip(shafts.colour) {
@@ -289,68 +289,55 @@ impl Fog {
         });
     }
 
-    /// Lays the fog over the half-resolution buffer and adds the bloom and shafts, under the
-    /// frame's peak: in fixed point, one straight pass along each row.
-    pub fn compose(&mut self, buffers: &mut Buffers, light: &Light, pool: &Pool) {
-        let (w, h) = (self.width, self.height);
-        let hw = buffers.fb.width;
-        if w == 0 || hw == 0 {
-            return;
-        }
-        // The peak, as the blend's integer luma reads it.
-        let cap = (light.peak.min(0.33) * 65_280.0) as i32;
-        let active = |l: &[i32; 4]| l[3] > SKIP_VEIL || l[0] + l[1] + l[2] > SKIP_ADD;
+    /// Readies the blend for this frame: notes the frame's peak, and which quarter-resolution
+    /// rows change anything.
+    pub fn settle(&mut self, light: &Light) {
+        self.cap = (light.peak.min(0.33) * 65_280.0) as i32;
+        let w = self.width.max(1);
         for (busy, row) in self.busy.iter_mut().zip(self.fixed.chunks(w)) {
             *busy = row.iter().any(active);
         }
-        let (fixed, busy) = (&self.fixed, &self.busy);
-        let shares = pool.shares().clamp(1, MAX_THREADS);
-        let mut scratch = self.scratch.chunks_mut(w);
-        let scratch: [_; MAX_THREADS] =
-            std::array::from_fn(|_| std::sync::Mutex::new(scratch.next()));
-        // Each share takes its own line once, then chunks of rows dealt round-robin.
-        let lines: [_; MAX_THREADS] = std::array::from_fn(|k| {
-            std::sync::Mutex::new(if k < shares { take(&scratch, k) } else { None })
-        });
+    }
+
+    /// Lays the fog over half-resolution row `y` of the frame and adds the bloom and shafts,
+    /// under the frame's peak, in fixed point: each pixel between its four nearest
+    /// quarter-resolution points. [`Fog::settle`] first.
+    pub fn blend(&self, y: usize, row: &mut [u32]) {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        // The two quarter-resolution rows either side, mixed: an eighth-step weight of 1, 3,
+        // 5 or 7 between them.
+        let half = DIV / 2;
+        let (y0, wy) = if y < half {
+            (0, 0)
+        } else {
+            let q = y - half;
+            ((q / DIV).min(h - 1), (2 * (q % DIV) + 1) as i32)
+        };
+        let y1 = (y0 + 1).min(h - 1);
+        if !self.busy[y0] && !self.busy[y1] {
+            return;
+        }
+        let (a, b) = (
+            &self.fixed[y0 * w..(y0 + 1) * w],
+            &self.fixed[y1 * w..(y1 + 1) * w],
+        );
+        let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, y) * 256.0) as i32);
+        blend_row(row, (a, b, wy), &dither, self.cap);
+    }
+
+    /// The fog laid over the whole half-resolution buffer, as the frame's upscale lays it row
+    /// by row: for tests.
+    #[cfg(test)]
+    pub fn compose(&mut self, buffers: &mut Buffers, light: &Light, pool: &Pool) {
+        self.settle(light);
+        let hw = buffers.fb.width;
+        let this = &*self;
         rows_dealt1(&mut buffers.fb.pixels, hw, DIV, pool, &|first, pixels| {
-            let mut guard = None;
-            for slot in &lines {
-                if let Ok(held) = slot.try_lock()
-                    && held.is_some()
-                {
-                    guard = Some(held);
-                    break;
-                }
-            }
-            let Some(mut held) = guard else {
-                return;
-            };
-            let Some(line) = held.as_deref_mut() else {
-                return;
-            };
-            let line = &mut line[..w];
             for (r, row) in pixels.chunks_mut(hw).enumerate() {
-                let y = first + r;
-                // The two quarter-resolution rows either side, mixed: an eighth-step weight
-                // of 1, 3, 5 or 7 between them.
-                let half = DIV / 2;
-                let (y0, wy) = if y < half {
-                    (0, 0)
-                } else {
-                    let q = y - half;
-                    ((q / DIV).min(h - 1), (2 * (q % DIV) + 1) as i32)
-                };
-                let y1 = (y0 + 1).min(h - 1);
-                if !busy[y0] && !busy[y1] {
-                    continue;
-                }
-                let (a, b) = (&fixed[y0 * w..(y0 + 1) * w], &fixed[y1 * w..(y1 + 1) * w]);
-                for ((l, p), q) in line.iter_mut().zip(a).zip(b) {
-                    *l = std::array::from_fn(|c| (p[c] * (8 - wy) + q[c] * wy) >> 3);
-                }
-                let dither: [i32; 8] =
-                    std::array::from_fn(|x| (bayer_threshold(x, y) * 256.0) as i32);
-                blend_row(row, line, &dither, cap);
+                this.blend(first + r, row);
             }
         });
     }
@@ -416,36 +403,81 @@ fn exp_neg(x: f32) -> f32 {
     f32::from_bits(((i as i32 + 127) as u32) << 23) * p
 }
 
-/// Lays one half-resolution row under the fog and glow of its quarter-resolution `line`
-/// (light added and veil, fixed point), each pixel between its two nearest line points, with
-/// the ordered dither and the peak `cap` (integer luma). Spans of DIV pixels between two line
-/// points that change nothing visible are skipped whole.
-fn blend_row(row: &mut [u32], line: &[[i32; 4]], dither: &[i32; 8], cap: i32) {
+/// What the blend leaves alone: no visible change after the dither.
+#[inline]
+fn active(l: &[i32; 4]) -> bool {
+    l[3] > SKIP_VEIL || l[0] + l[1] + l[2] > SKIP_ADD
+}
+
+/// Lays one half-resolution row under the fog and glow between two quarter-resolution rows
+/// `a` and `b` (light added and veil, fixed point), `wy` eighths of the way to `b`: each pixel
+/// between its two nearest points along, with the ordered dither and the peak `cap` (integer
+/// luma). Spans of DIV pixels between two points that change nothing visible are skipped
+/// whole.
+fn blend_row(
+    row: &mut [u32],
+    (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
+    dither: &[i32; 8],
+    cap: i32,
+) {
     let hw = row.len();
-    let last = line.len() - 1;
+    let last = a.len() - 1;
     let half = DIV / 2;
-    let active = |l: &[i32; 4]| l[3] > SKIP_VEIL || l[0] + l[1] + l[2] > SKIP_ADD;
-    if active(&line[0]) {
+    let down = |x: usize| -> [i32; 4] {
+        std::array::from_fn(|c| (a[x][c] * (8 - wy) + b[x][c] * wy) >> 3)
+    };
+    let mut left = down(0);
+    if active(&left) {
         for x in 0..half.min(hw) {
-            blend_pixel(&mut row[x], line[0], dither[x & 7], cap);
+            blend_pixel(&mut row[x], left, dither[x & 7], cap);
         }
     }
     for x0 in 0..=last {
-        let (a, b) = (line[x0], line[(x0 + 1).min(last)]);
-        if !active(&a) && !active(&b) {
+        let right = if x0 == last { left } else { down(x0 + 1) };
+        let (l0, l1) = (left, right);
+        left = right;
+        if !active(&l0) && !active(&l1) {
             continue;
         }
         let first = x0 * DIV + half;
+        let capped = !under_cap(&l0, cap) || !under_cap(&l1, cap);
         for q in 0..DIV {
             let x = first + q;
             if x >= hw {
                 break;
             }
             let wq = if x0 == last { 0 } else { (2 * q + 1) as i32 };
-            let l = std::array::from_fn(|c| (a[c] * (8 - wq) + b[c] * wq) >> 3);
-            blend_pixel(&mut row[x], l, dither[x & 7], cap);
+            let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
+            if capped {
+                blend_pixel(&mut row[x], l, dither[x & 7], cap);
+            } else {
+                blend_free(&mut row[x], l, dither[x & 7]);
+            }
         }
     }
+}
+
+/// Whether light added and veil `l` can never lift a pixel past `cap`, nor past its own luma
+/// where that is higher, whatever the pixel: the light added is under the veil's share of the
+/// cap by more than the dither and the roundings can make up, here or anywhere between two
+/// such points.
+#[inline]
+fn under_cap(l: &[i32; 4], cap: i32) -> bool {
+    // In the blend's integer luma: the light added, the dither's most and the mix's floors.
+    let added = i64::from(77 * l[0] + 150 * l[1] + 29 * l[2]) + 255 * 256 + 128;
+    added * 256 <= i64::from(l[3].clamp(0, 65_536)) * i64::from(cap)
+}
+
+/// [`blend_pixel`] where [`under_cap`] says the cap cannot bite.
+#[inline(always)]
+fn blend_free(p: &mut u32, l: [i32; 4], d: i32) {
+    let px = *p as i32;
+    let (wr, wg, wb) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+    let keep = 65_536 - l[3].clamp(0, 65_536);
+    let r = ((((wr * keep) >> 8) + l[0] + d) >> 8).clamp(0, 255);
+    let g = ((((wg * keep) >> 8) + l[1] + d) >> 8).clamp(0, 255);
+    let b = ((((wb * keep) >> 8) + l[2] + d) >> 8).clamp(0, 255);
+    *p = 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
 }
 
 /// One pixel under light added and veil `l` (fixed point), dithered by `d`, under `cap`.
@@ -520,6 +552,34 @@ mod tests {
         );
         fog.compose(&mut buffers, light, &pool);
         (buffers, fog, bloom, before)
+    }
+
+    /// As [`lit_frame`], but the fog only marched, not yet laid on.
+    fn marched(light: &Light) -> (Buffers, Fog) {
+        let (mut buffers, _, _, _) = lit_frame(light, &[], (0xff08_0a08, 0xff10_8070));
+        // The same frame again, before the fog: march it, and leave the laying on to the test.
+        let ground = Ground::new(5);
+        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
+        let pose = drift.pose(41.0, |x, z| ground.land(x, z));
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        let view = View::new(&pose, w, h);
+        let pool = Pool::new(2);
+        let mut bloom = Bloom::new();
+        bloom.gather(&buffers, (light, false), None, &pool);
+        let mut shafts = Shafts::new();
+        shafts.render((&view, light), 0.0, &bloom, None, &pool);
+        let mut fog = Fog::new(5, &ground, std::iter::empty());
+        fog.render(
+            (&buffers, &view, light),
+            (&bloom, &shafts),
+            &ground,
+            None,
+            &pool,
+        );
+        buffers.fb.pixels.iter_mut().enumerate().for_each(|(i, p)| {
+            *p ^= (i as u32).wrapping_mul(2_654_435_761) & 0x001f_1f1f;
+        });
+        (buffers, fog)
     }
 
     fn mean_luma(buffers: &Buffers) -> f32 {
@@ -690,5 +750,103 @@ mod tests {
         let (buffers, fog, _, before) = frame(&light, &[]);
         assert_eq!(fog.mean_veil(), 0.0);
         assert!((mean_luma(&buffers) - before).abs() < 0.002);
+    }
+
+    fn copy(fb: &crate::skyfall::fb::Fb) -> crate::skyfall::fb::Fb {
+        crate::skyfall::fb::Fb {
+            width: fb.width,
+            height: fb.height,
+            pixels: fb.pixels.clone(),
+        }
+    }
+
+    #[test]
+    fn the_fog_laid_on_as_the_frame_is_doubled_is_the_fog_laid_over_it() {
+        let light = sky::light(-25.0, 30.0);
+        let (buffers, mut fog) = marched(&light);
+        assert!(fog.mean_veil() > 0.01);
+        let (width, height) = (buffers.fb.width * 2, buffers.fb.height * 2 - 1);
+        let pool = Pool::new(3);
+        // Laid over the frame, then doubled.
+        let mut over = copy(&buffers.fb);
+        let mut whole = Buffers::new();
+        whole.fit(width, height);
+        whole.fb.pixels.copy_from_slice(&over.pixels);
+        fog.compose(&mut whole, &light, &pool);
+        over.pixels.copy_from_slice(&whole.fb.pixels);
+        let mut want = vec![0u8; width * height * 4];
+        crate::garden::render::upscale(&over, &mut want, width, height, &pool);
+        // Laid on row by row as it is doubled.
+        let mut fb = copy(&buffers.fb);
+        let mut got = vec![0u8; width * height * 4];
+        fog.settle(&light);
+        let this = &fog;
+        crate::garden::render::upscale_finishing::<u8, u8>(
+            (&mut fb, &mut got),
+            (width, height),
+            &pool,
+            (&mut [], &mut [], 0),
+            &|first, rows, _| {
+                for (r, row) in rows.chunks_mut(buffers.fb.width).enumerate() {
+                    this.blend(first + r, row);
+                }
+            },
+        );
+        assert!(got == want);
+        assert!(
+            got != {
+                let mut bare = vec![0u8; width * height * 4];
+                crate::garden::render::upscale(&buffers.fb, &mut bare, width, height, &pool);
+                bare
+            }
+        );
+    }
+
+    #[test]
+    fn the_free_blend_agrees_wherever_the_cap_cannot_bite() {
+        let mut rng = crate::skyfall::noise::Rng::new(7);
+        let mut free = 0;
+        for _ in 0..200_000 {
+            let veil = rng.below(65_537) as i32;
+            let most = 1 + rng.below(80 * 256);
+            let l = [
+                rng.below(most) as i32,
+                rng.below(most) as i32,
+                rng.below(most) as i32,
+                veil,
+            ];
+            let cap = (rng.range(0.1, 0.33) * 65_280.0) as i32;
+            let pixel = 0xff00_0000 | (rng.below(1 << 24) as u32);
+            let d = rng.below(256) as i32;
+            if under_cap(&l, cap) {
+                free += 1;
+                let (mut a, mut b) = (pixel, pixel);
+                blend_pixel(&mut a, l, d, cap);
+                blend_free(&mut b, l, d);
+                assert_eq!(a, b, "{l:?} cap {cap} pixel {pixel:x} dither {d}");
+            }
+        }
+        assert!(free > 20_000, "only {free} cases free of the cap");
+    }
+
+    #[test]
+    fn the_blend_runs_smoothly_between_the_quarter_resolution_points() {
+        // A ramp of light along the quarter-resolution rows, four levels a point, no veil:
+        // a black row comes out on the ramp, each pixel between its two nearest points.
+        let ground = Ground::new(5);
+        let mut fog = Fog::new(5, &ground, std::iter::empty());
+        let (w, h) = (40, 6);
+        fog.fit(w, h);
+        for (i, f) in fog.fixed.iter_mut().enumerate() {
+            *f = [((i % w) * 4 * 256) as i32, 0, 0, 0];
+        }
+        fog.settle(&sky::light(-25.0, 30.0));
+        let mut row = vec![0xff00_0000u32; w * DIV];
+        fog.blend(9, &mut row);
+        for (x, p) in row.iter().enumerate().take((w - 2) * DIV).skip(DIV) {
+            let want = 4.0 * ((x as f32 + 0.5) / DIV as f32 - 0.5);
+            let red = ((p >> 16) & 0xff) as f32;
+            assert!((red - want).abs() <= 1.5, "{x}: {red} against {want}");
+        }
     }
 }

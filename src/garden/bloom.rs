@@ -6,12 +6,7 @@
 //! The same pass notes how much of each quarter-resolution pixel is open sky: the occluder
 //! mask the light shafts are cast over. Nothing allocates per frame once the buffers fit.
 
-use super::{
-    lights,
-    pool::Pool,
-    render::{Buffers, MAX_THREADS},
-    sky::Light,
-};
+use super::{lights, pool::Pool, render::MAX_THREADS, sky::Light};
 
 /// Each quarter-resolution pixel covers DIV x DIV half-resolution ones.
 pub const DIV: usize = 4;
@@ -37,6 +32,88 @@ pub struct Bloom {
     pub open: Vec<f32>,
     scratch: Vec<[f32; 3]>,
     weights: [f32; TAPS + 1],
+    /// The strength of the glow last gathered.
+    gathered: f32,
+    /// Per quarter-resolution row, whether any glow was gathered in it: the blur passes
+    /// over the dark.
+    lit: Vec<bool>,
+}
+
+/// One frame's gather, copied out so that a pass over the frame's rows can run it while it
+/// holds the buffers.
+#[derive(Clone, Copy)]
+pub struct Gather {
+    strength: f32,
+    /// The least luma that glows in the sky, which must clear its own brightness.
+    sky_floor: f32,
+    floor_quick: u32,
+    sky_quick: u32,
+    /// The half-resolution frame's size.
+    half: (usize, usize),
+    parity: Option<usize>,
+    /// Whether the open sky is wanted: only for the shafts.
+    open: bool,
+}
+
+impl Gather {
+    /// Adds half-resolution row `y` (its pixels and depths) into the quarter-resolution row
+    /// it falls in (`glow` and `open`): started afresh at a block's first row, and averaged
+    /// over the block at its last. Rows are taken in order within a block, so the sums are
+    /// the same however the rows are shared out.
+    pub fn row(
+        &self,
+        y: usize,
+        (pixels, depth): (&[u32], &[f32]),
+        (glow, open): (&mut [[f32; 3]], &mut [f32]),
+    ) {
+        if self.parity.is_some_and(|p| (y / DIV) & 1 != p) {
+            return;
+        }
+        let (hw, hh) = self.half;
+        let first = y.is_multiple_of(DIV);
+        let last = y % DIV == DIV - 1 || y + 1 == hh;
+        let rows = (hh - (y - y % DIV)).min(DIV);
+        for (x, (g, o)) in glow.iter_mut().zip(open.iter_mut()).enumerate() {
+            if first {
+                *g = [0.0; 3];
+                *o = 0.0;
+            }
+            let x0 = x * DIV;
+            let x1 = (x0 + DIV).min(hw);
+            for xx in x0..x1 {
+                let p = pixels[xx];
+                // Most of a night frame is far below the threshold: an integer luma (in
+                // 256ths of 255) says so without the float work, or the depth's. (The sky's
+                // threshold is never the lower.)
+                let quick = 77 * ((p >> 16) & 0xff) + 150 * ((p >> 8) & 0xff) + 29 * (p & 0xff);
+                if quick < self.floor_quick && !self.open {
+                    continue;
+                }
+                let is_sky = depth[xx] == f32::INFINITY;
+                if self.open {
+                    *o += f32::from(u8::from(is_sky));
+                }
+                let least = if is_sky {
+                    self.sky_quick
+                } else {
+                    self.floor_quick
+                };
+                if self.strength > 0.0 && quick >= least {
+                    let c = [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
+                    let floor = if is_sky { self.sky_floor } else { THRESHOLD };
+                    let k = smoothstep(floor, floor + KNEE, luma(c));
+                    for ch in 0..3 {
+                        g[ch] += c[ch] * k;
+                    }
+                }
+            }
+            if last {
+                let n = (rows * (x1 - x0)).max(1) as f32;
+                *g = g.map(|v| v * self.strength / n);
+                *o /= n;
+            }
+        }
+    }
 }
 
 impl Default for Bloom {
@@ -61,6 +138,8 @@ impl Bloom {
             open: Vec::new(),
             scratch: Vec::new(),
             weights,
+            gathered: 0.0,
+            lit: Vec::new(),
         }
     }
 
@@ -73,21 +152,32 @@ impl Bloom {
             self.raw = vec![[0.0; 3]; w * h];
             self.scratch = vec![[0.0; 3]; w * h];
             self.open = vec![0.0; w * h];
+            self.lit = vec![false; h];
         }
     }
 
-    /// Gathers the glow and the open sky from the frame, and blurs the glow. By day nothing
-    /// glows: the glow is cleared, the open sky still noted. With `parity`, only the rows of
-    /// that parity are gathered this frame; the others keep the last frame's.
-    /// The open sky is noted only when `shafts` will be cast over it.
-    pub fn gather(
+    /// The glow for this frame: the last gather blurred, or none if it gathered none.
+    /// The frame's own glow is gathered as it is doubled onto the canvas, after the fog and
+    /// the shafts have used this one: a frame late, which nothing so soft shows.
+    pub fn settle(&mut self, pool: &Pool) {
+        if self.gathered > 0.0 {
+            self.blur(pool);
+        } else {
+            self.glow.fill([0.0; 3]);
+        }
+    }
+
+    /// How this frame's glow and open sky are to be gathered from a half-resolution frame of
+    /// `half`, if at all: by day nothing glows, and the open sky is noted only when `shafts`
+    /// will be cast over it. With `parity`, only the quarter-resolution rows of that parity
+    /// are gathered; the others keep the last frame's.
+    pub fn plan(
         &mut self,
-        buffers: &Buffers,
+        half: (usize, usize),
         (light, shafts): (&Light, bool),
         parity: Option<usize>,
-        pool: &Pool,
-    ) {
-        self.fit((buffers.fb.width, buffers.fb.height));
+    ) -> Option<Gather> {
+        self.fit(half);
         // Halos come in as the dusk deepens, and are worth gathering only once they show.
         let share = lights::share(light.altitude);
         let strength = if share * share < LEAST {
@@ -95,79 +185,81 @@ impl Bloom {
         } else {
             share * share
         };
+        self.gathered = strength;
         if strength <= 0.0 && !shafts {
-            self.glow.fill([0.0; 3]);
-            return;
+            return None;
         }
         let sky = luma(light.horizon).max(luma(light.zenith));
-        let (w, hw, hh) = (self.width, buffers.fb.width, buffers.fb.height);
-        let (pixels, depth) = (&buffers.fb.pixels, &buffers.depth);
-        // The least luma that can glow, as the integer test reads it.
-        let floor_quick = (THRESHOLD * 255.0 * 256.0) as u32;
-        let sky_quick = ((sky + SKY_MARGIN).max(THRESHOLD) * 255.0 * 256.0) as u32;
-        let gather_rows = |first: usize, glow: &mut [[f32; 3]], open: &mut [f32]| {
-            for (r, (glow_row, open_row)) in glow.chunks_mut(w).zip(open.chunks_mut(w)).enumerate()
-            {
-                if parity.is_some_and(|p| (first + r) & 1 != p) {
-                    continue;
-                }
-                let y0 = (first + r) * DIV;
-                for (x, (g, o)) in glow_row.iter_mut().zip(open_row.iter_mut()).enumerate() {
-                    let x0 = x * DIV;
-                    let (mut sum, mut sky_count, mut n) = ([0.0f32; 3], 0.0f32, 0.0f32);
-                    for y in y0..(y0 + DIV).min(hh) {
-                        for xx in x0..(x0 + DIV).min(hw) {
-                            let i = y * hw + xx;
-                            let p = pixels[i];
-                            let is_sky = depth[i] == f32::INFINITY;
-                            sky_count += f32::from(u8::from(is_sky));
-                            n += 1.0;
-                            // Most of a night frame is far below the threshold: an integer
-                            // luma (in 256ths of 255) says so without the float work.
-                            let quick =
-                                77 * ((p >> 16) & 0xff) + 150 * ((p >> 8) & 0xff) + 29 * (p & 0xff);
-                            let least = if is_sky { sky_quick } else { floor_quick };
-                            if strength > 0.0 && quick >= least {
-                                let c =
-                                    [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32);
-                                let floor = if is_sky {
-                                    (sky + SKY_MARGIN).max(THRESHOLD)
-                                } else {
-                                    THRESHOLD
-                                };
-                                let k = smoothstep(floor, floor + KNEE, luma(c));
-                                for ch in 0..3 {
-                                    sum[ch] += c[ch] * k;
-                                }
-                            }
+        Some(Gather {
+            strength,
+            sky_floor: (sky + SKY_MARGIN).max(THRESHOLD),
+            // The least luma that can glow, as the integer test reads it.
+            floor_quick: (THRESHOLD * 255.0 * 256.0) as u32,
+            sky_quick: ((sky + SKY_MARGIN).max(THRESHOLD) * 255.0 * 256.0) as u32,
+            half,
+            parity,
+            open: shafts,
+        })
+    }
+
+    /// The buffers a gather fills, a quarter-resolution row at a time: the glow, the open sky.
+    pub fn sums(&mut self) -> (&mut [[f32; 3]], &mut [f32]) {
+        (&mut self.raw, &mut self.open)
+    }
+
+    /// Gathers the glow and the open sky from the whole frame at once, and blurs the glow:
+    /// what the frame does across its upscale and the next frame's start. For tests.
+    #[cfg(test)]
+    pub fn gather(
+        &mut self,
+        buffers: &super::render::Buffers,
+        (light, shafts): (&Light, bool),
+        parity: Option<usize>,
+        pool: &Pool,
+    ) {
+        let half = (buffers.fb.width, buffers.fb.height);
+        if let Some(gather) = self.plan(half, (light, shafts), parity) {
+            let w = self.width;
+            let (pixels, depth) = (&buffers.fb.pixels, &buffers.depth);
+            rows_dealt(
+                (&mut self.raw, &mut self.open),
+                w,
+                2,
+                pool,
+                &|first, (glow, open)| {
+                    for (r, (g, o)) in glow.chunks_mut(w).zip(open.chunks_mut(w)).enumerate() {
+                        let y0 = (first + r) * DIV;
+                        for y in y0..(y0 + DIV).min(half.1) {
+                            let row = y * half.0..(y + 1) * half.0;
+                            gather.row(y, (&pixels[row.clone()], &depth[row]), (g, o));
                         }
                     }
-                    let n = n.max(1.0);
-                    *g = sum.map(|v| v * strength / n);
-                    *o = sky_count / n;
-                }
-            }
-        };
-        rows_dealt((&mut self.raw, &mut self.open), w, 2, pool, &|first,
-                                                                  (
-            glow,
-            open,
-        )| {
-            gather_rows(first, glow, open)
-        });
-        if strength > 0.0 {
-            self.blur(pool);
-        } else {
-            self.glow.fill([0.0; 3]);
+                },
+            );
         }
+        self.settle(pool);
     }
 
     /// The glow blurred across, into the scratch, then down, back into the glow.
     fn blur(&mut self, pool: &Pool) {
         let (w, h, weights) = (self.width, self.height, self.weights);
+        for (lit, row) in self.lit.iter_mut().zip(self.raw.chunks(w.max(1))) {
+            *lit = row.iter().any(|g| *g != [0.0; 3]);
+        }
+        // Nothing gathered at all: nothing to share out.
+        if !self.lit.iter().any(|&l| l) {
+            self.glow.fill([0.0; 3]);
+            return;
+        }
+        let lit = &self.lit;
         let source = &self.raw;
         rows_threaded1(&mut self.scratch, w, pool, &|first, rows| {
             for (r, row) in rows.chunks_mut(w).enumerate() {
+                // A dark row blurs to dark.
+                if !lit[first + r] {
+                    row.fill([0.0; 3]);
+                    continue;
+                }
                 let line = &source[(first + r) * w..(first + r + 1) * w];
                 for (x, out) in row.iter_mut().enumerate() {
                     let mut acc = line[x].map(|v| v * weights[0]);
@@ -185,6 +277,14 @@ impl Bloom {
         rows_threaded1(&mut self.glow, w, pool, &|first, rows| {
             for (r, row) in rows.chunks_mut(w).enumerate() {
                 let y = first + r;
+                // Dark for its whole reach down and up, it stays dark.
+                if !lit[y.saturating_sub(TAPS)..(y + TAPS + 1).min(h)]
+                    .iter()
+                    .any(|&l| l)
+                {
+                    row.fill([0.0; 3]);
+                    continue;
+                }
                 for (x, out) in row.iter_mut().enumerate() {
                     let mut acc = source[y * w + x].map(|v| v * weights[0]);
                     for (k, &wk) in weights.iter().enumerate().skip(1) {
@@ -200,6 +300,7 @@ impl Bloom {
     }
 }
 
+#[cfg(test)]
 /// What [`rows_dealt`] runs on each chunk: its first row, and its rows of each buffer.
 pub(super) type RowsWork<'a, A, B> = dyn Fn(usize, (&mut [A], &mut [B])) + Sync + 'a;
 
@@ -209,6 +310,7 @@ const MOST_CHUNKS: usize = 128;
 /// Runs `work` over chunks of `rows` whole rows of two parallel buffers `width` wide, dealt
 /// round-robin to the shares so that work crowded in one part of the frame is shared out:
 /// `work(first row, (rows of a, rows of b))`.
+#[cfg(test)]
 pub(super) fn rows_dealt<A: Send, B: Send>(
     (a, b): (&mut [A], &mut [B]),
     width: usize,
@@ -295,7 +397,7 @@ pub(super) fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::garden::sky;
+    use crate::garden::{render::Buffers, sky};
 
     /// A dark ground frame with one bright block, its glow strength `pixel`, over the sky above.
     fn gathered(light: &Light, pixel: u32) -> Bloom {
@@ -351,5 +453,42 @@ mod tests {
         let total: f32 = bloom.raw.iter().map(|g| g[0] + g[1] + g[2]).sum();
         let spread: f32 = bloom.glow.iter().map(|g| g[0] + g[1] + g[2]).sum();
         assert!((spread - total).abs() < 0.02 * total, "{spread} vs {total}");
+    }
+
+    #[test]
+    fn rows_gathered_in_any_order_of_blocks_sum_alike() {
+        let light = sky::light(-25.0, 30.0);
+        let mut buffers = Buffers::new();
+        buffers.fit(482, 271);
+        let (w, h) = (buffers.fb.width, buffers.fb.height);
+        for (i, p) in buffers.fb.pixels.iter_mut().enumerate() {
+            *p = 0xff00_0000 | (i as u32).wrapping_mul(2_654_435_761) >> 8;
+            buffers.depth[i] = if i / w < 20 { f32::INFINITY } else { 4.0 };
+        }
+        let mut whole = Bloom::new();
+        whole.gather(&buffers, (&light, true), None, &Pool::new(2));
+        let mut rows = Bloom::new();
+        let gather = rows.plan((w, h), (&light, true), None).unwrap();
+        let qw = rows.width;
+        let (glow, open) = rows.sums();
+        // The blocks last first; each block's rows in order, as a chunk of the upscale has
+        // them.
+        for q in (0..h.div_ceil(DIV)).rev() {
+            for y in q * DIV..((q + 1) * DIV).min(h) {
+                let span = q * qw..(q + 1) * qw;
+                gather.row(
+                    y,
+                    (
+                        &buffers.fb.pixels[y * w..(y + 1) * w],
+                        &buffers.depth[y * w..(y + 1) * w],
+                    ),
+                    (&mut glow[span.clone()], &mut open[span]),
+                );
+            }
+        }
+        assert!(rows.raw == whole.raw && rows.open == whole.open);
+        assert!(whole.raw.iter().any(|g| g[1] > 0.0));
+        rows.settle(&Pool::new(3));
+        assert!(rows.glow == whole.glow);
     }
 }
