@@ -432,6 +432,39 @@ fn blend_row(
     dither: &[i32; 8],
     cap: i32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the processor has SSE4.1.
+        unsafe { blend_row_sse(row, (a, b, wy), dither, cap) };
+        return;
+    }
+    blend_cells(row, (a, b, wy), dither, cap, span_scalar);
+}
+
+/// [`blend_row`] compiled for SSE4.1, its spans inlined.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn blend_row_sse(
+    row: &mut [u32],
+    (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
+    dither: &[i32; 8],
+    cap: i32,
+) {
+    blend_cells(row, (a, b, wy), dither, cap, |pixels, l, at, cap| {
+        // SAFETY: as the caller's.
+        unsafe { span_sse(pixels, l, at, cap) }
+    });
+}
+
+/// [`blend_row`]'s walk over the quarter-resolution points, each span of pixels laid by `span`.
+#[inline(always)]
+fn blend_cells(
+    row: &mut [u32],
+    (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
+    dither: &[i32; 8],
+    cap: i32,
+    span: impl Fn(&mut [u32], ([i32; 4], [i32; 4]), (usize, &[i32; 8]), Option<i32>),
+) {
     let hw = row.len();
     let last = a.len() - 1;
     let half = DIV / 2;
@@ -453,18 +486,15 @@ fn blend_row(
         }
         let first = x0 * DIV + half;
         let capped = !under_cap(&l0, cap) || !under_cap(&l1, cap);
-        for q in 0..DIV {
-            let x = first + q;
-            if x >= hw {
-                break;
-            }
-            let wq = if x0 == last { 0 } else { (2 * q + 1) as i32 };
-            let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
-            if capped {
-                blend_pixel(&mut row[x], l, dither[x & 7], cap);
-            } else {
-                blend_free(&mut row[x], l, dither[x & 7]);
-            }
+        if first < hw {
+            let end = (first + DIV).min(hw);
+            let l1 = if x0 == last { l0 } else { l1 };
+            span(
+                &mut row[first..end],
+                (l0, l1),
+                (first, dither),
+                capped.then_some(cap),
+            );
         }
     }
 }
@@ -478,6 +508,117 @@ fn under_cap(l: &[i32; 4], cap: i32) -> bool {
     // In the blend's integer luma: the light added, the dither's most and the mix's floors.
     let added = i64::from(77 * l[0] + 150 * l[1] + 29 * l[2]) + 255 * 256 + 128;
     added * 256 <= i64::from(l[3].clamp(0, 65_536)) * i64::from(cap)
+}
+
+/// A span of up to DIV pixels from row column `first` under the light and veil eased from
+/// `l0` to `l1` along it, under `cap` if the cap may bite ([`blend_pixel`]), else as
+/// [`blend_free`]. The SSE4.1 spans lay the same bytes.
+fn span_scalar(
+    pixels: &mut [u32],
+    (l0, l1): ([i32; 4], [i32; 4]),
+    (first, dither): (usize, &[i32; 8]),
+    cap: Option<i32>,
+) {
+    for (q, p) in pixels.iter_mut().enumerate() {
+        let wq = (2 * q + 1) as i32;
+        let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
+        match cap {
+            Some(cap) => blend_pixel(p, l, dither[(first + q) & 7], cap),
+            None => blend_free(p, l, dither[(first + q) & 7]),
+        }
+    }
+}
+
+/// [`span_scalar`] in SSE4.1, four pixels at once, a lane each, a register a channel: a span
+/// short of four is left to the plain one, as is any pixel the cap does bite on. The ease
+/// `(l0 (8 - w) + l1 w) >> 3` is `l0 + ((l1 - l0) w >> 3)` exactly, as 8 l0 is whole eighths.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn span_sse(
+    pixels: &mut [u32],
+    (l0, l1): ([i32; 4], [i32; 4]),
+    (first, dither): (usize, &[i32; 8]),
+    cap: Option<i32>,
+) {
+    use std::arch::x86_64::*;
+    if pixels.len() < 4 {
+        span_scalar(pixels, (l0, l1), (first, dither), cap);
+        return;
+    }
+    let w = _mm_setr_epi32(1, 3, 5, 7);
+    let ease = |c: usize| {
+        _mm_add_epi32(
+            _mm_set1_epi32(l0[c]),
+            _mm_srai_epi32::<3>(_mm_mullo_epi32(_mm_set1_epi32(l1[c] - l0[c]), w)),
+        )
+    };
+    let veil = _mm_min_epi32(
+        _mm_max_epi32(ease(3), _mm_setzero_si128()),
+        _mm_set1_epi32(65_536),
+    );
+    let keep = _mm_sub_epi32(_mm_set1_epi32(65_536), veil);
+    let d = _mm_setr_epi32(
+        dither[first & 7],
+        dither[(first + 1) & 7],
+        dither[(first + 2) & 7],
+        dither[(first + 3) & 7],
+    );
+    // SAFETY: the span holds at least four pixels.
+    let was = unsafe { _mm_loadu_si128(pixels.as_ptr().cast()) };
+    let byte = _mm_set1_epi32(0xff);
+    let channel = |was: __m128i, c: usize| {
+        let kept = _mm_srai_epi32::<8>(_mm_mullo_epi32(was, keep));
+        _mm_srai_epi32::<8>(_mm_add_epi32(_mm_add_epi32(kept, ease(c)), d))
+    };
+    let (wr, wg, wb) = (
+        _mm_and_si128(_mm_srli_epi32::<16>(was), byte),
+        _mm_and_si128(_mm_srli_epi32::<8>(was), byte),
+        _mm_and_si128(was, byte),
+    );
+    let zero = _mm_setzero_si128();
+    let (r, g, b) = (
+        _mm_max_epi32(channel(wr, 0), zero),
+        _mm_max_epi32(channel(wg, 1), zero),
+        _mm_max_epi32(channel(wb, 2), zero),
+    );
+    let mut bitten = 0;
+    if let Some(cap) = cap {
+        let luma = |r, g, b| {
+            _mm_add_epi32(
+                _mm_add_epi32(
+                    _mm_mullo_epi32(r, _mm_set1_epi32(77)),
+                    _mm_mullo_epi32(g, _mm_set1_epi32(150)),
+                ),
+                _mm_mullo_epi32(b, _mm_set1_epi32(29)),
+            )
+        };
+        let limit = _mm_max_epi32(_mm_set1_epi32(cap), luma(wr, wg, wb));
+        bitten = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(luma(r, g, b), limit)));
+    }
+    let most = _mm_set1_epi32(255);
+    let out = _mm_or_si128(
+        _mm_or_si128(
+            _mm_slli_epi32::<16>(_mm_min_epi32(r, most)),
+            _mm_slli_epi32::<8>(_mm_min_epi32(g, most)),
+        ),
+        _mm_or_si128(
+            _mm_min_epi32(b, most),
+            _mm_set1_epi32(0xff00_0000_u32 as i32),
+        ),
+    );
+    let mut lit = [0u32; 4];
+    // SAFETY: four lanes into four pixels.
+    unsafe { _mm_storeu_si128(lit.as_mut_ptr().cast(), out) };
+    for (q, (p, lit)) in pixels.iter_mut().zip(lit).enumerate().take(4) {
+        if bitten & (1 << q) != 0 {
+            let wq = (2 * q + 1) as i32;
+            let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
+            blend_pixel(p, l, dither[(first + q) & 7], cap.unwrap_or(0));
+        } else {
+            *p = lit;
+        }
+    }
 }
 
 /// [`blend_pixel`] where [`under_cap`] says the cap cannot bite.
@@ -877,5 +1018,85 @@ mod tests {
         assert_eq!(fog.keep(5 * DIV, 2 * DIV), 1.0);
         // Off the edge, the nearest cell.
         assert_eq!(fog.keep(10_000, 10_000), 1.0);
+    }
+
+    #[test]
+    fn the_fast_blend_lays_the_same_bytes_as_the_plain_one() {
+        let mut rng = Rng::new(9);
+        let qw = 13;
+        for k in 0..600 {
+            let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, k) * 256.0) as i32);
+            // Light added and veil, some cells clear, some past the cap, some faint.
+            let light = |rng: &mut Rng| -> [i32; 4] {
+                let scale = [0.0, 3_000.0, 70_000.0][rng.below(3)];
+                let add = |rng: &mut Rng| (rng.unit() * scale) as i32 - 200;
+                [
+                    add(rng),
+                    add(rng),
+                    add(rng),
+                    (rng.unit() * 72_000.0) as i32 - 3_000,
+                ]
+            };
+            let a: Vec<[i32; 4]> = (0..qw).map(|_| light(&mut rng)).collect();
+            let b: Vec<[i32; 4]> = (0..qw).map(|_| light(&mut rng)).collect();
+            let wy = (2 * (k % 4) + 1) as i32;
+            // Rows ending part-way through a span, and caps low and high.
+            let width = qw * DIV - k % 3;
+            let pixels: Vec<u32> = (0..width).map(|_| (rng.unit() * 4.0e9) as u32).collect();
+            let cap = [20_000, 50_000, 200_000][k % 3];
+            let (mut fast, mut plain) = (pixels.clone(), pixels.clone());
+            blend_row(&mut fast, (&a, &b, wy), &dither, cap);
+            blend_cells(&mut plain, (&a, &b, wy), &dither, cap, span_scalar);
+            assert_eq!(fast, plain, "row {k}");
+        }
+    }
+}
+#[cfg(test)]
+mod probe {
+    use super::*;
+    #[test]
+    #[ignore = "a probe: prints what laying the fog on a frame costs on one thread"]
+    fn probe_blend_cost() {
+        let (qw, qh) = (240, 135);
+        let fixed: Vec<[i32; 4]> = (0..qw * qh)
+            .map(|i| {
+                [
+                    3000 + (i % 7) as i32 * 300,
+                    3500,
+                    4200,
+                    30_000 + (i % 13) as i32 * 900,
+                ]
+            })
+            .collect();
+        let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, 3) * 256.0) as i32);
+        let mut row: Vec<u32> = (0..960u32).map(|x| 0xff20_3040 + x).collect();
+        for (cap, plain) in [
+            (i32::MAX / 2, false),
+            (60_000, false),
+            (i32::MAX / 2, true),
+            (60_000, true),
+        ] {
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                for y in 0..540 {
+                    let y0 = (y / 4).min(qh - 1);
+                    let y1 = (y0 + 1).min(qh - 1);
+                    let ab = (
+                        &fixed[y0 * qw..(y0 + 1) * qw],
+                        &fixed[y1 * qw..(y1 + 1) * qw],
+                        3,
+                    );
+                    if plain {
+                        blend_cells(&mut row, ab, &dither, cap, span_scalar);
+                    } else {
+                        blend_row(&mut row, ab, &dither, cap);
+                    }
+                }
+            }
+            eprintln!(
+                "cap {cap} plain {plain}: {:.3} ms a frame",
+                t.elapsed().as_secs_f64() * 1e3 / 50.0
+            );
+        }
     }
 }

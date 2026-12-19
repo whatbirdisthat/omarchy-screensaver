@@ -23,7 +23,8 @@ use std::{
 const SPIN: Duration = Duration::from_micros(50);
 
 /// How a thread waits awake: for how long, and whether it gives up its core to any other
-/// thread that wants it as it waits (`GARDEN_SPIN=yield`) or holds it.
+/// thread that wants it as it waits, as it does unless `GARDEN_SPIN=spin` says to hold it: on
+/// the iMac, yielding came out a little the better, the tail most.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spin {
     limit: Duration,
@@ -45,7 +46,7 @@ impl Spin {
             .map_or(SPIN, |us| Duration::from_micros(us.min(20_000)));
         Self {
             limit,
-            yields: mode.is_some_and(|v| v.trim() == "yield"),
+            yields: mode.is_none_or(|v| v.trim() != "spin"),
         }
     }
 
@@ -389,7 +390,7 @@ mod tests {
             spin(None, None),
             Spin {
                 limit: SPIN,
-                yields: false
+                yields: true
             }
         );
         assert_eq!(spin(Some("50"), None).limit, Duration::from_micros(50));
@@ -400,7 +401,7 @@ mod tests {
         );
         assert_eq!(spin(Some("soon"), None).limit, SPIN);
         assert!(spin(None, Some("yield")).yields);
-        assert!(!spin(None, Some("spin")).yields);
+        assert!(!spin(None, Some(" spin ")).yields);
     }
 
     #[test]
@@ -419,8 +420,13 @@ mod tests {
             };
             assert!(!short.wait(|| false));
             assert!(start.elapsed() >= Duration::from_millis(3));
+            // Long enough that a busy machine's yields cannot use it up in six polls.
+            let long = Spin {
+                limit: Duration::from_secs(2),
+                yields,
+            };
             let calls = std::cell::Cell::new(0);
-            let ready = short.wait(|| {
+            let ready = long.wait(|| {
                 calls.set(calls.get() + 1);
                 calls.get() > 5
             });

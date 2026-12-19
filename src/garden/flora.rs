@@ -8,7 +8,7 @@ use std::{f32::consts::TAU, sync::Mutex};
 
 use super::{
     pool::Pool,
-    render::{self, Buffers, NEAR, View},
+    render::{self, Buffers, NEAR, Rows, View},
     scene::Ground,
     sky::Light,
     wind::Wind,
@@ -61,6 +61,32 @@ pub struct Flora {
     /// This frame's crown puffs, likewise, and their cost on each half-resolution row.
     puffs: Vec<Puff>,
     row_cost: Vec<f32>,
+    /// This frame's trunks on the screen: two pieces an ash at the most.
+    trunks: Vec<Trunk>,
+}
+
+/// A piece of an ash's trunk on the half-resolution screen, ready to draw, and the rows it
+/// spans.
+#[derive(Clone, Copy, Debug)]
+enum Trunk {
+    /// A tapering quad: corners (column, row, inverse depth), how many after clipping.
+    Fill {
+        poly: [(f32, f32, f32); render::MAX_CORNERS],
+        n: usize,
+        colour: [f32; 3],
+        rows: (usize, usize),
+    },
+    /// Thinner than a pixel: a column of them, its ends (column, row, depth) and its steps
+    /// `from..=to` of `steps`.
+    Stroke {
+        a: (f32, f32, f32),
+        b: (f32, f32, f32),
+        steps: i32,
+        from: i32,
+        to: i32,
+        colour: [f32; 3],
+        rows: (usize, usize),
+    },
 }
 
 /// A small integer hash, for per-plant detail worked out each frame instead of stored.
@@ -167,6 +193,7 @@ impl Flora {
             segments: Vec::with_capacity(most),
             puffs: Vec::with_capacity(most_puffs),
             row_cost: Vec::new(),
+            trunks: Vec::new(),
         }
     }
 
@@ -462,24 +489,25 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-/// One half-resolution pixel, if nearer than what is there (within `bias` for things that
-/// stand on the ground at the same depth).
-fn plot(buffers: &mut Buffers, x: i32, y: i32, depth: f32, colour: [f32; 3], bias: f32) {
-    let (w, h) = (buffers.fb.width as i32, buffers.fb.height as i32);
-    if x < 0 || y < 0 || x >= w || y >= h {
+/// One half-resolution pixel of `rows`, if nearer than what is there (within `bias` for
+/// things that stand on the ground at the same depth).
+fn plot(rows: &mut Rows, x: i32, y: i32, depth: f32, colour: [f32; 3], bias: f32) {
+    let w = rows.width as i32;
+    if x < 0 || x >= w || y < rows.first as i32 || y >= rows.last as i32 {
         return;
     }
-    let i = (y * w + x) as usize;
-    if depth <= buffers.depth[i] * bias + 0.05 {
-        buffers.depth[i] = depth.min(buffers.depth[i]);
-        buffers.fb.pixels[i] = dither_pixel(colour, bayer_threshold(x as usize, y as usize));
+    let i = rows.at(x as usize, y as usize);
+    if depth <= rows.depth[i] * bias + 0.05 {
+        rows.depth[i] = depth.min(rows.depth[i]);
+        rows.pixels[i] = dither_pixel(colour, bayer_threshold(x as usize, y as usize));
     }
 }
 
-/// A thin half-resolution stroke between camera-frame points, depth-tested.
-fn stroke(buffers: &mut Buffers, view: &View, a: [f32; 3], b: [f32; 3], colour: [f32; 3]) {
+/// A thin half-resolution stroke between camera-frame points, depth-tested, as a piece; the
+/// frame `h` rows high.
+fn stroke(view: &View, a: [f32; 3], b: [f32; 3], colour: [f32; 3], h: usize) -> Option<Trunk> {
     if a[2] < NEAR || b[2] < NEAR {
-        return;
+        return None;
     }
     let ((ax, ay), (bx, by)) = (view.screen(a), view.screen(b));
     let steps = (bx - ax)
@@ -488,66 +516,72 @@ fn stroke(buffers: &mut Buffers, view: &View, a: [f32; 3], b: [f32; 3], colour: 
         .ceil()
         .clamp(1.0, 4000.0) as i32;
     // Only the part between the top and bottom rows.
-    let rows = buffers.fb.height as f32;
+    let rows = h as f32;
     let (mut from, mut to) = (0, steps);
     if (by - ay).abs() > 0.5 {
         let (t0, t1) = ((0.0 - ay) / (by - ay), (rows - ay) / (by - ay));
         let (lo, hi) = (t0.min(t1).max(0.0), t0.max(t1).min(1.0));
         if lo > hi {
-            return;
+            return None;
         }
         from = (lo * steps as f32).floor() as i32;
         to = (hi * steps as f32).ceil() as i32;
     }
-    for k in from..=to {
-        let t = k as f32 / steps as f32;
-        let depth = a[2] + (b[2] - a[2]) * t;
-        plot(
-            buffers,
-            (ax + (bx - ax) * t) as i32,
-            (ay + (by - ay) * t) as i32,
-            depth,
-            colour,
-            1.02,
-        );
-    }
+    let (top, bottom) = (ay.min(by), ay.max(by));
+    Some(Trunk::Stroke {
+        a: (ax, ay, a[2]),
+        b: (bx, by, b[2]),
+        steps,
+        from,
+        to,
+        colour,
+        rows: (
+            top.max(0.0) as usize,
+            ((bottom + 1.0).max(0.0) as usize + 1).min(h),
+        ),
+    })
 }
 
-/// A camera-frame quad, four corners, filled at half resolution with depth.
-fn quad(buffers: &mut Buffers, view: &View, corners: [[f32; 3]; 4], colour: [f32; 3]) {
+/// A camera-frame quad, four corners, filled at half resolution with depth, as a piece; the
+/// frame `h` rows high.
+fn quad(view: &View, corners: [[f32; 3]; 4], colour: [f32; 3], h: usize) -> Option<Trunk> {
     if corners.iter().all(|c| c[2] < NEAR) {
-        return;
+        return None;
     }
     let (clipped, n) = render::clip_near(&corners);
     if n < 3 {
-        return;
+        return None;
     }
-    let mut screen = [(0.0f32, 0.0f32, 0.0f32); render::MAX_CORNERS];
+    let mut poly = [(0.0f32, 0.0f32, 0.0f32); render::MAX_CORNERS];
     for k in 0..n {
         let (sx, sy) = view.screen(clipped[k]);
-        screen[k] = (sx, sy, 1.0 / clipped[k][2]);
+        poly[k] = (sx, sy, 1.0 / clipped[k][2]);
     }
-    let (w, h) = (buffers.fb.width, buffers.fb.height);
-    render::fill(buffers, w, h, &screen[..n], colour);
+    let rows = render::poly_rows(&poly[..n], h);
+    (rows.0 < rows.1).then_some(Trunk::Fill {
+        poly,
+        n,
+        colour,
+        rows,
+    })
 }
 
-/// A tapering upright between two heights of an ash's trunk, facing the eye.
+/// A tapering upright between two heights of an ash's trunk, facing the eye, as a piece; the
+/// frame `h` rows high.
 fn trunk_piece(
-    buffers: &mut Buffers,
     view: &View,
     (foot, foot_radius): ([f32; 3], f32),
     (head, head_radius): ([f32; 3], f32),
     colour: [f32; 3],
-) {
+    h: usize,
+) -> Option<Trunk> {
     let (cf, ch) = (view.camera(foot), view.camera(head));
     let width = view.scale(cf) * foot_radius * 2.0;
     if width < 1.2 {
         // Thinner than a pixel: a single column of them.
-        stroke(buffers, view, cf, ch, colour);
-        return;
+        return stroke(view, cf, ch, colour, h);
     }
     quad(
-        buffers,
         view,
         [
             [cf[0] - foot_radius, cf[1], cf[2]],
@@ -556,7 +590,44 @@ fn trunk_piece(
             [ch[0] - head_radius, ch[1], ch[2]],
         ],
         colour,
-    );
+        h,
+    )
+}
+
+impl Trunk {
+    /// Draws the piece's part in `rows`.
+    fn draw(&self, rows: &mut Rows) {
+        match *self {
+            Trunk::Fill {
+                poly, n, colour, ..
+            } => render::fill(rows, &poly[..n], colour),
+            Trunk::Stroke {
+                a,
+                b,
+                steps,
+                from,
+                to,
+                colour,
+                ..
+            } => {
+                for k in from..=to {
+                    let t = k as f32 / steps as f32;
+                    let y = (a.1 + (b.1 - a.1) * t) as i32;
+                    if y < rows.first as i32 || y >= rows.last as i32 {
+                        continue;
+                    }
+                    let depth = a.2 + (b.2 - a.2) * t;
+                    plot(rows, (a.0 + (b.0 - a.0) * t) as i32, y, depth, colour, 1.02);
+                }
+            }
+        }
+    }
+
+    fn rows(&self) -> (usize, usize) {
+        match *self {
+            Trunk::Fill { rows, .. } | Trunk::Stroke { rows, .. } => rows,
+        }
+    }
 }
 
 /// Some rows of the half-resolution frame and their depths, from `first_row`.
@@ -711,9 +782,21 @@ impl Flora {
 
 /// The plants' half-resolution fills: ash trunks; the crowns are
 /// [`crowns`].
-pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flora: &Flora) {
+pub fn fills(
+    buffers: &mut Buffers,
+    view: &View,
+    light: &Light,
+    wind: &Wind,
+    flora: &mut Flora,
+    pool: &Pool,
+) {
     let pale = [0.21f32, 0.2, 0.21];
     let stocking = [0.11f32, 0.095, 0.085];
+    let h = buffers.fb.height;
+    let trunks = &mut flora.trunks;
+    trunks.clear();
+    // Once, the first time: two pieces an ash at the most.
+    trunks.reserve(2 * flora.ash.len());
     for tree in &flora.ash {
         let Some(distance) = in_view(view, [tree.x, tree.y, tree.z], tree.height * 0.3, ASH_RANGE)
         else {
@@ -723,21 +806,31 @@ pub fn fills(buffers: &mut Buffers, view: &View, light: &Light, wind: &Wind, flo
         let knee = [tree.x, tree.y + 8.0, tree.z];
         let top = trunk_top(tree, wind);
         let shade = |albedo: [f32; 3]| render::haze(lit(albedo, light, 0.6), light, distance);
-        trunk_piece(
-            buffers,
+        trunks.extend(trunk_piece(
             view,
             (foot, tree.radius * 1.15),
             (knee, tree.radius),
             shade(stocking),
-        );
-        trunk_piece(
-            buffers,
+            h,
+        ));
+        trunks.extend(trunk_piece(
             view,
             (knee, tree.radius),
             (top, tree.radius * 0.35),
             shade(pale),
-        );
+            h,
+        ));
     }
+    // The pieces in order, each share its own rows of them: the same pixels however shared.
+    let trunks = &flora.trunks;
+    render::rows_dealt(buffers, pool, &|rows| {
+        for trunk in trunks {
+            let (first, last) = trunk.rows();
+            if last > rows.first && first < rows.last {
+                trunk.draw(rows);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -924,6 +1017,49 @@ mod tests {
     }
 
     #[test]
+    fn the_trunks_are_the_same_on_any_number_of_threads() {
+        use super::super::sky;
+        let (ground, drift, _, mut flora) = place(6);
+        let light = sky::light(20.0, 300.0);
+        let wind = Wind::new(&super::super::weather::Reading::default(), 3.0);
+        let (mut drew, mut thin) = (0, 0);
+        for k in 0..4 {
+            let pose: super::super::camera::Pose =
+                drift.pose(f64::from(k) * 61.0, |x, z| ground.land(x, z));
+            let mut frame = |threads: usize| {
+                let mut buffers = Buffers::new();
+                buffers.fit(640, 360);
+                let view = View::new(&pose, buffers.fb.width, buffers.fb.height);
+                fills(
+                    &mut buffers,
+                    &view,
+                    &light,
+                    &wind,
+                    &mut flora,
+                    &Pool::new(threads),
+                );
+                let strokes = flora
+                    .trunks
+                    .iter()
+                    .filter(|t| matches!(t, Trunk::Stroke { .. }))
+                    .count();
+                (buffers.fb.pixels.clone(), buffers.depth.clone(), strokes)
+            };
+            let one = frame(1);
+            drew += one.0.iter().filter(|&&p| p != 0).count();
+            thin += one.2;
+            for threads in [2, 3, 4] {
+                assert!(frame(threads) == one, "{threads} threads drew other trunks");
+            }
+        }
+        // Positive controls: trunks were drawn, the far ones as strokes.
+        assert!(
+            drew > 5000 && thin > 10,
+            "the trunks drew {drew} pixels, {thin} strokes"
+        );
+    }
+
+    #[test]
     fn the_bush_is_ash_round_the_clearing() {
         for seed in 0..4 {
             let (ground, _, _, flora) = place(seed);
@@ -965,7 +1101,14 @@ mod tests {
             let mut buffers = Buffers::new();
             buffers.fit(640, 360);
             let before = buffers.fb.pixels.clone();
-            fills(&mut buffers, &view, &light, &wind, &flora);
+            fills(
+                &mut buffers,
+                &view,
+                &light,
+                &wind,
+                &mut flora,
+                &Pool::new(1),
+            );
             drew += buffers
                 .fb
                 .pixels
