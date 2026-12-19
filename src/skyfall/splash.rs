@@ -81,18 +81,24 @@ const BREAKER_MIST: usize = 1;
 /// A king wave's break, drawn to read from across the cove, a kilometre or more off: at most
 /// `MAX_KING_BREAKS` at once, each `KING_LIFE` seconds. Its drops (`KING_DROPS`, at least
 /// `KING_DROP_LEAST` m across: clumps of spray) rise up to `KING_RISE` m, as storm spray does
-/// at cliffs; a plume of `KING_PLUME` soft grey puffs climbs to its height over `KING_TOP`
-/// seconds; on a cliff a sheet of white water runs up the face for `KING_SHEET.0` s and falls
+/// at cliffs; its mass is a column of `KING_PLUME` large soft grey puffs, one above another,
+/// that surges up in a moment, hangs, then sinks and drifts off as mist; on a cliff a sheet of white water runs up the face for `KING_SHEET.0` s and falls
 /// back by `.1`, `KING_SHEET_HALF` m either side along the shore; and `KING_MIST` puffs of
 /// darker grey mist drift off downwind.
-const MAX_KING_BREAKS: usize = 8;
+const MAX_KING_BREAKS: usize = 6;
 const KING_LIFE: f32 = 11.0;
-const KING_DROPS: usize = 40;
+const KING_DROPS: usize = 12;
 const KING_DROP_LEAST: f32 = 0.9;
 const KING_RISE: f32 = 190.0;
-const KING_PLUME: usize = 3;
-const KING_TOP: f32 = 3.2;
-const KING_PLUME_ALPHA: f32 = 0.3;
+const KING_PLUME: usize = 5;
+const KING_PLUME_ALPHA: f32 = 0.42;
+/// The column's moment of impact: it surges up with this time constant (s: about 85% of its
+/// height in two of them), hangs until `KING_HANG`, then sinks, widens and drifts off over
+/// `KING_COLLAPSE` seconds; each of its puffs is `KING_COLUMN` of its height across.
+const KING_SURGE: f32 = 0.3;
+const KING_HANG: f32 = 1.5;
+const KING_COLLAPSE: f32 = 6.0;
+const KING_COLUMN: f32 = 0.3;
 const KING_SHEET: (f32, f32) = (1.4, 4.0);
 const KING_SHEET_HALF: f32 = 55.0;
 const KING_SHEET_ALPHA: f32 = 0.18;
@@ -101,7 +107,7 @@ const KING_TONGUES: usize = 3;
 const KING_MIST: usize = 1;
 const KING_MIST_ALPHA: f32 = 0.14;
 /// The most a puff of the break spans on screen (half-resolution px at scale 1).
-const KING_PUFF_MOST: f32 = 36.0;
+const KING_PUFF_MOST: f32 = 90.0;
 const MIST_SIZE: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -497,16 +503,8 @@ impl Splashes {
     ) {
         let t = k.age;
         let along = [k.seaward[1], -k.seaward[0]];
-        let ease = |u: f32| {
-            let u = u.clamp(0.0, 1.0);
-            u * u * (3.0 - 2.0 * u)
-        };
         // In over a fraction of a second, out over its last four.
         let fade = (t / 0.4).min(1.0) * ((KING_LIFE - t) / 4.0).clamp(0.0, 1.0);
-        let grow = {
-            let u = (t / KING_TOP).min(1.0);
-            1.0 - (1.0 - u) * (1.0 - u)
-        };
         // A soft grey disc of world radius `r` at `centre`, its size on screen held.
         let disc = |out: &mut Vec<Draw>, centre: Point, r: f32, colour: [f32; 3], alpha: f32| {
             let (Some(c), Some(top)) = (place(centre), place(centre.offset([0.0, r, 0.0]))) else {
@@ -527,27 +525,31 @@ impl Splashes {
                 );
             }
         };
-        // The plume: puffs up its height, a little out to sea, swaying along the shore; it
-        // climbs to its top, then settles a quarter of the way back as it thins.
-        let settle = 1.0 - 0.25 * ((t - KING_TOP).max(0.0) / (KING_LIFE - KING_TOP));
-        let top = k.rise * grow * settle;
+        // The column: a few large soft puffs, one above another up the face, surging up in a
+        // moment, hanging, then sinking, widening and drifting downwind as they thin to mist.
+        let Column {
+            surge,
+            sink,
+            top,
+            drift,
+        } = column(k.rise, t);
         let plume = colours.king.map(|c| c * 0.85);
         for j in 0..KING_PLUME {
             let f = (j as f32 + 0.5) / KING_PLUME as f32;
-            let sway = 15.0 * (j as f32 * 2.3 + (k.at.x * 0.01) as f32).sin();
-            let out_to_sea = 10.0 + 20.0 * f;
+            let sway = 12.0 * (j as f32 * 2.3 + (k.at.x * 0.01) as f32).sin();
+            let out_to_sea = 8.0 + 14.0 * f;
             let centre = k.at.offset([
-                k.seaward[0] * out_to_sea + along[0] * sway,
+                k.seaward[0] * out_to_sea + along[0] * sway + k.wind[0] * drift,
                 top * f,
-                k.seaward[1] * out_to_sea + along[1] * sway,
+                k.seaward[1] * out_to_sea + along[1] * sway + k.wind[2] * drift,
             ]);
-            let r = (8.0 + 0.12 * k.rise * (1.0 - 0.3 * f)) * (0.5 + 0.5 * grow);
+            let r = KING_COLUMN * k.rise * (0.55 + 0.45 * surge) * (1.0 + 0.6 * sink);
             disc(
                 out,
                 centre,
                 r,
                 plume,
-                KING_PLUME_ALPHA * fade * (1.0 - 0.35 * f),
+                KING_PLUME_ALPHA * fade * (1.0 - 0.6 * sink) * (1.0 - 0.25 * f),
             );
         }
         // White water up a cliff's face, and back down.
@@ -1215,9 +1217,64 @@ impl Splashes {
     }
 }
 
+/// Where a king break's column stands `t` s after it breaks, for a spray of `rise` m: how far
+/// it has surged (0 to 1), how far it has sunk (0 to 1), its top (m) and how far its puffs
+/// have drifted downwind (m per m/s of wind).
+struct Column {
+    surge: f32,
+    sink: f32,
+    top: f32,
+    drift: f32,
+}
+
+/// Smoothstep: 0 to 1 over `u` in 0 to 1, flat at both ends.
+fn ease(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn column(rise: f32, t: f32) -> Column {
+    let surge = 1.0 - (-t / KING_SURGE).exp();
+    let sink = ease((t - KING_HANG) / KING_COLLAPSE);
+    Column {
+        surge,
+        sink,
+        top: rise * surge * (1.0 - 0.35 * sink),
+        drift: (t - KING_HANG).max(0.0) * sink,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_king_breaks_column_surges_up_in_a_moment_then_falls_slowly_and_drifts() {
+        let at = |t: f32| column(KING_RISE, t);
+        // The impact: past half its height in a quarter second, nine tenths by one.
+        assert!(at(0.25).top > 0.5 * KING_RISE, "{}", at(0.25).top);
+        assert!(at(1.0).top > 0.9 * KING_RISE, "{}", at(1.0).top);
+        // It hangs a moment, still and undrifted...
+        assert!(at(1.5).top > 0.95 * KING_RISE && at(1.5).drift == 0.0);
+        // ...then falls slowly, over seconds, never as fast as it rose, and drifts off.
+        let mut last = at(1.5).top;
+        for i in 1..=60 {
+            let now = at(1.5 + i as f32 * 0.1).top;
+            assert!(
+                last - now < 0.1 * KING_RISE * 0.1 / 0.5,
+                "t {}: {last} to {now}",
+                1.5 + i as f32 * 0.1
+            );
+            last = now;
+        }
+        assert!(at(4.0).top > 0.75 * KING_RISE, "{}", at(4.0).top);
+        assert!(
+            at(7.5).top < 0.7 * KING_RISE && at(7.5).drift > 4.0,
+            "{} {}",
+            at(7.5).top,
+            at(7.5).drift
+        );
+    }
 
     #[test]
     fn a_king_waves_break_reads_from_across_the_cove_in_grey_and_then_is_gone() {
