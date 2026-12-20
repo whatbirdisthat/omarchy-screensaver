@@ -174,6 +174,12 @@ pub struct Scene {
     /// The meteor shower, and this frame's list of what it draws.
     shower: Shower,
     draws: Vec<Draw>,
+    /// Tests: only the draws this keeps are drawn, to see what each kind does to a frame.
+    #[cfg(test)]
+    draw_filter: Option<fn(&Draw) -> bool>,
+    /// Tests: this frame's whole list, before `draw_filter`.
+    #[cfg(test)]
+    drawn_all: Vec<Draw>,
     /// `SKYFALL_ROLL=0` draws the frame unturned, for measuring what the roll costs.
     roll_on: bool,
     /// Milliseconds spent stepping the shower since the last frame, when profiling.
@@ -507,6 +513,10 @@ impl Scene {
             facing,
             shower,
             draws: Vec::with_capacity(MAX_DRAW),
+            #[cfg(test)]
+            draw_filter: None,
+            #[cfg(test)]
+            drawn_all: Vec::new(),
             roll_on: std::env::var_os("SKYFALL_ROLL").is_none_or(|v| v != "0"),
             shower_ms: 0.0,
             virga_on: std::env::var_os("SKYFALL_VIRGA").is_none_or(|v| v != "0"),
@@ -928,6 +938,13 @@ impl Scene {
                 &place,
                 &mut self.draws,
             );
+        }
+        #[cfg(test)]
+        {
+            self.drawn_all.clone_from(&self.draws);
+            if let Some(keep) = self.draw_filter {
+                self.draws.retain(keep);
+            }
         }
         sample[Stage::ObjectsStep as usize] = ms(listing) + std::mem::take(&mut self.shower_ms);
         let (caps_ms, kings_standing) = (
@@ -5031,6 +5048,267 @@ mod tests {
             }
         }
         eprintln!("REELREST{line}");
+    }
+
+    /// Pixels the frame's lines and streaks leave darker (by 2 levels or more in a channel)
+    /// than the frame without them: drawn onto the bare frame, seen everywhere.
+    fn darkened_by_lines(scene: &mut Scene, base: &mut [u8], with: &mut [u8], w: usize) -> usize {
+        let h = base.len() / (w * 4);
+        scene.draw_filter = Some(|_| false);
+        scene.render(base, w as i32, h as i32, 1).unwrap();
+        let lines: Vec<Draw> = scene
+            .drawn_all
+            .iter()
+            .copied()
+            .filter(|d| matches!(d, Draw::Line(..) | Draw::Streak(..)))
+            .collect();
+        with.copy_from_slice(base);
+        meteors::draw(
+            &lines,
+            &mut Band {
+                pixels: with,
+                width: w,
+                first_row: 0,
+                rows: h,
+            },
+            &|_, _, _| true,
+            scene.mood.object_cap,
+        );
+        base.chunks_exact(4)
+            .zip(with.chunks_exact(4))
+            .filter(|(b, o)| (0..3).any(|i| b[i].saturating_sub(o[i]) >= 2))
+            .count()
+    }
+
+    #[test]
+    fn an_ocean_strikes_rings_glints_and_wake_never_draw_darker_than_the_water() {
+        // The reel's ocean strikes land at 40, 110 and 118 s (its meteors start after the
+        // 20 s sky opening). Before the glint, wake and ring crests were drawn lighten-only,
+        // their faint parts drew dark over the water. What lines still darken here are the
+        // surf's whitecaps and shore foam: the bounds sit between the two, as measured.
+        let (w, h) = (960usize, 540usize);
+        let (mut base, mut with) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        let mut scene = Scene::with_mood(1, &mood::GLOAMING);
+        scene.showcase();
+        // The first strike's approach: the glint's 16 dashes (the only streaks level and at
+        // one depth) are drawn lighten-only from 37 s.
+        while scene.time < 38.0 {
+            scene.step(1.0 / 30.0);
+        }
+        darkened_by_lines(&mut scene, &mut base, &mut with, w);
+        let dashes = scene
+            .drawn_all
+            .iter()
+            .filter(|d| matches!(d, Draw::Streak(a, b) if a.y == b.y && a.depth == b.depth))
+            .count();
+        assert_eq!(dashes, 16, "the glint's dashes as streaks");
+        // Its last 0.4 s, the pressure wake under it: the lines' darkening summed over the
+        // frames. Measured 3494 lighten-only, 6690 when the wake was a plain line.
+        while scene.time < 39.59 {
+            scene.step(1.0 / 30.0);
+        }
+        let mut wake = 0;
+        while scene.time < 39.98 {
+            wake += darkened_by_lines(&mut scene, &mut base, &mut with, w);
+            scene.step(1.0 / 30.0);
+        }
+        eprintln!("WAKEDARK {wake}");
+        assert!(wake < 5000, "{wake} pixels darker under the wake");
+        // The double strike's rings spread wide: measured 173-476 a frame lighten-only,
+        // 8812-13158 when the crests were plain lines.
+        let mut most = 0;
+        for t in [96.0, 100.0, 104.0, 108.0, 112.0] {
+            while scene.time < t {
+                scene.step(1.0 / 30.0);
+            }
+            let darker = darkened_by_lines(&mut scene, &mut base, &mut with, w);
+            eprintln!("RINGDARK t {t}: {darker}");
+            most = most.max(darker);
+        }
+        assert!(most < 2000, "{most} pixels darker than the water");
+    }
+
+    #[test]
+    #[ignore = "probe"]
+    fn approach_probe() {
+        let (w, h) = (960usize, 540usize);
+        let (mut base, mut with) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        let mood = std::env::var("PROBE_MOOD").unwrap_or_else(|_| "gloaming".into());
+        let place = std::env::var("PROBE_PLACE").unwrap_or_else(|_| "0,450".into());
+        let (az, dist) = place.split_once(',').unwrap();
+        let (az, dist): (f32, f32) = (az.parse().unwrap(), dist.parse().unwrap());
+        let mut scene = Scene::with_mood(1, mood::by_name(&mood).unwrap());
+        // PROBE_REEL=t: the reel's strike at t s (40, 110 or 118) instead of an injected one
+        // (12 s).
+        let reel: Option<f64> = std::env::var("PROBE_REEL").ok().map(|t| t.parse().unwrap());
+        let strike = reel.unwrap_or(12.0);
+        let reel = reel.is_some();
+        if reel {
+            scene.showcase();
+        } else {
+            scene.inject(Kind::Ocean, Some((az.to_radians(), dist)), strike);
+        }
+        let mut line = String::new();
+        while scene.time < strike + 0.5 {
+            scene.step(1.0 / 30.0);
+            if scene.time >= strike - 11.0 {
+                let darker = darkened_by_lines(&mut scene, &mut base, &mut with, w);
+                // The glint's dashes: the only streaks level and at one depth.
+                let dashes = scene
+                    .drawn_all
+                    .iter()
+                    .filter(|d| matches!(d, Draw::Streak(a, b) if a.y == b.y && a.depth == b.depth))
+                    .count();
+                let squares = scene
+                    .drawn_all
+                    .iter()
+                    .filter(|d| matches!(d, Draw::Square { .. }))
+                    .count();
+                let events = scene.shower.events().count();
+                line += &format!(
+                    " {:.2}:{darker}/{dashes}/sq{squares}/ev{events}",
+                    scene.time
+                );
+            }
+        }
+        eprintln!("APPROACH {mood} {place} strike {strike}:{line}");
+    }
+
+    /// What each kind of draw darkens over the reel's ocean strikes (40, 110 and 118 s), in each
+    /// mood: the frame is rendered bare, then each kind of the frame's own list is drawn onto a
+    /// copy of it (seen everywhere: the scenery's hiding is left out), and the pixels left
+    /// darker (by 2 levels or more in a channel) are counted, with their mean and worst.
+    /// `PROBE_EVERY` is the step between frames looked at (s, default 1).
+    #[test]
+    #[ignore = "probe"]
+    fn darkening_probe() {
+        fn none(_: &Draw) -> bool {
+            false
+        }
+        type Picker = (&'static str, fn(&Draw) -> bool);
+        let kinds: [Picker; 6] = [
+            ("line", |d| matches!(d, Draw::Line(..))),
+            ("streak", |d| matches!(d, Draw::Streak(..))),
+            ("square", |d| matches!(d, Draw::Square { .. })),
+            ("tri", |d| matches!(d, Draw::Tri { .. })),
+            ("puff", |d| matches!(d, Draw::Puff { .. })),
+            ("glow", |d| matches!(d, Draw::Glow { .. })),
+        ];
+        let plain = std::env::var_os("PROBE_PLAIN").is_some();
+        let end = if plain { 300.0 } else { 125.0 };
+        let every: f64 = std::env::var("PROBE_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0);
+        let (w, h) = (1920usize, 1080usize);
+        let mut base = vec![0u8; w * h * 4];
+        let mut with = base.clone();
+        let mut list = Vec::new();
+        for (name, mood) in [
+            ("night", &NIGHT),
+            ("dawn", &mood::DAWN),
+            ("gloaming", &mood::GLOAMING),
+        ] {
+            let mut scene = Scene::with_mood(1, mood);
+            if !plain {
+                scene.showcase();
+            }
+            scene.draw_filter = Some(none);
+            // Per kind: pixels darkened, their levels summed, the worst; and per window.
+            let mut totals = [(0usize, 0u64, 0u8); 6];
+            let mut by_window = [[0usize; 6]; 4];
+            let mut t = 8.0;
+            while t <= end {
+                while scene.time < t {
+                    scene.step(1.0 / 30.0);
+                }
+                scene.render(&mut base, w as i32, h as i32, 1).unwrap();
+                list.clone_from(&scene.drawn_all);
+                for (k, (_, keep)) in kinds.iter().enumerate() {
+                    let mine: Vec<Draw> = list.iter().copied().filter(keep).collect();
+                    with.copy_from_slice(&base);
+                    meteors::draw(
+                        &mine,
+                        &mut Band {
+                            pixels: &mut with,
+                            width: w,
+                            first_row: 0,
+                            rows: h,
+                        },
+                        &|_, _, _| true,
+                        mood.object_cap,
+                    );
+                    let mut n = 0;
+                    for (b, o) in base.chunks_exact(4).zip(with.chunks_exact(4)) {
+                        let d = (0..3).map(|i| b[i].saturating_sub(o[i])).max().unwrap();
+                        if d >= 2 {
+                            n += 1;
+                            totals[k].1 += u64::from(d);
+                            totals[k].2 = totals[k].2.max(d);
+                        }
+                    }
+                    totals[k].0 += n;
+                    if k == 0 && n > 0 && std::env::var_os("PROBE_VERBOSE").is_some() {
+                        eprintln!("LINEDARK {name} t {t}: {n}");
+                    }
+                    let window = match t {
+                        t if t < 40.0 => 0,
+                        t if t < 80.0 => 1,
+                        t if t < 110.0 => 2,
+                        _ => 3,
+                    };
+                    by_window[window][k] += n;
+                }
+                t += every;
+            }
+            let report: Vec<String> = kinds
+                .iter()
+                .zip(totals)
+                .map(|((kind, _), (n, sum, worst))| {
+                    format!(
+                        "{kind}={n}px mean {:.1} worst {worst}",
+                        sum as f64 / n.max(1) as f64
+                    )
+                })
+                .collect();
+            eprintln!(
+                "DARKEN {name}: {} | by window <40 / 40-80 / 80-110 / 110+ (line,streak,square,tri,puff,glow): {by_window:?}",
+                report.join(" ")
+            );
+        }
+    }
+
+    /// Writes the reel's frames at `PROBE_TIMES` (s, comma separated) in each of
+    /// `PROBE_MOODS` (night, dawn, gloaming) to `PROBE_SHEET_DIR/<mood>-<t>.ppm`, at 1920x1080.
+    #[test]
+    #[ignore = "probe"]
+    fn reel_sheet_probe() {
+        let dir = std::env::var("PROBE_SHEET_DIR").expect("PROBE_SHEET_DIR");
+        let times: Vec<f64> = std::env::var("PROBE_TIMES")
+            .expect("PROBE_TIMES")
+            .split(',')
+            .map(|t| t.parse().expect("a time"))
+            .collect();
+        let moods = std::env::var("PROBE_MOODS").unwrap_or_else(|_| "gloaming".into());
+        let (w, h) = (1920usize, 1080usize);
+        let mut canvas = vec![0u8; w * h * 4];
+        for name in moods.split(',') {
+            let mut scene = Scene::with_mood(1, mood::by_name(name).unwrap());
+            scene.showcase();
+            for &t in &times {
+                while scene.time < t {
+                    scene.step(1.0 / 30.0);
+                }
+                // Two renders bring the clouds' interlace up to this time.
+                scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+                scene.render(&mut canvas, w as i32, h as i32, 1).unwrap();
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for px in canvas.chunks_exact(4) {
+                    out.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+                std::fs::write(format!("{dir}/{name}-{t}.ppm"), out).unwrap();
+            }
+        }
     }
 
     #[test]

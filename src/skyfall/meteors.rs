@@ -1768,9 +1768,10 @@ impl Shower {
                         // A young ring is small and low: it is lit up to twice as bright.
                         let young = 1.0 + (1.0 - age / 6.0).max(0.0);
                         let lit = |h: f32| (h / RING_GLOW_HEIGHT * young).clamp(0.0, young);
+                        // Lighten only: a crest's low ends fade into the water, never darker.
                         push(
                             out,
-                            Draw::Line(
+                            Draw::Streak(
                                 End {
                                     x: a.0,
                                     y: a.1,
@@ -2288,9 +2289,10 @@ fn approach(
             let half = (2.0 + 9.0 * f) * scale;
             let level = 0.4 * low * bright * twinkle * (1.0 - 0.6 * f);
             let colour = head.map(|c| c * level);
+            // Lighten only: a dim dash fades into the water, never darker than it.
             push(
                 out,
-                Draw::Line(
+                Draw::Streak(
                     End {
                         x: x - half,
                         y,
@@ -2318,9 +2320,10 @@ fn approach(
             let reach = 90.0 * skim;
             let end = nadir.offset([back[0] * reach, 0.0, back[1] * reach]);
             if let (Some(a), Some(b)) = (place(nadir), place(end)) {
+                // Lighten only: the wake's tail fades into the water, never darker.
                 push(
                     out,
-                    Draw::Line(
+                    Draw::Streak(
                         End {
                             x: a.0,
                             y: a.1,
@@ -2859,7 +2862,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rings_crests_are_drawn_as_lit_lines_on_the_sea() {
+    fn a_rings_crests_are_drawn_as_lit_streaks_on_the_sea() {
         let mut shower = Shower::new(1);
         shower.rings[0] = Some(Ring {
             x: 0.0,
@@ -2875,7 +2878,7 @@ mod tests {
         let mut out = Vec::with_capacity(MAX_DRAW);
         let count = |out: &Vec<Draw>| {
             out.iter()
-                .filter(|d| matches!(d, Draw::Line(a, _) if a.colour.iter().sum::<f32>() > 1.0))
+                .filter(|d| matches!(d, Draw::Streak(a, _) if a.colour.iter().sum::<f32>() > 1.0))
                 .count()
         };
         for (time, at_least) in [(2.0, 1), (8.0, 1), (20.0, 2)] {
@@ -2888,10 +2891,10 @@ mod tests {
                 &mut out,
             );
             let lit = count(&out);
-            eprintln!("RINGDRAW t={time}: {} items, {lit} lit lines", out.len());
+            eprintln!("RINGDRAW t={time}: {} items, {lit} lit streaks", out.len());
             assert!(
                 lit >= at_least * RING_SEGMENTS / 2,
-                "t={time}: {lit} lit lines"
+                "t={time}: {lit} lit streaks"
             );
         }
     }
