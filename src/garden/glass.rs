@@ -1483,10 +1483,9 @@ impl Frame<'_> {
         if sh.wet > 0.0 {
             // Measured straight across the tube and straight on past its end, in radii, so
             // the drops carry on over a round end, a dome's top, as over the tube.
-            let end = along.clamp(0.0, 1.0);
             let length = seg.ab[0].hypot(seg.ab[1]);
-            let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * end).max(0.005);
-            let pixels = (seg.r[0] + (seg.r[1] - seg.r[0]) * end).max(0.5);
+            let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along).max(0.005);
+            let pixels = (seg.r[0] + (seg.r[1] - seg.r[0]) * along).max(0.5);
             // A piece shorter than it is wide, a dome or a bulb, has no way along to speak
             // of: there the drops are measured up the screen, sliding down it.
             let (along_x, along_y) = if length >= pixels {
@@ -1494,13 +1493,11 @@ impl Frame<'_> {
             } else {
                 (0.0, -1.0)
             };
+            // Out from the axis: across it, and on past the end where a round end has the
+            // pixel; on the tube itself that second part is nothing.
             let across = (qx * along_y - qy * along_x) / pixels;
-            let beyond = if length >= pixels {
-                (along - end) * length / pixels
-            } else {
-                (qx * along_x + qy * along_y) / pixels
-            };
-            let way = (seg.s[0] + (seg.s[1] - seg.s[0]) * end) / radius + beyond;
+            let beyond = (qx * along_x + qy * along_y) / pixels;
+            let way = s / radius + beyond;
             // On a wide tube the drops keep to about a near stem's size on the screen.
             let fine = (pixels / 12.0).max(1.0);
             let drop = materials::droplets(way * fine, across * fine, seg.phase, sh.drip, sh.wet);
@@ -1922,8 +1919,12 @@ mod tests {
             "{} of {ball}",
             changed.len()
         );
-        // Over its top half, and in no column from top to bottom.
+        // Over its top half and across it, and in no column from top to bottom.
         assert!(changed.iter().filter(|p| p.1 < 14).count() >= 5);
+        let mut columns: Vec<usize> = changed.iter().map(|p| p.0).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        assert!(columns.len() >= 6, "in {} columns", columns.len());
         let tallest = (0..80)
             .map(|x| changed.iter().filter(|p| p.0 == x).count())
             .max()
