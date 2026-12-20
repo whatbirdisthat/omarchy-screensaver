@@ -1480,24 +1480,30 @@ impl Frame<'_> {
         let mut body = (0.15 + 0.35 * t) * sh.emit * m.body;
         // Rain beads on wet glass and catches its own glow and the sky's light.
         let (mut bead, mut rim_dark, mut spec) = (0.0, 0.0, 0.0);
-        // Not on a segment's round ends, where across runs round the end rather than over it.
-        if sh.wet > 0.0 && along > 0.0 && along < 1.0 {
-            let side = if qx * seg.ab[1] - qy * seg.ab[0] >= 0.0 {
-                1.0
+        if sh.wet > 0.0 {
+            // Measured straight across the tube and straight on past its end, in radii, so
+            // the drops carry on over a round end, a dome's top, as over the tube.
+            let end = along.clamp(0.0, 1.0);
+            let length = seg.ab[0].hypot(seg.ab[1]);
+            let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * end).max(0.005);
+            let pixels = (seg.r[0] + (seg.r[1] - seg.r[0]) * end).max(0.5);
+            // A piece shorter than it is wide, a dome or a bulb, has no way along to speak
+            // of: there the drops are measured up the screen, sliding down it.
+            let (along_x, along_y) = if length >= pixels {
+                (seg.ab[0] / length, seg.ab[1] / length)
             } else {
-                -1.0
+                (0.0, -1.0)
             };
-            let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along).max(0.005);
-            let pixels = seg.r[0] + (seg.r[1] - seg.r[0]) * along;
+            let across = (qx * along_y - qy * along_x) / pixels;
+            let beyond = if length >= pixels {
+                (along - end) * length / pixels
+            } else {
+                (qx * along_x + qy * along_y) / pixels
+            };
+            let way = (seg.s[0] + (seg.s[1] - seg.s[0]) * end) / radius + beyond;
             // On a wide tube the drops keep to about a near stem's size on the screen.
             let fine = (pixels / 12.0).max(1.0);
-            let drop = materials::droplets(
-                s / radius * fine,
-                side * u * fine,
-                seg.phase,
-                sh.drip,
-                sh.wet,
-            );
+            let drop = materials::droplets(way * fine, across * fine, seg.phase, sh.drip, sh.wet);
             bead = drop.core + TRAIL_LIGHT * drop.trail;
             // The dark rims and the glints' points only where a drop spans pixels enough to
             // show them: on a near tube. On a thin one a drop is a pixel or two, and all glint.
@@ -1889,6 +1895,38 @@ mod tests {
             "{kept} of {} in place",
             later.len()
         );
+    }
+
+    #[test]
+    fn a_dome_beads_all_over_not_in_bands() {
+        // A ball, a piece shorter than it is wide, like a mushroom's dome: the drops on it
+        // are drops, a few pixels each and scattered, and they reach over its top.
+        let seg = || Seg {
+            a: [40.0, 20.0],
+            ab: [1.0, 0.0],
+            inv: 1.0,
+            ..lone_segment(Material::Glass, 16.0)
+        };
+        let behind = 0xff08_0a10;
+        let dry = draw_alone(seg(), behind);
+        let wet = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 5.0));
+        let changed: Vec<(usize, usize)> = (0..dry.len())
+            .filter(|&i| (luma(unpack(wet[i])) - luma(unpack(dry[i]))).abs() > 0.02)
+            .map(|i| (i % 80, i / 80))
+            .collect();
+        let ball = (0..dry.len()).filter(|&i| dry[i] != behind).count();
+        assert!(
+            changed.len() * 30 > ball && changed.len() * 2 < ball,
+            "{} of {ball}",
+            changed.len()
+        );
+        // Over its top half, and in no column from top to bottom.
+        assert!(changed.iter().filter(|p| p.1 < 14).count() >= 5);
+        let tallest = (0..80)
+            .map(|x| changed.iter().filter(|p| p.0 == x).count())
+            .max()
+            .unwrap();
+        assert!(tallest < 20, "a band {tallest} tall");
     }
 
     #[test]
