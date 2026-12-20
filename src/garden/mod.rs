@@ -5,6 +5,7 @@
 
 pub mod bloom;
 pub mod camera;
+pub mod circuit;
 pub mod clock;
 pub mod clouds;
 pub mod config;
@@ -78,6 +79,8 @@ pub struct Garden {
     mycelium: mycelium::Mycelium,
     /// The mycelium's cracks in view this frame.
     cracks: cracks::Cracks,
+    /// The ground as a circuit board, when `GARDEN_GROUND` chose one, and its pieces in view.
+    board: Option<(circuit::Board, circuit::Glow)>,
     lights: lights::Lights,
     creatures: creatures::Creatures,
     /// How wet the rain has left the glass, 0..=1: none until the first step.
@@ -235,6 +238,18 @@ impl Garden {
         let flora = Flora::new(seed, &ground);
         let glass = glass::Glass::new(seed, &ground, &drift, &wall, &flora.ash);
         let mycelium = mycelium::Mycelium::new(seed, &ground);
+        let board = circuit::Board::new(
+            circuit::Floor::from_env(),
+            seed,
+            &ground,
+            &wall,
+            &glass.plants,
+            &mycelium,
+        )
+        .map(|board| {
+            let glow = circuit::Glow::new(&board);
+            (board, glow)
+        });
         let fog = fog::Fog::new(seed, &ground, glass.plant_spots());
         let heavens =
             heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
@@ -269,6 +284,7 @@ impl Garden {
             flora,
             glass,
             cracks: cracks::Cracks::new(&mycelium),
+            board,
             mycelium,
             lights: lights::Lights::new(seed),
             // `GARDEN_SHOWCASE=1`: every event within the first minute, for live showings.
@@ -477,6 +493,27 @@ impl Garden {
     }
 
     /// Sets the rain to `mm_h` millimetres an hour, now and from here on: for tests.
+    /// The ground's look from now, as `GARDEN_GROUND` would choose it at the start.
+    pub fn set_ground(&mut self, floor: circuit::Floor) {
+        self.board = circuit::Board::new(
+            floor,
+            self.seed,
+            &self.ground,
+            &self.wall,
+            &self.glass.plants,
+            &self.mycelium,
+        )
+        .map(|board| {
+            let glow = circuit::Glow::new(&board);
+            (board, glow)
+        });
+    }
+
+    /// How many pieces of the circuit board are in view, none for the cracks: for tests.
+    pub fn board_in_view(&self) -> usize {
+        self.board.as_ref().map_or(0, |(_, glow)| glow.in_view())
+    }
+
     pub fn force_rain(&mut self, mm_h: f32) {
         self.weather.current.rain_mm_h = mm_h;
         self.weather.target.rain_mm_h = mm_h;
@@ -579,9 +616,13 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::TerrainVertices, &mut sample);
-        // The cracks in the earth in view, drawn once the frame is doubled.
-        self.cracks
-            .prepare(&view, &light, &self.mycelium, self.time);
+        // The cracks in the earth in view, or the board, drawn once the frame is doubled.
+        if let Some((board, glow)) = &mut self.board {
+            glow.prepare(&view, &light, board, self.time);
+        } else {
+            self.cracks
+                .prepare(&view, &light, &self.mycelium, self.time);
+        }
         mark(Stage::ComposeThreads, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(
@@ -721,12 +762,21 @@ impl Garden {
         mark(Stage::Sun, &mut sample);
         // The cracks in the earth, crisp over the doubled frame, under the stones' outlines
         // and the limbs.
-        self.cracks.draw(
-            canvas,
-            (width, height),
-            (&self.buffers, &self.fog),
-            &self.pool,
-        );
+        if let Some((_, glow)) = &self.board {
+            glow.draw(
+                canvas,
+                (width, height),
+                (&self.buffers, &self.fog),
+                &self.pool,
+            );
+        } else {
+            self.cracks.draw(
+                canvas,
+                (width, height),
+                (&self.buffers, &self.fog),
+                &self.pool,
+            );
+        }
         let started = Instant::now();
         self.creatures.draw(
             canvas,

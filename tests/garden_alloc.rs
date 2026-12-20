@@ -1,13 +1,17 @@
 //! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
-//! ash, glass plants, floating lights, the cracks, the fog, bloom and light shafts, lines and
-//! the clock, by day, at dusk and by night. Its own test binary, so no other test's allocations land in the count.
+//! ash, glass plants, floating lights, the cracks or a circuit board, the fog, bloom and light
+//! shafts, lines and the clock, by day, at dusk and by night. Its own test binary, so no other
+//! test's allocations land in the count.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use omarchy_launch_screensaver::{garden::Garden, options::Options};
+use omarchy_launch_screensaver::{
+    garden::{Garden, circuit::Floor},
+    options::Options,
+};
 
 struct CountingAllocator;
 
@@ -142,6 +146,27 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "among the glass at dusk"
     );
+    // Each circuit board in turn, by night: its pieces kept between frames, from a list made
+    // once at its full size.
+    garden.pin_time(1_797_523_200.0);
+    for floor in &Floor::ALL[1..] {
+        garden.set_ground(*floor);
+        allocations(&mut garden, &mut canvas, size, 1);
+        assert_eq!(
+            allocations(&mut garden, &mut canvas, size, 60),
+            0,
+            "by night, the {} board",
+            floor.name()
+        );
+        // Positive control: those frames drew the board.
+        let seen = garden.board_in_view();
+        assert!(
+            seen >= 10,
+            "only {seen} pieces of the {} board",
+            floor.name()
+        );
+    }
+    garden.set_ground(Floor::Cracks);
     // On four threads: the pool was made with them, so a frame spawns nothing.
     garden.set_threads(4);
     garden.pin_time(1_797_559_200.0);
