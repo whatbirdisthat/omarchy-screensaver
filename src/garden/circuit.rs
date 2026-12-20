@@ -1394,6 +1394,34 @@ mod tests {
     }
 
     #[test]
+    fn a_route_is_a_run_at_45_degrees_and_a_straight_one() {
+        let s = scene(5);
+        let frame = Frame::of(&s.ground);
+        let mut rng = Rng::new(9);
+        for _ in 0..300 {
+            let p = [rng.range(-20.0, 20.0), rng.range(-20.0, 20.0)];
+            let q = [rng.range(-20.0, 20.0), rng.range(-20.0, 20.0)];
+            for diagonal_first in [false, true] {
+                let path = frame.route(p, q, diagonal_first);
+                assert!(path.len() <= 3);
+                assert_eq!((path[0], path[path.len() - 1]), (p, q));
+                for (k, w) in path.windows(2).enumerate() {
+                    let uv = frame.uv([w[1][0] - w[0][0], w[1][1] - w[0][1]]);
+                    // Where a corner fell within 5 cm of an end it is dropped, and the run
+                    // strays that much at most.
+                    let off = if path.len() == 3 { 1e-3 } else { 0.051 };
+                    let diagonal = (uv[0].abs() - uv[1].abs()).abs() / 2f32.sqrt() < off;
+                    let straight = uv[0].abs().min(uv[1].abs()) < off;
+                    assert!(diagonal || straight, "{uv:?}");
+                    if path.len() == 3 {
+                        assert_eq!(diagonal && !straight, (k == 0) == diagonal_first);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn traces_run_straight_and_at_45_degrees_and_grown_roots_wander() {
         let s = scene(5);
         let frame = Frame::of(&s.ground);

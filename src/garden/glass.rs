@@ -1901,8 +1901,13 @@ mod tests {
         let behind = 0xff08_0a10;
         let dry = draw_alone(seg(), behind);
         let wet = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 5.0));
+        // A glint is pale light on the tube's colour: whiter, where the lens only brightens.
+        let pale = |c: [f32; 3]| c[0].min(c[1]).min(c[2]) / c[0].max(c[1]).max(c[2]).max(1.0);
         let glints = (0..dry.len())
-            .filter(|&i| luma(unpack(wet[i])) > luma(unpack(dry[i])) + 0.05)
+            .filter(|&i| {
+                let (d, w) = (unpack(dry[i]), unpack(wet[i]));
+                luma(w) > luma(d) + 0.05 && pale(w) > pale(d) + 0.1
+            })
             .count();
         let darker = (0..dry.len())
             .filter(|&i| luma(unpack(wet[i])) < luma(unpack(dry[i])) - 0.02)
