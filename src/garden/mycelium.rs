@@ -46,6 +46,8 @@ pub struct Thread {
     pub s: [f32; 2],
     pub w: [f32; 2],
     pub phase: f32,
+    /// What the piece is, for a ground that draws more than one kind: 0 for a crack.
+    pub kind: u8,
 }
 
 pub struct Mycelium {
@@ -180,6 +182,12 @@ impl Mycelium {
             }
         }
         // Sorted into buckets, so a frame visits only the pieces near the eye.
+        Self::from_threads(threads)
+    }
+
+    /// A network of `threads`, sorted into buckets for `around`. Each must be shorter than
+    /// SPACING, so that `around` finds every one reaching into its range.
+    pub fn from_threads(mut threads: Vec<Thread>) -> Self {
         let side = (2.0 * RANGE / BUCKET).ceil() as usize + 2;
         let corner = -(side as f32) * BUCKET / 2.0;
         let bucket = |t: &Thread| {
@@ -300,6 +308,7 @@ fn push_run(
             s: [w[0][0].hypot(w[0][1]), w[1][0].hypot(w[1][1])],
             w: [wide(t0), wide(t1)],
             phase,
+            kind: 0,
         });
         along += l;
     }
