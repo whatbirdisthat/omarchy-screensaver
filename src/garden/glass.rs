@@ -1909,9 +1909,11 @@ mod tests {
         };
         let behind = 0xff08_0a10;
         let dry = draw_alone(seg(), behind);
+        // Wet, a minute apart: only the drops have moved.
         let wet = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 5.0));
+        let later = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 65.0));
         let changed: Vec<(usize, usize)> = (0..dry.len())
-            .filter(|&i| (luma(unpack(wet[i])) - luma(unpack(dry[i]))).abs() > 0.02)
+            .filter(|&i| (luma(unpack(wet[i])) - luma(unpack(later[i]))).abs() > 0.02)
             .map(|i| (i % 80, i / 80))
             .collect();
         let ball = (0..dry.len()).filter(|&i| dry[i] != behind).count();
