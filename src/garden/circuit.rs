@@ -1527,6 +1527,144 @@ mod tests {
         );
     }
 
+    /// The board's drawing as it was before its pixels were clipped to the band at once,
+    /// pixel by pixel: what the quicker drawing must match byte for byte.
+    fn draw_piece_plain(
+        band: &mut Band,
+        p: &Piece,
+        (emit, etch): (f32, f32),
+        (visible, veil): (
+            &impl Fn(usize, usize, f32) -> bool,
+            &impl Fn(usize, usize) -> f32,
+        ),
+    ) {
+        let widest = p.r[0].max(p.r[1]) + 1.0;
+        let (top, bottom) = (band.first_row as f32, (band.first_row + band.rows) as f32);
+        if p.a[1].max(p.b[1]) + widest + 3.0 < top || p.a[1].min(p.b[1]) - widest - 3.0 > bottom {
+            return;
+        }
+        let (colour, base) = match p.kind {
+            PAD => (PAD_RGB, PAD_BASE),
+            VIA => (VIA_RGB, BASE),
+            _ => (TRACE_RGB, BASE),
+        };
+        let lerp2 = |v: [f32; 2], t: f32| v[0] + (v[1] - v[0]) * t;
+        let (dx, dy) = (p.b[0] - p.a[0], p.b[1] - p.a[1]);
+        let steep = dy.abs() > dx.abs();
+        let major_run = dx.abs().max(dy.abs());
+        let steps = major_run.ceil().max(1.0) as usize;
+        let slant = if major_run > 1e-4 {
+            dx.hypot(dy) / major_run
+        } else {
+            1.0
+        };
+        let reach = widest * slant + 1.0;
+        let (first, last) = if dy.abs() > 1e-6 {
+            let (t0, t1) = ((top - reach - p.a[1]) / dy, (bottom + reach - p.a[1]) / dy);
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            (
+                (lo * steps as f32).floor().max(0.0) as usize,
+                ((hi * steps as f32).ceil().max(0.0) as usize).min(steps),
+            )
+        } else {
+            (0, steps)
+        };
+        let width = band.width as f32;
+        for k in first..=last {
+            let t = k as f32 / steps as f32;
+            let (x, y) = (p.a[0] + dx * t, p.a[1] + dy * t);
+            let depth = lerp2(p.z, t);
+            let end = if k == 0 || k == steps { 0.5 } else { 1.0 };
+            let v = end * veil(x.max(0.0) as usize, y.max(0.0) as usize) * lerp2(p.fade, t);
+            if v < 0.01 {
+                continue;
+            }
+            let (major, minor) = if steep { (y, x) } else { (x, y) };
+            let major = major.floor();
+            // The core at least half a pixel either side, as faint as it is narrower.
+            let r = lerp2(p.r, t);
+            let half = r.max(0.5) * slant;
+            let thin = (r / 0.5).min(1.0);
+            let channel = (r + 0.7) * slant;
+            let crest = lerp2(p.pulse, t);
+            let glow = emit * v * thin;
+            let rgb: [f32; 3] =
+                std::array::from_fn(|c| glow * (colour[c] * base + PULSE_RGB[c] * crest));
+            // A crest along a trace or through a via stays under the night's peak; only where it
+            // reaches a plant's pad does its middle stand brighter, a small core.
+            // (A near pad is no small core: its crest keeps to the trace's.)
+            let ceiling = if p.kind != PAD || r > 1.0 {
+                LINE_CEILING + (CREST_CEILING - LINE_CEILING) * crest
+            } else {
+                let crest4 = crest * crest * crest * crest;
+                LINE_CEILING + (PULSE_CEILING - LINE_CEILING) * crest4
+            };
+            let shade = etch * v;
+            for m in (minor - channel).floor() as i32..=(minor + channel).floor() as i32 {
+                let (m0, m1) = (m as f32, m as f32 + 1.0);
+                let cover = |c: f32, h: f32| ((c + h).min(m1) - (c - h).max(m0)).clamp(0.0, 1.0);
+                let (px, py) = if steep { (m0, major) } else { (major, m0) };
+                if px < 0.0 || px >= width || py < top || py >= bottom {
+                    continue;
+                }
+                let (px, py) = (px as usize, py as usize);
+                if !visible(px, py, depth) {
+                    continue;
+                }
+                let i = ((py - band.first_row) * band.width + px) * 4;
+                let pixel = &mut band.pixels[i..i + 4];
+                let in_channel = cover(minor, channel);
+                if in_channel * shade >= 1.0 / 64.0 {
+                    let keep = 256 - (shade * in_channel * 256.0) as u32;
+                    for c in &mut pixel[..3] {
+                        *c = ((u32::from(*c) * keep + 128) >> 8) as u8;
+                    }
+                }
+                let in_core = cover(minor, half);
+                if in_core > 0.0 {
+                    add_under(pixel, rgb.map(|c| c * in_core), ceiling);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_drawing_lays_the_same_bytes_as_the_plain_one() {
+        use crate::garden::sky::light;
+        let s = scene(5);
+        let (w, h) = (1920usize, 1080usize);
+        let mut buffers = Buffers::new();
+        buffers.fit(w / 2, h / 2);
+        let fog = crate::garden::fog::Fog::new(s.seed, &s.ground, s.glass.plant_spots());
+        let pool = Pool::new(4);
+        for floor in &Floor::ALL[1..] {
+            let board = s.board(*floor);
+            let mut glow = Glow::new(&board);
+            for (t, altitude) in [(670, -30.0), (1500, -30.0), (2600, 5.0), (3300, 40.0)] {
+                let pose = s.drift.pose(f64::from(t), |x, z| s.ground.land(x, z));
+                let view = View::new(&pose, w / 2, h / 2);
+                glow.prepare(&view, &light(altitude, 0.0), &board, 7.0);
+                let mut quick = vec![40u8; w * h * 4];
+                glow.draw(&mut quick, (w, h), (&buffers, &fog), &pool);
+                let mut plain = vec![40u8; w * h * 4];
+                let (emit, etch) = (glow.emit, glow.etch);
+                render::dealt(&mut plain, (w, h), &pool, &|band| {
+                    let hw = buffers.fb.width;
+                    let visible = |x: usize, y: usize, d: f32| {
+                        let i = (y / 2) * hw + x / 2;
+                        d <= buffers.depth.get(i).copied().unwrap_or(f32::INFINITY) * 1.03 + 0.06
+                    };
+                    let veil = |x: usize, y: usize| fog.keep(x / 2, y / 2);
+                    for p in &glow.pieces {
+                        draw_piece_plain(band, p, (emit, etch), (&visible, &veil));
+                    }
+                });
+                assert!(plain.iter().any(|&c| c != 40));
+                assert!(quick == plain, "{floor:?} at {t}");
+            }
+        }
+    }
+
     #[test]
     fn a_board_is_the_same_on_any_number_of_threads() {
         use crate::garden::sky::light;
