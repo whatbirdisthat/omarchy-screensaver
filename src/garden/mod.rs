@@ -66,6 +66,8 @@ pub struct Garden {
     /// `GARDEN_FRAME_CSV`: every frame's times, for finding what the slow ones are.
     frame_log: Option<framelog::FrameLog>,
     precompute: Duration,
+    /// The last render's own work, ms.
+    last_frame_ms: f32,
     ground: Ground,
     drift: Drift,
     skyline: Skyline,
@@ -259,6 +261,7 @@ impl Garden {
             profile: Profile::from_env(),
             frame_log: framelog::FrameLog::from_env(),
             precompute: started.elapsed(),
+            last_frame_ms: 0.0,
             ground,
             drift,
             skyline,
@@ -482,6 +485,11 @@ impl Garden {
     /// How wet the glass is, 0..=1.
     pub fn wetness(&self) -> f32 {
         self.wet.unwrap_or(0.0)
+    }
+
+    /// The last render's own frame work (ms).
+    pub fn last_frame_ms(&self) -> f32 {
+        self.last_frame_ms
     }
 
     /// How long [`Garden::new`] took.
@@ -773,6 +781,7 @@ impl Garden {
         }
         mark(Stage::ObjectsStep, &mut sample);
         sample[stage_index(Stage::Frame)] = ms(frame_started);
+        self.last_frame_ms = sample[stage_index(Stage::Frame)];
         if let Some(profile) = &mut self.profile {
             profile.record(sample);
         }
