@@ -95,6 +95,7 @@ impl Animation {
                 return Ok(());
             }
             // A scene the rotation picked ends like a text effect does, and the rotation picks again.
+            scene.report_quality();
             self.running = build(&self.input, &self.options, self.cols, self.rows)?;
             if self.is_scene() {
                 return Ok(());
@@ -189,6 +190,9 @@ fn build(input: &str, options: &Options, cols: i32, rows: i32) -> Result<Running
             {
                 scene.set_sky(observer, start);
             }
+            // Adaptive quality: off unless SKYFALL_QUALITY asks (auto, or a level 0 to 3), for
+            // every scene, the first and any the rotation picks later.
+            scene.quality = crate::skyfall::quality::Quality::from_env(!options.headless);
             Running::Scene(Box::new(scene))
         }
         Pick::Text(name, command) => Running::Text(Box::new(build_effect(

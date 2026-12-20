@@ -175,6 +175,16 @@ pub struct Quality {
     pub changes: u32,
     pub refused: u32,
     pub void: u32,
+    /// Each change (and an overload no cut could cure) is told on stderr: set by `from_env`
+    /// when the mode is not off, never in tests.
+    pub log: bool,
+    /// Frames over budget over the whole run (watching only).
+    run_over: u64,
+    /// When an overload no cut could cure was last told.
+    told_uncured: f64,
+    /// Tests: each line told, as it was.
+    #[cfg(test)]
+    told: Vec<String>,
 }
 
 impl Quality {
@@ -205,6 +215,11 @@ impl Quality {
             changes: 0,
             refused: 0,
             void: 0,
+            log: false,
+            run_over: 0,
+            told_uncured: f64::NEG_INFINITY,
+            #[cfg(test)]
+            told: Vec::new(),
         }
     }
 
@@ -218,7 +233,52 @@ impl Quality {
                 .map_or(Mode::Off, |l| Mode::Fixed(l.min(MAX_LEVEL))),
             Err(_) => Mode::Off,
         };
-        Self::new(mode)
+        let mut quality = Self::new(mode);
+        quality.log = mode != Mode::Off;
+        if quality.log {
+            eprintln!(
+                "skyfall quality: {mode:?}, level {} cuts={}; a cut is tried on over {:.0}% of \
+                 frames over {BUDGET_MS:.1} ms across {WINDOW} s (at least {OVER_LEAST})",
+                quality.level(),
+                quality.describe(),
+                OVER_SHARE * 100.0,
+            );
+        }
+        quality
+    }
+
+    /// For a report: the mode, the level, the changes made, refused and void, each cut's
+    /// state and cost, and the costs measured over the run.
+    pub fn summary(&self) -> String {
+        format!(
+            "quality={:?} level={} changes={} refused={} void={} cuts={} measured={}",
+            self.mode,
+            self.level(),
+            self.changes,
+            self.refused,
+            self.void,
+            self.describe(),
+            self.measured(),
+        )
+    }
+
+    /// Frames watched, and those over budget, over the whole run.
+    pub fn watched(&self) -> (u64, u64) {
+        (self.run.0, self.run_over)
+    }
+
+    /// Tells a change at scene time `now` on stderr, with the level and cuts it left.
+    fn tell(&mut self, now: f64, what: std::fmt::Arguments) {
+        if self.log {
+            let line = format!(
+                "skyfall quality t={now:.1}s {what}: level {} cuts={}",
+                self.level(),
+                self.describe()
+            );
+            eprintln!("{line}");
+            #[cfg(test)]
+            self.told.push(line);
+        }
     }
 
     /// Whether `cut` is made now (on trial or kept).
@@ -281,6 +341,7 @@ impl Quality {
         let over = u32::from(work_ms > BUDGET_MS);
         let run = &mut self.run;
         run.0 += 1;
+        self.run_over += u64::from(over);
         run.1 += f64::from(costs.deck);
         run.2 += f64::from(costs.caps);
         if costs.kings_standing {
@@ -357,6 +418,20 @@ impl Quality {
             self.cost[Cut::Kings as usize] = (w.kings_frames >= KING_FRAMES).then(|| {
                 (w.draw_kings / w.kings_frames as f32 - bare) * w.kings_frames as f32 / frames
             });
+            // Written only when told: no allocation while nothing is.
+            let trigger = |q: &Self| {
+                let ms = |c: Cut| q.cost[c as usize].map_or("-".into(), |v| format!("{v:.2}"));
+                format!(
+                    "{} of {} frames over budget ({:.1}%) in {spread} of {WINDOW} s; costs deck {} \
+                 caps {} kings {} ms",
+                    w.overs,
+                    w.frames,
+                    rate * 100.0,
+                    ms(Cut::Deck),
+                    ms(Cut::Caps),
+                    ms(Cut::Kings),
+                )
+            };
             if let Some(cut) = self.next_cut(now, &w) {
                 self.active[cut as usize] = true;
                 self.trial = Some(Trial {
@@ -367,6 +442,16 @@ impl Quality {
                     frames_before: w.frames,
                 });
                 self.mark(now);
+                if self.log {
+                    let trigger = trigger(self);
+                    self.tell(now, format_args!("trying {}: {trigger}", cut.name()));
+                }
+            } else if self.log && now - self.told_uncured >= QUIET {
+                self.told_uncured = now;
+                self.tell(
+                    now,
+                    format_args!("overloaded, but no cut could cure it: {}", trigger(self)),
+                );
             }
         } else if let Some(depth) = self.stack.iter().rposition(Option::is_some) {
             // Room again: a quiet spell, and the frames' mean work with the cut's cost back
@@ -381,6 +466,14 @@ impl Quality {
                 self.stack[depth] = None;
                 self.active[cut as usize] = false;
                 self.mark(now);
+                let kept = self.kept_cost[cut as usize];
+                self.tell(
+                    now,
+                    format_args!(
+                        "undid {}: room again (mean work {mean:.1} ms + its {kept:.2} ms, quiet {at_level:.0} s)",
+                        cut.name(),
+                    ),
+                );
             }
         }
     }
@@ -407,10 +500,13 @@ impl Quality {
         let c = trial.cut as usize;
         let before = trial.overs_before as f32 / trial.frames_before.max(1) as f32;
         let after = w.overs as f32 / w.frames.max(1) as f32;
+        let verdict;
         if trial.cut == Cut::Kings && w.kings_frames < KING_FRAMES {
             self.active[c] = false;
             self.void += 1;
+            verdict = "void (too few frames with king breaks)";
         } else if after <= HELPS * before {
+            verdict = "kept";
             if let Some(slot) = self.stack.iter().position(Option::is_none) {
                 self.stack[slot] = Some(trial.cut);
             }
@@ -422,8 +518,20 @@ impl Quality {
             self.backoff[c] = (self.backoff[c] * 2.0).min(BACKOFF.1);
             self.hold_until = now + QUIET;
             self.refused += 1;
+            verdict = "refused";
         }
         self.mark(now);
+        self.tell(
+            now,
+            format_args!(
+                "{} {verdict}: over budget {:.1}% before, {:.1}% after ({} of {} frames)",
+                trial.cut.name(),
+                before * 100.0,
+                after * 100.0,
+                w.overs,
+                w.frames,
+            ),
+        );
     }
 
     /// The cut to try next: of those not made and not blocked whose own cost over the window
@@ -557,7 +665,85 @@ mod tests {
         if std::env::var_os("SKYFALL_QUALITY").is_none() {
             assert_eq!(Quality::from_env(true).mode, Mode::Off);
             assert_eq!(Quality::from_env(false).mode, Mode::Off);
+            // And off, it says nothing.
+            assert!(!Quality::from_env(true).log);
         }
+    }
+
+    #[test]
+    fn each_change_is_told_with_its_trigger_and_nothing_when_not_asked() {
+        // A genuine overload: the deck is tried, then kept; each line says why.
+        let overload = Machine {
+            base: |_, _| 27.2,
+            cost: [0.0, 0.8, 3.0],
+            kings: never,
+            jitter: 4.0,
+            stall: no_stall,
+        };
+        let mut q = Quality::new(Mode::Auto);
+        q.log = true;
+        overload.run(&mut q, 120.0);
+        assert_eq!(q.told.len(), 2, "{:#?}", q.told);
+        assert!(
+            q.told[0].contains("trying deck: ")
+                && q.told[0].contains("frames over budget")
+                && q.told[0].contains("costs deck 3.00 caps 0.80 kings - ms")
+                && q.told[0]
+                    .ends_with("level 1 cuts=deck:trial(3.00ms),caps:off(0.80ms),kings:off(-)"),
+            "{}",
+            q.told[0]
+        );
+        assert!(
+            q.told[1].contains("deck kept: over budget") && q.told[1].contains("level 1"),
+            "{}",
+            q.told[1]
+        );
+        // Undone once there is room: told too.
+        let passing = Machine {
+            base: |t, _| if t < 180.0 { 27.2 } else { 14.0 },
+            ..overload
+        };
+        let mut q = Quality::new(Mode::Auto);
+        q.log = true;
+        passing.run(&mut q, 400.0);
+        assert!(
+            q.told
+                .last()
+                .is_some_and(|l| l.contains("undid deck: room again")),
+            "{:#?}",
+            q.told
+        );
+        assert_eq!(q.told.len() as u32, q.changes, "a line for each change");
+        // Heat: no cut is tried, but the overload is told, at most once a minute.
+        let heat = Machine {
+            base: |_, _| 23.0,
+            cost: [0.0, 0.6, 1.0],
+            kings: never,
+            jitter: 1.0,
+            stall: |frame| (unit(frame, 3) < 0.15).then_some(42.0),
+        };
+        let mut q = Quality::new(Mode::Auto);
+        q.log = true;
+        heat.run(&mut q, 600.0);
+        assert_eq!(q.changes, 0);
+        assert!(
+            (5..=10).contains(&q.told.len())
+                && q.told.iter().all(|l| l.contains("no cut could cure it")),
+            "{:#?}",
+            q.told
+        );
+        // Not asked (as tests and off are): nothing told, the same verdicts.
+        let mut q = Quality::new(Mode::Auto);
+        overload.run(&mut q, 120.0);
+        assert!(q.told.is_empty() && q.changes == 2);
+        // Watched frames and their overruns, for the summary.
+        let (frames, over) = q.watched();
+        assert_eq!(frames, 3600);
+        assert!(over > 0 && over < frames, "{over}");
+        assert!(
+            q.summary()
+                .starts_with("quality=Auto level=1 changes=2 refused=0 void=0 cuts=deck:kept")
+        );
     }
 
     #[test]

@@ -1459,6 +1459,20 @@ impl Scene {
         self.last_frame_ms
     }
 
+    /// When adaptive quality is on (auto or fixed), its summary on stderr: for the end of a live
+    /// run or of a scene the rotation picked. Nothing when it is off.
+    pub fn report_quality(&self) {
+        if self.quality.mode != quality::Mode::Off {
+            let (frames, over) = self.quality.watched();
+            eprintln!(
+                "skyfall quality end t={:.1}s: overruns={over} of {frames} watched (over {:.1} ms) {}",
+                self.time,
+                quality::BUDGET_MS,
+                self.quality.summary()
+            );
+        }
+    }
+
     /// The factor on sRGB values that fades the frame in: a smoothstep from 0 to 1 over
     /// [`FADE_IN`] in linear light, carried to sRGB.
     fn fade_gain(&self) -> f32 {
