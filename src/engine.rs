@@ -27,6 +27,8 @@ pub trait PixelScene {
     fn precompute_time(&self) -> std::time::Duration;
     /// Per-stage timings, when `SKYFALL_PROFILE` was set.
     fn profile(&self) -> Option<&Profile>;
+    /// The last render's own frame work, milliseconds.
+    fn last_frame_ms(&self) -> f32;
 }
 
 impl PixelScene for Scene {
@@ -41,6 +43,10 @@ impl PixelScene for Scene {
     fn profile(&self) -> Option<&Profile> {
         Scene::profile(self)
     }
+
+    fn last_frame_ms(&self) -> f32 {
+        Scene::last_frame_ms(self)
+    }
 }
 
 impl PixelScene for Garden {
@@ -54,6 +60,10 @@ impl PixelScene for Garden {
 
     fn profile(&self) -> Option<&Profile> {
         Garden::profile(self)
+    }
+
+    fn last_frame_ms(&self) -> f32 {
+        Garden::last_frame_ms(self)
     }
 }
 
