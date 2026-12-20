@@ -5102,8 +5102,9 @@ mod tests {
             .filter(|d| matches!(d, Draw::Streak(a, b) if a.y == b.y && a.depth == b.depth))
             .count();
         assert_eq!(dashes, 16, "the glint's dashes as streaks");
-        // Its last 0.4 s, the pressure wake under it: the lines' darkening summed over the
-        // frames. Measured 3494 lighten-only, 6690 when the wake was a plain line.
+        // Its last 0.4 s, close in: the glint's dashes under the meteor and the pressure wake.
+        // The lines' darkening summed over the frames: measured 3494 lighten-only, 6690 when
+        // both were plain lines (the dark dashes were the glint's; far out it never darkened).
         while scene.time < 39.59 {
             scene.step(1.0 / 30.0);
         }
@@ -5113,7 +5114,7 @@ mod tests {
             scene.step(1.0 / 30.0);
         }
         eprintln!("WAKEDARK {wake}");
-        assert!(wake < 5000, "{wake} pixels darker under the wake");
+        assert!(wake < 5000, "{wake} pixels darker under the glint and wake");
         // The double strike's rings spread wide: measured 173-476 a frame lighten-only,
         // 8812-13158 when the crests were plain lines.
         let mut most = 0;
