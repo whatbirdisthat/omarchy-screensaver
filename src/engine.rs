@@ -267,7 +267,20 @@ fn pick_effect(
             if names.is_empty() {
                 bail!("no effects left after include/exclude");
             }
-            names[rng.choice_index(names.len())].clone()
+            // Skyfall weighs 1:1 against the text effects together: while it is in the
+            // rotation with others, half the picks are skyfall and the text effects share
+            // the other half evenly.
+            match names.iter().position(|name| name == skyfall::NAME) {
+                Some(sky) if names.len() > 1 => {
+                    if rng.random() < SKYFALL_SHARE {
+                        names.swap_remove(sky)
+                    } else {
+                        names.remove(sky);
+                        names[rng.choice_index(names.len())].clone()
+                    }
+                }
+                _ => names[rng.choice_index(names.len())].clone(),
+            }
         }
         Some(name) => {
             if !all.iter().any(|available| available == name) {
@@ -282,6 +295,9 @@ fn pick_effect(
     let command = effect_by_name(&name).with_context(|| format!("selecting effect '{name}'"))?;
     Ok(Pick::Text(name, Box::new(command)))
 }
+
+/// The share of random picks that are skyfall, while it is in the rotation with others.
+const SKYFALL_SHARE: f64 = 0.5;
 
 /// ttfx steps and the overlay redraws at this rate.
 pub const FRAME_RATE: u32 = 120;
@@ -344,6 +360,64 @@ mod tests {
             picks(Some("print"), &[], &[]),
             Ok(Pick::Text(name, _)) if name == "print"
         ));
+    }
+
+    /// How often each name comes up in `n` random picks from one stream.
+    fn shares(include: &[&str], exclude: &[&str], n: usize) -> Vec<(String, f64)> {
+        let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
+        let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+        let mut rng = Rng::seeded(7);
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for _ in 0..n {
+            let name = match pick_effect(None, &include, &exclude, &mut rng).unwrap() {
+                Pick::Scene => skyfall::NAME.to_owned(),
+                Pick::Text(name, _) => name,
+            };
+            match counts.iter_mut().find(|(seen, _)| *seen == name) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((name, 1)),
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(name, count)| (name, count as f64 / n as f64))
+            .collect()
+    }
+
+    fn share(shares: &[(String, f64)], name: &str) -> f64 {
+        shares
+            .iter()
+            .find(|(seen, _)| seen == name)
+            .map_or(0.0, |(_, share)| *share)
+    }
+
+    #[test]
+    fn a_random_pick_is_skyfall_half_the_time_and_the_text_effects_share_the_rest() {
+        // Every effect in the rotation: skyfall half, each text effect an even part of the rest.
+        let all = shares(&[], &[], 6000);
+        let texts = effect_names().len() - 1;
+        assert!((0.47..0.53).contains(&share(&all, "skyfall")), "{all:?}");
+        let even = 0.5 / texts as f64;
+        for (name, part) in all.iter().filter(|(name, _)| name != "skyfall") {
+            assert!((part - even).abs() < 0.5 * even, "{name}: {part} vs {even}");
+        }
+        assert_eq!(all.len(), texts + 1, "every effect comes up: {all:?}");
+        // Included with three others: still half, and a sixth each.
+        let some = shares(&["skyfall", "print", "matrix", "rain"], &[], 6000);
+        assert!((0.47..0.53).contains(&share(&some, "skyfall")), "{some:?}");
+        for name in ["print", "matrix", "rain"] {
+            let part = share(&some, name);
+            assert!((0.14..0.195).contains(&part), "{name}: {part}");
+        }
+        // Left out: the others share it all, evenly.
+        let without = shares(&["skyfall", "print", "matrix"], &["skyfall"], 4000);
+        assert_eq!(share(&without, "skyfall"), 0.0);
+        assert!(
+            (0.46..0.54).contains(&share(&without, "print")),
+            "{without:?}"
+        );
+        // Alone: always skyfall.
+        assert_eq!(share(&shares(&["skyfall"], &[], 200), "skyfall"), 1.0);
     }
 
     #[test]
