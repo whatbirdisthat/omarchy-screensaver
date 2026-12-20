@@ -146,7 +146,8 @@ impl Board {
             Floor::Traces => 0.29,
             Floor::Plates => 0.45,
             Floor::Contours => 0.75,
-            Floor::Grown => 0.8,
+            // Dimmed from 0.8 (F7c) so a misty night stays as dark as the cracks leave it.
+            Floor::Grown => 0.3,
             Floor::Cracks => 1.0,
         };
         Some(Self {
@@ -1752,6 +1753,44 @@ mod tests {
         let day = luma_stats(&draw(&mut glow, &view, 40.0, 0.0)).mean;
         let night = luma_stats(&draw(&mut glow, &view, -30.0, 0.0)).mean;
         assert!(day < 0.3 * night, "day {day}, night {night}");
+    }
+
+    #[test]
+    fn the_grown_board_glows_no_brighter_than_a_misty_night_allows() {
+        // The user's call (F7c): dim the grown traces on every night, so the misty one
+        // stays at or under a 4.2 % mean.
+        use crate::garden::sky::light;
+        use crate::skyfall::palette::luma_stats;
+        let s = scene(5);
+        let board = s.board(Floor::Grown);
+        let (w, h) = (640usize, 360usize);
+        let mut buffers = Buffers::new();
+        buffers.fit(w, h);
+        let fog = crate::garden::fog::Fog::new(s.seed, &s.ground, s.glass.plant_spots());
+        let pool = Pool::new(1);
+        let mut glow = Glow::new(&board);
+        let view = (0..3600)
+            .step_by(20)
+            .map(|t| {
+                let pose = s.drift.pose(f64::from(t), |x, z| s.ground.land(x, z));
+                View::new(&pose, w / 2, h / 2)
+            })
+            .max_by_key(|v| {
+                glow.prepare(v, &light(-30.0, 0.0), &board, 0.0);
+                glow.in_view()
+            })
+            .unwrap();
+        let mut mean = 0.0f64;
+        for k in 0..8 {
+            glow.prepare(&view, &light(-30.0, 0.0), &board, f64::from(k) * 1.5);
+            let mut canvas = vec![0u8; w * h * 4];
+            glow.draw(&mut canvas, (w, h), (&buffers, &fog), &pool);
+            mean += luma_stats(&canvas).mean / 8.0;
+        }
+        // On its own over black, from where the most of it is in view: 0.0081 at gain 0.3,
+        // 0.0194 at F7b's 0.8. Over 0.0095 the misty night goes past a 4.2 % mean; under
+        // 0.006 the traces have all but gone.
+        assert!((0.006..0.0095).contains(&mean), "{mean}");
     }
 
     #[test]
