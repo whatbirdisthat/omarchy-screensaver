@@ -191,6 +191,9 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
             return Err(error);
         }
     }
+    if let Some(scene) = app.animation.as_mut().and_then(|a| a.scene_mut()) {
+        scene.report_quality();
+    }
     Ok(())
 }
 
@@ -327,10 +330,6 @@ impl App {
             None => {
                 let mut animation =
                     Animation::new(self.input.clone(), self.options.clone(), cols, rows)?;
-                // Adaptive quality: off unless SKYFALL_QUALITY asks for it.
-                if let Some(scene) = animation.scene_mut() {
-                    scene.quality = crate::skyfall::quality::Quality::from_env(true);
-                }
                 // The overlay is opaque from its first commit, so that commit needs the first frame on it.
                 animation.advance()?;
                 self.animation = Some(animation);
