@@ -146,8 +146,17 @@ struct Shading {
     drip: f32,
 }
 
-/// The light a raindrop on the glass gives back at full strength: a pale, cool white.
-const BEAD: [f32; 3] = [150.0, 170.0, 190.0];
+/// How much brighter the glass shows through a raindrop's lens, and how far over the glass's
+/// cap it may stand.
+const LENS: f32 = 0.9;
+const LENS_OVER: f32 = 0.05;
+/// A drop's trail, of its lens's light; its glint's colour at full, and how far over the
+/// glass's cap a glint may stand: a small core's limit.
+const TRAIL_LIGHT: f32 = 0.35;
+const SPEC_RGB: [f32; 3] = [220.0, 228.0, 240.0];
+const SPEC_CAP: f32 = 0.48;
+/// A drop on a thin tube, all glint, of a near drop's.
+const FAR_GLINT: f32 = 0.6;
 /// The drops' clock wraps after this long, seconds.
 const DRIP_PERIOD: f64 = 3600.0;
 /// Each plant wakes up to this many degrees of the sun's height before or after the rest.
@@ -1470,7 +1479,7 @@ impl Frame<'_> {
         let mut sap = core * (0.15 + 0.85 * pulse) * sh.emit * m.sap;
         let mut body = (0.15 + 0.35 * t) * sh.emit * m.body;
         // Rain beads on wet glass and catches its own glow and the sky's light.
-        let (mut bead, mut rim_dark) = (0.0, 0.0);
+        let (mut bead, mut rim_dark, mut spec) = (0.0, 0.0, 0.0);
         // Not on a segment's round ends, where across runs round the end rather than over it.
         if sh.wet > 0.0 && along > 0.0 && along < 1.0 {
             let side = if qx * seg.ab[1] - qy * seg.ab[0] >= 0.0 {
@@ -1481,7 +1490,7 @@ impl Frame<'_> {
             let radius = (seg.wr[0] + (seg.wr[1] - seg.wr[0]) * along).max(0.005);
             let pixels = seg.r[0] + (seg.r[1] - seg.r[0]) * along;
             // On a wide tube the drops keep to about a near stem's size on the screen.
-            let fine = (pixels / 8.0).max(1.0);
+            let fine = (pixels / 12.0).max(1.0);
             let drop = materials::droplets(
                 s / radius * fine,
                 side * u * fine,
@@ -1489,9 +1498,12 @@ impl Frame<'_> {
                 sh.drip,
                 sh.wet,
             );
-            bead = drop.max(0.0) * (1.0 * sh.emit + 0.5 * sh.ambient + 1.5 * sh.glint);
-            // The dark rims only where a drop spans pixels enough to show one: on a near tube.
-            rim_dark = (-drop).max(0.0) * ((pixels - 3.0) / 4.0).clamp(0.0, 1.0);
+            bead = drop.core + TRAIL_LIGHT * drop.trail;
+            // The dark rims and the glints' points only where a drop spans pixels enough to
+            // show them: on a near tube. On a thin one a drop is a pixel or two, and all glint.
+            let near = ((pixels - 3.0) / 4.0).clamp(0.0, 1.0);
+            rim_dark = drop.rim * near;
+            spec = drop.spec * near + FAR_GLINT * drop.core * (1.0 - near);
         }
         if sh.cascade[1] > 0.0 {
             // The cascade's bright front, half a metre deep, lighting the sap and the glass.
@@ -1528,7 +1540,6 @@ impl Frame<'_> {
                     + look.body[k] * body
                     + look.sap[k] * sap
                     + look.heart[k] * heart
-                    + BEAD[k] * bead
                     + glint);
         }
         let c = if rim_dark > 0.0 {
@@ -1537,6 +1548,24 @@ impl Frame<'_> {
             c
         };
         let c = cap_luma(c, sh.cap);
+        // A drop is a lens: the glass's own light through it, brighter, a little over the
+        // cap; and the faint wet trail above it the same, fainter.
+        let c = if bead > 0.0 {
+            let brighter = c.map(|v| v * (1.0 + LENS * bead));
+            cap_luma(brighter, sh.cap + LENS_OVER * bead)
+        } else {
+            c
+        };
+        // A drop's glint stands over the glass's cap, as far as a small core may, where the
+        // moon, the garden's light or the plant's own catches it.
+        let c = if spec > 0.0 {
+            let catch = (0.4 * sh.emit + 0.6 * sh.ambient + 2.0 * sh.glint).min(1.0);
+            let lit: [f32; 3] = std::array::from_fn(|k| c[k] + SPEC_RGB[k] * spec * catch);
+            // Only a glint's very middle stands as high as a small core.
+            cap_luma(lit, sh.cap + (SPEC_CAP - sh.cap) * spec * spec * spec)
+        } else {
+            c
+        };
         // The edge, anti-aliased over what was there; a soft material fades out over its
         // whole radius, like a puff of glowing fog.
         let mut cover = (r + 0.5 - d).clamp(0.0, 1.0);
@@ -1843,7 +1872,8 @@ mod tests {
             "{} beads of {glass}",
             soaked.len()
         );
-        assert!(most <= 0.33 + 1.5 / 255.0, "{most}");
+        // A glint's middle stands over the glass's cap, no higher than a small core.
+        assert!(most <= SPEC_CAP + 1.5 / 255.0, "{most}");
         let (damp, _) = beads(0.3, 5.0);
         assert!(
             damp.len() * 2 < soaked.len(),
@@ -1859,6 +1889,26 @@ mod tests {
             "{kept} of {} in place",
             later.len()
         );
+    }
+
+    #[test]
+    fn on_a_thin_tube_the_drops_are_glints() {
+        // Too thin for a rim, a drop is a pixel or two of glint over the glass's cap.
+        let seg = || Seg {
+            own: 0.4,
+            ..lone_segment(Material::Glass, 2.5)
+        };
+        let behind = 0xff08_0a10;
+        let dry = draw_alone(seg(), behind);
+        let wet = draw_alone_wet(seg(), behind, [0.0; 2], (1.0, 5.0));
+        let glints = (0..dry.len())
+            .filter(|&i| luma(unpack(wet[i])) > luma(unpack(dry[i])) + 0.05)
+            .count();
+        let darker = (0..dry.len())
+            .filter(|&i| luma(unpack(wet[i])) < luma(unpack(dry[i])) - 0.02)
+            .count();
+        assert!(glints >= 4, "{glints} glints");
+        assert_eq!(darker, 0);
     }
 
     #[test]

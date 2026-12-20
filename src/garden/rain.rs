@@ -25,14 +25,27 @@ const NEAREST: f32 = 3.0;
 const FARTHEST: f32 = 24.0;
 /// Rain's streaks are never brighter than this, as luma.
 const CEILING: f32 = 0.22;
+/// A few drops falling close past the eye, at most, this near and far, metres; very dim.
+pub const MAX_NEAR: usize = 24;
+const NEAR_FROM: f32 = 0.6;
+const NEAR_DIM: f32 = 0.45;
 
 /// How many drops `rain_mm_h` shows.
 pub fn drops(rain_mm_h: f32) -> usize {
+    ((MAX_DROPS as f32 * share(rain_mm_h)).ceil() as usize).min(MAX_DROPS)
+}
+
+/// How many drops `rain_mm_h` shows close past the eye.
+pub fn near_drops(rain_mm_h: f32) -> usize {
+    ((MAX_NEAR as f32 * share(rain_mm_h)).ceil() as usize).min(MAX_NEAR)
+}
+
+/// How much of the heaviest rain's drops `rain_mm_h` shows.
+fn share(rain_mm_h: f32) -> f32 {
     if rain_mm_h <= 0.02 {
-        return 0;
+        return 0.0;
     }
-    let share = (rain_mm_h / HEAVY).clamp(0.0, 1.0).powf(0.6);
-    ((MAX_DROPS as f32 * share).ceil() as usize).min(MAX_DROPS)
+    (rain_mm_h / HEAVY).clamp(0.0, 1.0).powf(0.6)
 }
 
 fn hash(mut h: u32) -> u32 {
@@ -57,7 +70,8 @@ pub fn draw(
     reading: &Reading,
     time: f64,
 ) {
-    let count = drops(reading.rain_mm_h).min(MAX_DROPS);
+    let far = drops(reading.rain_mm_h).min(MAX_DROPS);
+    let count = far + near_drops(reading.rain_mm_h);
     if count == 0 {
         return;
     }
@@ -67,7 +81,7 @@ pub fn draw(
         depth: 0.0,
         colour: [0.0; 3],
     };
-    let mut streaks = [(none, none); MAX_DROPS];
+    let mut streaks = [(none, none); MAX_DROPS + MAX_NEAR];
     // The wind across the view, m/s: drops drift with it as they fall.
     let [east, north] = reading.wind_from;
     let wind = reading.wind_kmh.max(0.0) / 3.6;
@@ -79,9 +93,19 @@ pub fn draw(
     // Dim streaks a little lighter than the air they fall through.
     let base = light.haze_colour.map(|c| c * 1.35 + 10.0);
     for i in 0..count as u32 {
-        let seed = hash(i.wrapping_mul(0x9e37_79b9) ^ 0x5241_494e);
+        // The far drops, then the few close past the eye, each its own.
+        let close = i as usize >= far;
+        let seed = if close {
+            hash((i - far as u32).wrapping_mul(0x9e37_79b9) ^ 0x4e45_4152)
+        } else {
+            hash(i.wrapping_mul(0x9e37_79b9) ^ 0x5241_494e)
+        };
         let near = unit(seed);
-        let d = NEAREST + (FARTHEST - NEAREST) * near * near;
+        let d = if close {
+            NEAR_FROM + (NEAREST - NEAR_FROM) * near
+        } else {
+            NEAREST + (FARTHEST - NEAREST) * near * near
+        };
         let fall = FALL * (0.85 + 0.3 * unit(hash(seed ^ 1)));
         // Screen speed, pixels a second, and the streak's span.
         let (vx, vy) = (across * focal / d, fall * focal / d);
@@ -93,7 +117,7 @@ pub fn draw(
         // Fine streaks: the nearest are cut to a twentieth of the frame's height.
         let cut = (longest / (vy * EXPOSURE)).min(1.0);
         let (dx, dy) = (vx * EXPOSURE * cut, vy * EXPOSURE * cut);
-        let shade = 1.0 - 0.55 * near;
+        let shade = if close { NEAR_DIM } else { 1.0 - 0.55 * near };
         let colour = cap_luma(
             std::array::from_fn(|c| {
                 light.haze_colour[c] + (base[c] - light.haze_colour[c]) * shade
@@ -126,7 +150,7 @@ mod tests {
     use super::*;
 
     fn frame(rain_mm_h: f32, wind_kmh: f32, time: f64, near_wall: bool) -> Vec<u8> {
-        frame_on(rain_mm_h, wind_kmh, time, near_wall, 1)
+        frame_on(rain_mm_h, wind_kmh, time, near_wall.then_some(0.5), 1)
     }
 
     /// As `frame`, drawn by `threads`.
@@ -134,7 +158,7 @@ mod tests {
         rain_mm_h: f32,
         wind_kmh: f32,
         time: f64,
-        near_wall: bool,
+        wall: Option<f32>,
         threads: usize,
     ) -> Vec<u8> {
         use super::super::{camera::Pose, sky::light};
@@ -142,10 +166,11 @@ mod tests {
         let mut buffers = Buffers::new();
         buffers.fit(640, 360);
         let (w, h) = (buffers.fb.width, buffers.fb.height);
-        if near_wall {
-            // A wall a metre off across the left half hides every drop behind it.
+        if let Some(depth) = wall {
+            // A wall `depth` off across the left half hides every drop behind it: at half a
+            // metre, nearer than any drop, all of them.
             for y in 0..h {
-                buffers.depth[y * w..y * w + w / 2].fill(1.0);
+                buffers.depth[y * w..y * w + w / 2].fill(depth);
             }
         }
         let pose = Pose {
@@ -184,7 +209,7 @@ mod tests {
     #[test]
     fn the_rain_is_the_same_on_any_number_of_threads() {
         for (time, wall) in [(5.0, false), (8.5, true)] {
-            let one = frame_on(10.0, 30.0, time, wall, 1);
+            let one = frame_on(10.0, 30.0, time, wall.then_some(0.5), 1);
             assert!(
                 lit(&one).len() > 1000,
                 "only {} pixels of rain",
@@ -192,7 +217,7 @@ mod tests {
             );
             for threads in [2, 3, 4] {
                 assert!(
-                    frame_on(10.0, 30.0, time, wall, threads) == one,
+                    frame_on(10.0, 30.0, time, wall.then_some(0.5), threads) == one,
                     "{threads} threads drew other rain"
                 );
             }
@@ -216,6 +241,25 @@ mod tests {
         // Behind a near wall, nothing.
         let walled = frame(10.0, 0.0, 5.0, true);
         assert!(lit(&walled).iter().all(|&i| i % 640 >= 320 - 1));
+    }
+
+    #[test]
+    fn a_few_dim_drops_fall_close_past_the_eye() {
+        use crate::skyfall::palette::luma_stats;
+        assert_eq!(near_drops(0.0), 0);
+        assert!((1..=MAX_NEAR).contains(&near_drops(1.0)));
+        assert_eq!(near_drops(20.0), MAX_NEAR);
+        // Past a wall a metre off, only drops nearer than it show: the close ones, over any
+        // of the time they take to cross the frame.
+        let close: usize = (0..8)
+            .map(|k| {
+                let walled = frame_on(10.0, 0.0, 5.0 + f64::from(k) * 0.3, Some(1.0), 1);
+                lit(&walled).iter().filter(|&&i| i % 640 < 300).count()
+            })
+            .sum();
+        assert!(close > 50, "{close} pixels of close drops");
+        let walled = frame_on(10.0, 0.0, 5.0, Some(1.0), 1);
+        assert!(luma_stats(&walled).max as f32 <= CEILING + 1.5 / 255.0);
     }
 
     #[test]

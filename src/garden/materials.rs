@@ -156,46 +156,84 @@ pub fn bubbles(along: f32, across: f32) -> f32 {
     (skin * skin + inside).min(1.0)
 }
 
+/// A raindrop on wet glass at a point, each part 0..=1: the drop's lens, brighter than the
+/// glass; the dark rim round it where it bends the light away; the specular glint, a small
+/// point off its middle toward the light; and the wet trail it leaves above it as it slides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Drop {
+    pub core: f32,
+    pub rim: f32,
+    pub spec: f32,
+    pub trail: f32,
+}
+
 /// Raindrops on wet glass, at a point `along` the tube in tube radii and `across` it from -1
-/// to 1, on a tube of `seed`, at `time` seconds, with the glass `wet` (0..=1): up to 1 in
-/// each drop's crisp bright core, down to -1 in the dark rim round it, 0 elsewhere. Measured in radii, a bead is a bead on a thin stem or a thick
-/// trunk alike. The drops sit in cells, three across the tube and one each 2.2 radii along
-/// it, more of them filled the wetter it is; each column of cells slides slowly
-/// down the tube at its own pace, and each drop catches the light a little more or less over
-/// several seconds.
+/// to 1, on a tube of `seed`, at `time` seconds, with the glass `wet` (0..=1). Measured in
+/// radii, a bead is a bead on a thin stem or a thick trunk alike. The drops sit in cells,
+/// two and a half across the tube and one each 2.6 radii along it, more of them filled the
+/// wetter it is; each column of cells slides slowly down the tube at its own pace, leaving a
+/// trail, and each drop catches the light a little more or less over several seconds.
 #[inline]
-pub fn droplets(along: f32, across: f32, seed: f32, time: f32, wet: f32) -> f32 {
-    const ALONG: f32 = 1.0 / 2.2;
-    const ACROSS: f32 = 3.0;
+pub fn droplets(along: f32, across: f32, seed: f32, time: f32, wet: f32) -> Drop {
+    const ALONG: f32 = 1.0 / 2.6;
+    const ACROSS: f32 = 2.5;
+    /// The drop's half-sizes in its cell, across and along.
+    const HALF: (f32, f32) = (0.42, 0.34);
+    /// How far a trail reaches above its drop, cells, and its half-width, of the drop's.
+    const TRAIL: f32 = 1.4;
+    const TRAIL_HALF: f32 = 0.25;
+    let mut out = Drop::default();
+    let mut inside = false;
     // Past ±1 on a wide tube measured finer than its radius: more columns, as many drops.
     let x = (across + 1.0) * 0.5 * ACROSS;
     let column = x.floor();
     let h = hash2(column as i32, (seed * 4096.0) as i32);
-    // Down the tube, radii a second: along it grows from the root up.
+    // Down the tube, radii a second: along grows from the root up.
     let slide = 0.3 + 0.7 * unit(h);
     let y = (along + slide * time) * ALONG;
-    let cell = y.floor();
-    let k = hash2(cell as i32, h as i32);
-    if unit(k) >= 0.5 * wet {
-        return 0.0;
+    // This cell's drop, and the trail of the one below reaching up into it.
+    for below in 0..2 {
+        let cell = y.floor() - below as f32;
+        let k = hash2(cell as i32, h as i32);
+        if unit(k) >= 0.5 * wet {
+            continue;
+        }
+        let (cx, cy) = (0.4 + 0.2 * unit(k >> 11), 0.3 + 0.3 * unit(k >> 21));
+        // Longer down the tube than across it, as a drop clings.
+        let (dx, dy) = ((x - column - cx) / HALF.0, (y - cell - cy) / HALF.1);
+        let up = dy * HALF.1;
+        if up > 0.0 && up < TRAIL && dx.abs() < TRAIL_HALF {
+            let t = (1.0 - up / TRAIL) * (1.0 - dx.abs() / TRAIL_HALF);
+            out.trail = out.trail.max(t);
+        }
+        if below > 0 {
+            continue;
+        }
+        let d2 = dx * dx + dy * dy;
+        if d2 >= 1.0 {
+            continue;
+        }
+        let rate = 0.6 + 1.2 * unit(hash2(k as i32, 7));
+        let twinkle = 0.75 + 0.25 * (time * rate + std::f32::consts::TAU * unit(k >> 5)).sin();
+        // The lens, and a dark rim round it.
+        if d2 < 0.55 {
+            out.core = ((0.55 - d2) / 0.2).min(1.0);
+        } else if d2 > 0.62 {
+            out.rim = 1.0 - ((d2 - 0.82) / 0.2).abs().min(1.0);
+        }
+        // The glint: up the tube and to one side of the middle, a small sharp point.
+        let (gx, gy) = (dx + 0.3, dy - 0.3);
+        let g = 1.0 - (gx * gx + gy * gy) / 0.07;
+        if g > 0.0 {
+            out.spec = (g * 2.0).min(1.0) * twinkle;
+        }
+        inside = true;
     }
-    let (cx, cy) = (0.4 + 0.2 * unit(k >> 11), 0.35 + 0.3 * unit(k >> 21));
-    // Longer down the tube than across it, as a drop clings.
-    let (dx, dy) = ((x - column - cx) / 0.4, (y - cell - cy) / 0.32);
-    let d2 = dx * dx + dy * dy;
-    if d2 >= 1.0 {
-        return 0.0;
+    // A trail starts at a drop's top, never inside a drop.
+    if inside {
+        out.trail = 0.0;
     }
-    let rate = 0.6 + 1.2 * unit(hash2(k as i32, 7));
-    let twinkle = 0.7 + 0.3 * (time * rate + std::f32::consts::TAU * unit(k >> 5)).sin();
-    // A crisp bright core, and a dark rim round it where the drop bends the light away.
-    if d2 < 0.4 {
-        ((0.4 - d2) / 0.12).min(1.0) * twinkle
-    } else if d2 > 0.6 {
-        -(1.0 - ((d2 - 0.8) / 0.2).abs())
-    } else {
-        0.0
-    }
+    out
 }
 
 #[inline]
@@ -213,6 +251,36 @@ fn unit(h: u32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_drop_is_a_lens_with_a_dark_rim_a_glint_up_the_tube_and_a_trail_above_it() {
+        use super::{Drop, droplets};
+        // A fine grid over a stretch of soaked tube: (along, across) to the drop there.
+        let at = |along: f32, across: f32| droplets(along, across, 0.37, 5.0, 1.0);
+        let points: Vec<(f32, f32, Drop)> = (0..2000)
+            .flat_map(|i| (0..200).map(move |j| (i as f32 * 0.01, j as f32 * 0.01 - 1.0)))
+            .map(|(a, c)| (a, c, at(a, c)))
+            .collect();
+        let count = |f: &dyn Fn(&Drop) -> bool| points.iter().filter(|p| f(&p.2)).count();
+        let (lens, rim, glint, trail) = (
+            count(&|d| d.core > 0.9),
+            count(&|d| d.rim > 0.5),
+            count(&|d| d.spec > 0.5),
+            count(&|d| d.trail > 0.3),
+        );
+        assert!(lens > 1000 && rim > 1000, "lens {lens}, rim {rim}");
+        // The glint is a small point of the lens, the trail a thin streak.
+        assert!(glint > 50 && glint * 6 < lens, "glint {glint}, lens {lens}");
+        assert!(trail > 200, "trail {trail}");
+        // Every glint lies in a drop, up the tube from its rim's lowest point; a trail is
+        // never inside a drop.
+        for (_, _, d) in &points {
+            assert!(d.spec == 0.0 || d.rim == 0.0 || d.core > 0.0);
+            assert!(d.trail == 0.0 || (d.core == 0.0 && d.rim == 0.0 && d.spec == 0.0));
+        }
+        // Dry, nothing.
+        assert_eq!(droplets(3.0, 0.2, 0.37, 5.0, 0.0), Drop::default());
+    }
+
     use super::*;
 
     #[test]
