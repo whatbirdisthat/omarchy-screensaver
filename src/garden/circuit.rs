@@ -5,8 +5,8 @@
 //!
 //! - `traces`: a board's routing, traces running straight and at 45 degrees with rounded
 //!   corners, in bundles from the rail across the clearing, each plant tapping the nearest.
-//! - `grown`: the same plan grown rather than routed, roots that wander and branch toward
-//!   the plants, half circuit and half mycelium.
+//! - `grown` (the default): the same plan grown rather than routed, roots that wander and
+//!   branch toward the plants, half circuit and half mycelium.
 //! - `plates`: the cracked plates kept, their seams glowing traces, with vias where three meet.
 //! - `contours`: traces along the hill's contours, rails of equal height, each plant tapping
 //!   the one beside it.
@@ -57,23 +57,31 @@ impl Floor {
         }
     }
 
+    /// The ground the garden has unless told otherwise: the grown board, the user's choice.
+    pub const DEFAULT: Floor = Floor::Grown;
+
     /// `GARDEN_GROUND=<name>`: a development hook choosing the ground's look. Unset, the
-    /// cracks; unknown, the cracks with a word on stderr.
+    /// default; unknown, the default with a word on stderr.
     pub fn from_env() -> Self {
-        let Some(text) = std::env::var_os("GARDEN_GROUND") else {
-            return Floor::Cracks;
+        let text = std::env::var_os("GARDEN_GROUND");
+        Self::named(text.as_ref().map(|t| t.to_string_lossy()).as_deref())
+    }
+
+    /// The look `name` names, as `from_env` reads it.
+    pub fn named(name: Option<&str>) -> Self {
+        let Some(name) = name.map(str::trim) else {
+            return Self::DEFAULT;
         };
-        let text = text.to_string_lossy();
-        let name = text.trim();
         Self::ALL
             .into_iter()
             .find(|f| f.name() == name)
             .unwrap_or_else(|| {
                 eprintln!(
                     "walled-garden: GARDEN_GROUND {name:?} is not one of cracks, traces, grown, \
-                     plates, contours; the cracks"
+                     plates, contours; the {}",
+                    Self::DEFAULT.name()
                 );
-                Floor::Cracks
+                Self::DEFAULT
             })
     }
 }
@@ -1184,14 +1192,30 @@ fn draw_piece(
             LINE_CEILING + (PULSE_CEILING - LINE_CEILING) * crest4
         };
         let shade = etch * v;
-        for m in (minor - channel).floor() as i32..=(minor + channel).floor() as i32 {
-            let (m0, m1) = (m as f32, m as f32 + 1.0);
-            let cover = |c: f32, h: f32| ((c + h).min(m1) - (c - h).max(m0)).clamp(0.0, 1.0);
-            let (px, py) = if steep { (m0, major) } else { (major, m0) };
-            if px < 0.0 || px >= width || py < top || py >= bottom {
+        // The minor axis's pixels on the band, and the major's pixel there at all.
+        let (lo, hi) = if steep {
+            (0.0, width - 1.0)
+        } else {
+            (top, bottom - 1.0)
+        };
+        if steep {
+            if major < top || major >= bottom {
                 continue;
             }
-            let (px, py) = (px as usize, py as usize);
+        } else if major < 0.0 || major >= width {
+            continue;
+        }
+        let first_m = ((minor - channel).floor()).max(lo) as i32;
+        let last_m = ((minor + channel).floor()).min(hi) as i32;
+        let (core_lo, core_hi) = ((minor - half).floor() as i32, (minor + half).floor() as i32);
+        for m in first_m..=last_m {
+            let (m0, m1) = (m as f32, m as f32 + 1.0);
+            let cover = |c: f32, h: f32| ((c + h).min(m1) - (c - h).max(m0)).clamp(0.0, 1.0);
+            let (px, py) = if steep {
+                (m0 as usize, major as usize)
+            } else {
+                (major as usize, m0 as usize)
+            };
             if !visible(px, py, depth) {
                 continue;
             }
@@ -1203,6 +1227,9 @@ fn draw_piece(
                 for c in &mut pixel[..3] {
                     *c = ((u32::from(*c) * keep + 128) >> 8) as u8;
                 }
+            }
+            if m < core_lo || m > core_hi {
+                continue;
             }
             let in_core = cover(minor, half);
             if in_core > 0.0 {
@@ -1321,6 +1348,14 @@ mod tests {
         );
         let names: Vec<&str> = Floor::ALL.iter().map(|f| f.name()).collect();
         assert_eq!(names, ["cracks", "traces", "grown", "plates", "contours"]);
+        // Unset or unknown, the grown board; the cracks and the others by name.
+        assert_eq!(Floor::named(None), Floor::Grown);
+        assert_eq!(Floor::named(Some("bogus")), Floor::Grown);
+        assert_eq!(Floor::named(Some("cracks")), Floor::Cracks);
+        assert_eq!(Floor::named(Some(" plates\n")), Floor::Plates);
+        for floor in Floor::ALL {
+            assert_eq!(Floor::named(Some(floor.name())), floor);
+        }
     }
 
     #[test]
@@ -1490,6 +1525,38 @@ mod tests {
             format!("{:?}", one.board(Floor::Traces).net.threads),
             format!("{:?}", scene(6).board(Floor::Traces).net.threads)
         );
+    }
+
+    #[test]
+    fn a_board_is_the_same_on_any_number_of_threads() {
+        use crate::garden::sky::light;
+        let s = scene(5);
+        // A grey frame, so the etched channels darken it as the cores light it, at 1080p
+        // where the bands are many and the board crosses their edges.
+        let (w, h) = (1920usize, 1080usize);
+        let mut buffers = Buffers::new();
+        buffers.fit(w / 2, h / 2);
+        let fog = crate::garden::fog::Fog::new(s.seed, &s.ground, s.glass.plant_spots());
+        for floor in &Floor::ALL[1..] {
+            let board = s.board(*floor);
+            let mut glow = Glow::new(&board);
+            let mut drawn = 0;
+            for t in [670, 1500, 2600, 3300] {
+                let pose = s.drift.pose(f64::from(t), |x, z| s.ground.land(x, z));
+                let view = View::new(&pose, w / 2, h / 2);
+                glow.prepare(&view, &light(-30.0, 0.0), &board, 7.0);
+                drawn += glow.in_view();
+                let draw = |threads: usize| {
+                    let mut canvas = vec![40u8; w * h * 4];
+                    glow.draw(&mut canvas, (w, h), (&buffers, &fog), &Pool::new(threads));
+                    canvas
+                };
+                let one = draw(1);
+                assert!(one.iter().any(|&c| c != 40));
+                assert!(draw(4) == one, "{floor:?} at {t}");
+            }
+            assert!(drawn > 1000, "{floor:?}: {drawn}");
+        }
     }
 
     #[test]

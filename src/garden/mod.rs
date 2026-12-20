@@ -79,7 +79,8 @@ pub struct Garden {
     mycelium: mycelium::Mycelium,
     /// The mycelium's cracks in view this frame.
     cracks: cracks::Cracks,
-    /// The ground as a circuit board, when `GARDEN_GROUND` chose one, and its pieces in view.
+    /// The ground as a circuit board, the grown one unless `GARDEN_GROUND` chose another or
+    /// the cracks (none), and its pieces in view.
     board: Option<(circuit::Board, circuit::Glow)>,
     lights: lights::Lights,
     creatures: creatures::Creatures,
