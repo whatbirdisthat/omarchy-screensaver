@@ -158,7 +158,9 @@ impl Animation {
                 return Ok(());
             }
             // A scene the rotation picked ends like a text effect does, and the rotation picks again.
-            scene.report_quality();
+            if let Running::Scene(scene) = &self.running {
+                scene.report_quality();
+            }
             self.running = build(&self.input, &self.options, self.cols, self.rows)?;
             if self.is_scene() {
                 return Ok(());
@@ -457,6 +459,7 @@ mod tests {
         for _ in 0..n {
             let name = match pick_effect(None, &include, &exclude, &mut rng).unwrap() {
                 Pick::Scene => skyfall::NAME.to_owned(),
+                Pick::Garden => garden::NAME.to_owned(),
                 Pick::Text(name, _) => name,
             };
             match counts.iter_mut().find(|(seen, _)| *seen == name) {
@@ -481,7 +484,9 @@ mod tests {
     fn a_random_pick_is_skyfall_half_the_time_and_the_text_effects_share_the_rest() {
         // Every effect in the rotation: skyfall half, each text effect an even part of the rest.
         let all = shares(&[], &[], 6000);
-        let texts = effect_names().len() - 1;
+        // Less skyfall, and less walled-garden, which joins the default rotation only once
+        // it is installed.
+        let texts = effect_names().len() - 2;
         assert!((0.47..0.53).contains(&share(&all, "skyfall")), "{all:?}");
         let even = 0.5 / texts as f64;
         for (name, part) in all.iter().filter(|(name, _)| name != "skyfall") {
