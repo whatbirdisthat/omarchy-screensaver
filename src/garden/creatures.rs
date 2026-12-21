@@ -1106,7 +1106,12 @@ mod tests {
             }
         });
         assert!(down > 100 && up > 100, "{down} down, {up} up");
-        assert!(perched > 30, "{perched} frames perched on the ruin");
+        // They seek the stones out: by chance alone they would rest on one about 1 % of the
+        // time.
+        assert!(
+            perched * 10 > down,
+            "{perched} of {down} frames at rest perched on the ruin"
+        );
     }
 
     #[test]

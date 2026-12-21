@@ -429,7 +429,11 @@ mod tests {
         identity.row(&mut row);
         assert_eq!(row[0], [256 * 200, 256 * 10, 256 * 100, 0]);
         grade.row(&mut row);
-        assert!(row[0][RED] > 3 * row[0][BLUE], "{:?}", row[0]);
+        assert!(
+            u32::from(row[0][RED]) > 3 * u32::from(row[0][BLUE]),
+            "{:?}",
+            row[0]
+        );
     }
 
     #[test]
