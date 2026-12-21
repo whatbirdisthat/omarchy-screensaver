@@ -474,3 +474,52 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use crate::skyfall::palette::bayer_threshold;
+
+    /// Writes `pixels` (64 x 64, little-endian 0xAARRGGBB) as a binary PPM.
+    fn ppm(path: &str, pixels: &[u8]) {
+        let mut out = format!("P6\n{TILE} {TILE}\n255\n").into_bytes();
+        for px in pixels.chunks_exact(4) {
+            out.extend([px[2], px[1], px[0]]);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "a probe: writes a dark gradient rounded, ordered-dithered and blue-noise dithered"]
+    fn probe_dither_crops() {
+        let dir = std::env::var("PROBE_OUT").unwrap_or_else(|_| ".".into());
+        // A night sky's blue, from about 1 % to 3 % luma left to right, deep.
+        let deep_at = |x: usize| -> [u16; 4] {
+            let v = 2.5 + 5.5 * x as f32 / (TILE - 1) as f32;
+            [v * 1.6, v * 0.95, v * 0.7, 255.0].map(|c| (c * 256.0) as u16)
+        };
+        let row: Vec<[u16; 4]> = (0..TILE / 2).map(|x| deep_at(2 * x)).collect();
+        let (mut rounded, mut ordered, mut blue) = (
+            vec![0u8; TILE * TILE * 4],
+            vec![0u8; TILE * TILE * 4],
+            vec![0u8; TILE * TILE * 4],
+        );
+        for y in 0..TILE {
+            let at = y * TILE * 4;
+            pack_row(&row, blue_noise(), y, &mut blue[at..at + TILE * 4]);
+            for x in 0..TILE {
+                let d = row[x / 2];
+                // Before: rounded to eight bits, and the old way, an ordered threshold at half
+                // resolution, doubled.
+                let t = (bayer_threshold(x / 2, y / 2) * 256.0) as u32;
+                for c in 0..3 {
+                    rounded[at + 4 * x + c] = ((u32::from(d[c]) + 128) >> 8) as u8;
+                    ordered[at + 4 * x + c] = ((u32::from(d[c]) + t) >> 8).min(255) as u8;
+                }
+            }
+        }
+        ppm(&format!("{dir}/gradient-rounded.ppm"), &rounded);
+        ppm(&format!("{dir}/gradient-ordered.ppm"), &ordered);
+        ppm(&format!("{dir}/gradient-blue-noise.ppm"), &blue);
+    }
+}
