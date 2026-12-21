@@ -89,6 +89,8 @@ struct OutputSurface {
     rendered_cells: Vec<Cell>,
     rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
+    /// This surface's last frame callback: the pacer learns from each surface's own gaps.
+    last_callback: Option<Instant>,
 }
 
 impl OutputSurface {
@@ -165,7 +167,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         options,
         next_engine_tick: now,
         next_present: now,
-        pacer: Pacer::new(),
+        pacer: Pacer::logging(),
         render_after: now,
         terminated,
         exit: false,
@@ -194,6 +196,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
     if let Some(scene) = app.animation.as_mut().and_then(|a| a.scene_mut()) {
         scene.report_quality();
     }
+    eprintln!("{}", app.pacer.end_line(Instant::now()));
     Ok(())
 }
 
@@ -229,7 +232,24 @@ impl App {
             rendered_cells: Vec::new(),
             rendered_grid: (0, 0),
             opaque_region: None,
+            last_callback: None,
         });
+    }
+
+    /// Gives the pacer the outputs' refresh interval, from their current modes: the longest
+    /// among the configured surfaces', or none, to learn it from frame callbacks.
+    fn update_refresh(&mut self) {
+        let mut refresh = None;
+        for surface in self.surfaces.iter().filter(|surface| surface.configured) {
+            let current = self.output_state.info(&surface.output).and_then(|info| {
+                info.modes
+                    .iter()
+                    .find(|mode| mode.current && mode.refresh_rate > 0)
+                    .map(|mode| Duration::from_secs_f64(1000.0 / f64::from(mode.refresh_rate)))
+            });
+            refresh = refresh.max(current);
+        }
+        self.pacer.set_refresh(refresh);
     }
 
     fn keyboard_transition(&mut self, transition: KeyboardTransition) {
@@ -579,14 +599,20 @@ impl CompositorHandler for App {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
+        let now = Instant::now();
+        let mut gap = None;
         if let Some(output) = self
             .surfaces
             .iter_mut()
             .find(|candidate| candidate.matches(surface))
         {
             output.frame_ready = true;
+            gap = output
+                .last_callback
+                .map(|last| now.saturating_duration_since(last));
+            output.last_callback = Some(now);
         }
-        self.render_after = self.pacer.frame_callback(Instant::now());
+        self.render_after = self.pacer.frame_callback(now, gap);
         self.present_dirty(qh, false);
     }
 
@@ -615,7 +641,9 @@ impl OutputHandler for App {
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.add_output(output, qh);
     }
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.update_refresh();
+    }
     fn output_destroyed(
         &mut self,
         _: &Connection,
@@ -656,6 +684,7 @@ impl LayerShellHandler for App {
         surface.configured = true;
         surface.dirty = true;
         surface.frame_ready = true;
+        self.update_refresh();
         if let Err(error) = self.ensure_animation() {
             self.failure = Some(error);
             self.exit = true;
