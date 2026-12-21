@@ -2,7 +2,8 @@
 //! happening there now, becoming a ruined village of faerie stones. V0 clears the ground: the
 //! bare, misty clearing among the mountain ash, the old broken wall (until V1's village), the
 //! sky lit by the real sun and moon at the station, the floating lights, the hoppers and wisps,
-//! fog, shafts and bloom, the camera drifting round at eye height, and the clock.
+//! fog, shafts and bloom, the camera drifting round at eye height, and the clock. One finishing
+//! pass grades the frame and dithers it with blue noise as it is doubled onto the canvas.
 
 pub mod bloom;
 pub mod camera;
@@ -10,6 +11,7 @@ pub mod clock;
 pub mod clouds;
 pub mod config;
 pub mod creatures;
+pub mod finish;
 pub mod flora;
 pub mod fog;
 pub mod framelog;
@@ -76,6 +78,10 @@ pub struct Garden {
     fog: fog::Fog,
     shafts: shafts::Shafts,
     bloom: bloom::Bloom,
+    /// The finish's grade (the identity until V2 grades the scene), and a deep row for each
+    /// of its chunks.
+    grade: finish::Grade,
+    deep: Vec<[u16; 4]>,
     /// The creatures' share of the profiled frames, milliseconds in all.
     creatures_ms: f64,
     /// The time in those three over the frames profiled, for the report: fog, shafts, bloom;
@@ -262,6 +268,8 @@ impl Garden {
             fog,
             shafts: shafts::Shafts::new(),
             bloom: bloom::Bloom::new(),
+            grade: finish::Grade::identity(),
+            deep: Vec::new(),
             atmosphere_ms: [0.0; 4],
             creatures_ms: 0.0,
             atmosphere_frames: 0,
@@ -615,27 +623,31 @@ impl Garden {
             Some(_) => self.bloom.sums(),
             None => (&mut [][..], &mut [][..]),
         };
+        // A deep row for each chunk of the finish: made when the frame's size changes.
+        let deep_len = render::MOST_FINISH * half.0;
+        if self.deep.len() != deep_len {
+            self.deep = vec![[0u16; 4]; deep_len];
+        }
         let (fog, depth) = (&self.fog, &self.buffers.depth);
-        render::upscale_finishing(
-            (&mut self.buffers.fb, canvas),
+        render::finish_frame(
+            (&self.buffers.fb, canvas),
             (width, height),
             &self.pool,
             (glow, open, quarter_width),
-            &|first, rows, (glow, open)| {
-                for (r, row) in rows.chunks_mut(half.0).enumerate() {
-                    let y = first + r;
-                    // The glow gathered before the fog is laid on.
-                    if let Some(gather) = gather {
-                        let q = (r / bloom::DIV) * quarter_width;
-                        let span = q..q + quarter_width;
-                        gather.row(
-                            y,
-                            (row, &depth[y * half.0..(y + 1) * half.0]),
-                            (&mut glow[span.clone()], &mut open[span]),
-                        );
-                    }
-                    fog.blend(y, row);
+            (&self.grade, finish::blue_noise(), &mut self.deep),
+            &|y, r, row, deep, (glow, open)| {
+                // The glow gathered before the fog is laid on.
+                if let Some(gather) = gather {
+                    let q = (r / bloom::DIV) * quarter_width;
+                    let span = q..q + quarter_width;
+                    gather.row(
+                        y,
+                        (row, &depth[y * half.0..(y + 1) * half.0]),
+                        (&mut glow[span.clone()], &mut open[span]),
+                    );
                 }
+                finish::deepen(row, deep);
+                fog.blend(y, deep);
             },
         );
         let finish_ms = ms(started);
@@ -1037,6 +1049,62 @@ mod tests {
                 pose.pitch
             );
         }
+    }
+
+    /// A misty moonless night's frames from `seed` on `threads` threads, 640 x 360: every
+    /// tenth of 40, the fog and bloom settled in.
+    fn misty_frames(seed: u64, threads: usize) -> Vec<Vec<u8>> {
+        let mut garden = headless_garden(seed);
+        garden.set_threads(threads);
+        garden.pin_time(sky::local_at((2027, 6, 5), 22, 0));
+        garden.weather.current.fog = 0.3;
+        garden.weather.target = garden.weather.current;
+        let (width, height) = (640, 360);
+        let mut canvas = vec![0u8; width * height * 4];
+        let mut frames = Vec::new();
+        for k in 0..40 {
+            garden.step(1.0 / 30.0);
+            garden
+                .render(&mut canvas, width as i32, height as i32, 1)
+                .unwrap();
+            if k % 10 == 9 {
+                frames.push(canvas.clone());
+            }
+        }
+        frames
+    }
+
+    #[test]
+    fn a_frame_is_the_same_from_the_same_seed_on_one_thread_or_four_and_dithered_finely() {
+        let one = misty_frames(3, 1);
+        assert!(one == misty_frames(3, 1), "the same seed drew other frames");
+        assert!(one == misty_frames(3, 4), "four threads drew other frames");
+        assert!(
+            one != misty_frames(4, 1),
+            "another seed drew the same frames"
+        );
+        // The finish dithers each canvas pixel, not each doubled one: in the fog, many 2 x 2
+        // blocks of the canvas hold more than one value.
+        let last = &one[3];
+        let (width, height) = (640, 360);
+        let mut split = 0;
+        for by in 0..height / 2 {
+            for bx in 0..width / 2 {
+                let px = |dx: usize, dy: usize| {
+                    let i = ((2 * by + dy) * width + 2 * bx + dx) * 4;
+                    [last[i], last[i + 1], last[i + 2]]
+                };
+                let block = [px(0, 0), px(1, 0), px(0, 1), px(1, 1)];
+                if block.iter().any(|p| *p != block[0]) {
+                    split += 1;
+                }
+            }
+        }
+        let blocks = (width / 2) * (height / 2);
+        assert!(
+            split * 10 > blocks,
+            "only {split} of {blocks} blocks dithered apart"
+        );
     }
 
     #[test]

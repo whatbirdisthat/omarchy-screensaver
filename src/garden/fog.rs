@@ -10,7 +10,7 @@
 
 use super::{
     bloom::{Bloom, DIV, rows_dealt1},
-    lights,
+    finish, lights,
     pool::Pool,
     render::{Buffers, View},
     scene::Ground,
@@ -21,7 +21,7 @@ use super::{
 use crate::skyfall::{
     fft::{Fft2, spectral_pair},
     noise::Rng,
-    palette::{bayer_threshold, cap_luma},
+    palette::cap_luma,
 };
 
 /// The ground grid: CELL metres a cell, GRID cells a side, centred on the clearing.
@@ -301,8 +301,10 @@ impl Fog {
 
     /// Lays the fog over half-resolution row `y` of the frame and adds the bloom and shafts,
     /// under the frame's peak, in fixed point: each pixel between its four nearest
-    /// quarter-resolution points. [`Fog::settle`] first.
-    pub fn blend(&self, y: usize, row: &mut [u32]) {
+    /// quarter-resolution points. The row is deep (8.8 fixed point, whole 8-bit steps as it
+    /// comes from the frame) and stays deep: nothing is rounded or dithered here, the finish
+    /// does that once. [`Fog::settle`] first.
+    pub fn blend(&self, y: usize, row: &mut [[u16; 4]]) {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 {
             return;
@@ -324,8 +326,7 @@ impl Fog {
             &self.fixed[y0 * w..(y0 + 1) * w],
             &self.fixed[y1 * w..(y1 + 1) * w],
         );
-        let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, y) * 256.0) as i32);
-        blend_row(row, (a, b, wy), &dither, self.cap);
+        blend_row(row, (a, b, wy), self.cap);
     }
 
     /// How much of what lies at half-resolution pixel `(x, y)` shows through the fog: 1 where
@@ -340,16 +341,26 @@ impl Fog {
         1.0 - self.fixed[i][3].clamp(0, 65_536) as f32 / 65_536.0
     }
 
-    /// The fog laid over the whole half-resolution buffer, as the frame's upscale lays it row
-    /// by row: for tests.
+    /// The fog laid over the whole half-resolution buffer, as the frame's finish lays it row
+    /// by row, rounded back to eight bits: for tests.
     #[cfg(test)]
     pub fn compose(&mut self, buffers: &mut Buffers, light: &Light, pool: &Pool) {
         self.settle(light);
         let hw = buffers.fb.width;
         let this = &*self;
         rows_dealt1(&mut buffers.fb.pixels, hw, DIV, pool, &|first, pixels| {
+            let mut deep = vec![[0u16; 4]; hw];
             for (r, row) in pixels.chunks_mut(hw).enumerate() {
-                this.blend(first + r, row);
+                super::finish::deepen(row, &mut deep);
+                this.blend(first + r, &mut deep);
+                // Rounded back to eight bits, for the tests to read.
+                for (p, d) in row.iter_mut().zip(&deep) {
+                    let c = |v: u16| (u32::from(v) + 128) >> 8;
+                    *p = 0xff00_0000
+                        | c(d[finish::RED]).min(255) << 16
+                        | c(d[finish::GREEN]).min(255) << 8
+                        | c(d[finish::BLUE]).min(255);
+                }
             }
         });
     }
@@ -421,49 +432,41 @@ fn active(l: &[i32; 4]) -> bool {
     l[3] > SKIP_VEIL || l[0] + l[1] + l[2] > SKIP_ADD
 }
 
-/// Lays one half-resolution row under the fog and glow between two quarter-resolution rows
-/// `a` and `b` (light added and veil, fixed point), `wy` eighths of the way to `b`: each pixel
-/// between its two nearest points along, with the ordered dither and the peak `cap` (integer
-/// luma). Spans of DIV pixels between two points that change nothing visible are skipped
-/// whole.
-fn blend_row(
-    row: &mut [u32],
-    (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
-    dither: &[i32; 8],
-    cap: i32,
-) {
+/// Lays one deep half-resolution row under the fog and glow between two quarter-resolution
+/// rows `a` and `b` (light added and veil, fixed point), `wy` eighths of the way to `b`: each
+/// pixel between its two nearest points along, under the peak `cap` (integer luma). Spans of
+/// DIV pixels between two points that change nothing visible are skipped whole.
+fn blend_row(row: &mut [[u16; 4]], (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32), cap: i32) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sse4.1") {
         // SAFETY: the processor has SSE4.1.
-        unsafe { blend_row_sse(row, (a, b, wy), dither, cap) };
+        unsafe { blend_row_sse(row, (a, b, wy), cap) };
         return;
     }
-    blend_cells(row, (a, b, wy), dither, cap, span_scalar);
+    blend_cells(row, (a, b, wy), cap, span_scalar);
 }
 
 /// [`blend_row`] compiled for SSE4.1, its spans inlined.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 unsafe fn blend_row_sse(
-    row: &mut [u32],
+    row: &mut [[u16; 4]],
     (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
-    dither: &[i32; 8],
     cap: i32,
 ) {
-    blend_cells(row, (a, b, wy), dither, cap, |pixels, l, at, cap| {
+    blend_cells(row, (a, b, wy), cap, |pixels, l, cap| {
         // SAFETY: as the caller's.
-        unsafe { span_sse(pixels, l, at, cap) }
+        unsafe { span_sse(pixels, l, cap) }
     });
 }
 
 /// [`blend_row`]'s walk over the quarter-resolution points, each span of pixels laid by `span`.
 #[inline(always)]
 fn blend_cells(
-    row: &mut [u32],
+    row: &mut [[u16; 4]],
     (a, b, wy): (&[[i32; 4]], &[[i32; 4]], i32),
-    dither: &[i32; 8],
     cap: i32,
-    span: impl Fn(&mut [u32], ([i32; 4], [i32; 4]), (usize, &[i32; 8]), Option<i32>),
+    span: impl Fn(&mut [[u16; 4]], ([i32; 4], [i32; 4]), Option<i32>),
 ) {
     let hw = row.len();
     let last = a.len() - 1;
@@ -473,8 +476,8 @@ fn blend_cells(
     };
     let mut left = down(0);
     if active(&left) {
-        for x in 0..half.min(hw) {
-            blend_pixel(&mut row[x], left, dither[x & 7], cap);
+        for p in &mut row[..half.min(hw)] {
+            blend_pixel(p, left, cap);
         }
     }
     for x0 in 0..=last {
@@ -489,42 +492,32 @@ fn blend_cells(
         if first < hw {
             let end = (first + DIV).min(hw);
             let l1 = if x0 == last { l0 } else { l1 };
-            span(
-                &mut row[first..end],
-                (l0, l1),
-                (first, dither),
-                capped.then_some(cap),
-            );
+            span(&mut row[first..end], (l0, l1), capped.then_some(cap));
         }
     }
 }
 
 /// Whether light added and veil `l` can never lift a pixel past `cap`, nor past its own luma
 /// where that is higher, whatever the pixel: the light added is under the veil's share of the
-/// cap by more than the dither and the roundings can make up, here or anywhere between two
-/// such points.
+/// cap by more than the roundings and a step's dither can make up, here or anywhere between
+/// two such points.
 #[inline]
 fn under_cap(l: &[i32; 4], cap: i32) -> bool {
-    // In the blend's integer luma: the light added, the dither's most and the mix's floors.
+    // In the blend's integer luma: the light added, a step's most and the mix's floors.
     let added = i64::from(77 * l[0] + 150 * l[1] + 29 * l[2]) + 255 * 256 + 128;
     added * 256 <= i64::from(l[3].clamp(0, 65_536)) * i64::from(cap)
 }
 
-/// A span of up to DIV pixels from row column `first` under the light and veil eased from
-/// `l0` to `l1` along it, under `cap` if the cap may bite ([`blend_pixel`]), else as
-/// [`blend_free`]. The SSE4.1 spans lay the same bytes.
-fn span_scalar(
-    pixels: &mut [u32],
-    (l0, l1): ([i32; 4], [i32; 4]),
-    (first, dither): (usize, &[i32; 8]),
-    cap: Option<i32>,
-) {
+/// A span of up to DIV pixels under the light and veil eased from `l0` to `l1` along it,
+/// under `cap` if the cap may bite ([`blend_pixel`]), else as [`blend_free`]. The SSE4.1
+/// spans lay the same values.
+fn span_scalar(pixels: &mut [[u16; 4]], (l0, l1): ([i32; 4], [i32; 4]), cap: Option<i32>) {
     for (q, p) in pixels.iter_mut().enumerate() {
         let wq = (2 * q + 1) as i32;
         let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
         match cap {
-            Some(cap) => blend_pixel(p, l, dither[(first + q) & 7], cap),
-            None => blend_free(p, l, dither[(first + q) & 7]),
+            Some(cap) => blend_pixel(p, l, cap),
+            None => blend_free(p, l),
         }
     }
 }
@@ -535,15 +528,10 @@ fn span_scalar(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 #[inline]
-unsafe fn span_sse(
-    pixels: &mut [u32],
-    (l0, l1): ([i32; 4], [i32; 4]),
-    (first, dither): (usize, &[i32; 8]),
-    cap: Option<i32>,
-) {
+unsafe fn span_sse(pixels: &mut [[u16; 4]], (l0, l1): ([i32; 4], [i32; 4]), cap: Option<i32>) {
     use std::arch::x86_64::*;
     if pixels.len() < 4 {
-        span_scalar(pixels, (l0, l1), (first, dither), cap);
+        span_scalar(pixels, (l0, l1), cap);
         return;
     }
     let w = _mm_setr_epi32(1, 3, 5, 7);
@@ -558,30 +546,22 @@ unsafe fn span_sse(
         _mm_set1_epi32(65_536),
     );
     let keep = _mm_sub_epi32(_mm_set1_epi32(65_536), veil);
-    let d = _mm_setr_epi32(
-        dither[first & 7],
-        dither[(first + 1) & 7],
-        dither[(first + 2) & 7],
-        dither[(first + 3) & 7],
-    );
-    // SAFETY: the span holds at least four pixels.
-    let was = unsafe { _mm_loadu_si128(pixels.as_ptr().cast()) };
-    let byte = _mm_set1_epi32(0xff);
+    // What was there, whole 8-bit steps: a lane a pixel, a register a channel.
+    let was = |c: usize| {
+        _mm_setr_epi32(
+            i32::from(pixels[0][c] >> 8),
+            i32::from(pixels[1][c] >> 8),
+            i32::from(pixels[2][c] >> 8),
+            i32::from(pixels[3][c] >> 8),
+        )
+    };
+    let (wr, wg, wb) = (was(finish::RED), was(finish::GREEN), was(finish::BLUE));
+    let zero = _mm_setzero_si128();
     let channel = |was: __m128i, c: usize| {
         let kept = _mm_srai_epi32::<8>(_mm_mullo_epi32(was, keep));
-        _mm_srai_epi32::<8>(_mm_add_epi32(_mm_add_epi32(kept, ease(c)), d))
+        _mm_max_epi32(_mm_add_epi32(kept, ease(c)), zero)
     };
-    let (wr, wg, wb) = (
-        _mm_and_si128(_mm_srli_epi32::<16>(was), byte),
-        _mm_and_si128(_mm_srli_epi32::<8>(was), byte),
-        _mm_and_si128(was, byte),
-    );
-    let zero = _mm_setzero_si128();
-    let (r, g, b) = (
-        _mm_max_epi32(channel(wr, 0), zero),
-        _mm_max_epi32(channel(wg, 1), zero),
-        _mm_max_epi32(channel(wb, 2), zero),
-    );
+    let (r, g, b) = (channel(wr, 0), channel(wg, 1), channel(wb, 2));
     let mut bitten = 0;
     if let Some(cap) = cap {
         let luma = |r, g, b| {
@@ -593,63 +573,64 @@ unsafe fn span_sse(
                 _mm_mullo_epi32(b, _mm_set1_epi32(29)),
             )
         };
-        let limit = _mm_max_epi32(_mm_set1_epi32(cap), luma(wr, wg, wb));
+        let limit = _mm_slli_epi32::<8>(_mm_max_epi32(_mm_set1_epi32(cap), luma(wr, wg, wb)));
         bitten = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(luma(r, g, b), limit)));
     }
-    let most = _mm_set1_epi32(255);
-    let out = _mm_or_si128(
-        _mm_or_si128(
-            _mm_slli_epi32::<16>(_mm_min_epi32(r, most)),
-            _mm_slli_epi32::<8>(_mm_min_epi32(g, most)),
-        ),
-        _mm_or_si128(
-            _mm_min_epi32(b, most),
-            _mm_set1_epi32(0xff00_0000_u32 as i32),
-        ),
-    );
-    let mut lit = [0u32; 4];
-    // SAFETY: four lanes into four pixels.
-    unsafe { _mm_storeu_si128(lit.as_mut_ptr().cast(), out) };
-    for (q, (p, lit)) in pixels.iter_mut().zip(lit).enumerate().take(4) {
+    let top = _mm_set1_epi32(finish::TOP);
+    let mut lit = [[0i32; 4]; 3];
+    // SAFETY: four lanes into four values, a channel each.
+    unsafe {
+        _mm_storeu_si128(lit[0].as_mut_ptr().cast(), _mm_min_epi32(r, top));
+        _mm_storeu_si128(lit[1].as_mut_ptr().cast(), _mm_min_epi32(g, top));
+        _mm_storeu_si128(lit[2].as_mut_ptr().cast(), _mm_min_epi32(b, top));
+    }
+    for (q, p) in pixels.iter_mut().enumerate().take(4) {
         if bitten & (1 << q) != 0 {
             let wq = (2 * q + 1) as i32;
             let l = std::array::from_fn(|c| (l0[c] * (8 - wq) + l1[c] * wq) >> 3);
-            blend_pixel(p, l, dither[(first + q) & 7], cap.unwrap_or(0));
+            blend_pixel(p, l, cap.unwrap_or(0));
         } else {
-            *p = lit;
+            p[finish::RED] = lit[0][q] as u16;
+            p[finish::GREEN] = lit[1][q] as u16;
+            p[finish::BLUE] = lit[2][q] as u16;
         }
     }
 }
 
 /// [`blend_pixel`] where [`under_cap`] says the cap cannot bite.
 #[inline(always)]
-fn blend_free(p: &mut u32, l: [i32; 4], d: i32) {
-    let px = *p as i32;
-    let (wr, wg, wb) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+fn blend_free(p: &mut [u16; 4], l: [i32; 4]) {
     let keep = 65_536 - l[3].clamp(0, 65_536);
-    let r = ((((wr * keep) >> 8) + l[0] + d) >> 8).clamp(0, 255);
-    let g = ((((wg * keep) >> 8) + l[1] + d) >> 8).clamp(0, 255);
-    let b = ((((wb * keep) >> 8) + l[2] + d) >> 8).clamp(0, 255);
-    *p = 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    for (c, at) in [finish::RED, finish::GREEN, finish::BLUE]
+        .into_iter()
+        .enumerate()
+    {
+        let was = i32::from(p[at] >> 8);
+        p[at] = (((was * keep) >> 8) + l[c]).clamp(0, finish::TOP) as u16;
+    }
 }
 
-/// One pixel under light added and veil `l` (fixed point), dithered by `d`, under `cap`.
+/// One deep pixel under light added and veil `l` (fixed point), under `cap`: its luma no
+/// higher than the cap, or its own if that was higher.
 #[inline(always)]
-fn blend_pixel(p: &mut u32, l: [i32; 4], d: i32, cap: i32) {
-    let px = *p as i32;
-    let (wr, wg, wb) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff);
+fn blend_pixel(p: &mut [u16; 4], l: [i32; 4], cap: i32) {
+    let (wr, wg, wb) = (
+        i32::from(p[finish::RED] >> 8),
+        i32::from(p[finish::GREEN] >> 8),
+        i32::from(p[finish::BLUE] >> 8),
+    );
     let keep = 65_536 - l[3].clamp(0, 65_536);
-    let mut r = ((((wr * keep) >> 8) + l[0] + d) >> 8).max(0);
-    let mut g = ((((wg * keep) >> 8) + l[1] + d) >> 8).max(0);
-    let mut b = ((((wb * keep) >> 8) + l[2] + d) >> 8).max(0);
-    let lum = 77 * r + 150 * g + 29 * b;
-    let limit = cap.max(77 * wr + 150 * wg + 29 * wb);
+    let mut out: [i64; 3] =
+        std::array::from_fn(|c| i64::from((([wr, wg, wb][c] * keep) >> 8) + l[c]).max(0));
+    let lum = 77 * out[0] + 150 * out[1] + 29 * out[2];
+    let limit = 256 * i64::from(cap.max(77 * wr + 150 * wg + 29 * wb));
     if lum > limit {
-        r = r * limit / lum;
-        g = g * limit / lum;
-        b = b * limit / lum;
+        out = out.map(|v| v * limit / lum);
     }
-    *p = 0xff00_0000 | (r.min(255) as u32) << 16 | (g.min(255) as u32) << 8 | b.min(255) as u32;
+    let top = i64::from(finish::TOP);
+    p[finish::RED] = out[0].min(top) as u16;
+    p[finish::GREEN] = out[1].min(top) as u16;
+    p[finish::BLUE] = out[2].min(top) as u16;
 }
 
 #[cfg(test)]
@@ -905,54 +886,47 @@ mod tests {
         assert!((mean_luma(&buffers) - before).abs() < 0.002);
     }
 
-    fn copy(fb: &crate::skyfall::fb::Fb) -> crate::skyfall::fb::Fb {
-        crate::skyfall::fb::Fb {
-            width: fb.width,
-            height: fb.height,
-            pixels: fb.pixels.clone(),
-        }
-    }
-
     #[test]
-    fn the_fog_laid_on_as_the_frame_is_doubled_is_the_fog_laid_over_it() {
+    fn the_fog_laid_on_in_the_finish_is_the_fog_laid_over_the_frame() {
         let light = sky::light(-25.0, 30.0);
         let (buffers, mut fog) = marched(&light);
         assert!(fog.mean_veil() > 0.01);
-        let (width, height) = (buffers.fb.width * 2, buffers.fb.height * 2 - 1);
-        let pool = Pool::new(3);
-        // Laid over the frame, then doubled.
-        let mut over = copy(&buffers.fb);
-        let mut whole = Buffers::new();
-        whole.fit(width, height);
-        whole.fb.pixels.copy_from_slice(&over.pixels);
-        fog.compose(&mut whole, &light, &pool);
-        over.pixels.copy_from_slice(&whole.fb.pixels);
-        let mut want = vec![0u8; width * height * 4];
-        crate::garden::render::upscale(&over, &mut want, width, height, &pool);
-        // Laid on row by row as it is doubled.
-        let mut fb = copy(&buffers.fb);
-        let mut got = vec![0u8; width * height * 4];
         fog.settle(&light);
-        let this = &fog;
-        crate::garden::render::upscale_finishing::<u8, u8>(
-            (&mut fb, &mut got),
-            (width, height),
-            &pool,
-            (&mut [], &mut [], 0),
-            &|first, rows, _| {
-                for (r, row) in rows.chunks_mut(buffers.fb.width).enumerate() {
-                    this.blend(first + r, row);
+        let (hw, hh) = (buffers.fb.width, buffers.fb.height);
+        let (width, height) = (hw * 2, hh * 2 - 1);
+        let noise = finish::blue_noise();
+        // Laid over the frame row by row, deep, then each canvas row packed from it.
+        let mut want = vec![0u8; width * height * 4];
+        let mut deep = vec![[0u16; 4]; hw];
+        for y in 0..hh {
+            finish::deepen(&buffers.fb.pixels[y * hw..(y + 1) * hw], &mut deep);
+            fog.blend(y, &mut deep);
+            for k in 0..2 {
+                let at = (2 * y + k) * width * 4;
+                if let Some(out) = want.get_mut(at..at + width * 4) {
+                    finish::pack_row(&deep, noise, 2 * y + k, out);
                 }
+            }
+        }
+        // Laid on in the finish, on three threads.
+        let mut got = vec![0u8; width * height * 4];
+        let mut scratch = vec![[0u16; 4]; crate::garden::render::MOST_FINISH * hw];
+        let this = &fog;
+        crate::garden::render::finish_frame::<u8, u8>(
+            (&buffers.fb, &mut got),
+            (width, height),
+            &Pool::new(3),
+            (&mut [], &mut [], 0),
+            (&finish::Grade::identity(), noise, &mut scratch),
+            &|y, _, row, deep, _| {
+                finish::deepen(row, deep);
+                this.blend(y, deep);
             },
         );
         assert!(got == want);
-        assert!(
-            got != {
-                let mut bare = vec![0u8; width * height * 4];
-                crate::garden::render::upscale(&buffers.fb, &mut bare, width, height, &pool);
-                bare
-            }
-        );
+        let mut bare = vec![0u8; width * height * 4];
+        crate::garden::render::upscale(&buffers.fb, &mut bare, width, height, &Pool::new(1));
+        assert!(got != bare);
     }
 
     #[test]
@@ -969,17 +943,35 @@ mod tests {
                 veil,
             ];
             let cap = (rng.range(0.1, 0.33) * 65_280.0) as i32;
-            let pixel = 0xff00_0000 | (rng.below(1 << 24) as u32);
-            let d = rng.below(256) as i32;
+            let pixel = [0; 4].map(|_: u16| (rng.below(256) << 8) as u16);
             if under_cap(&l, cap) {
                 free += 1;
                 let (mut a, mut b) = (pixel, pixel);
-                blend_pixel(&mut a, l, d, cap);
-                blend_free(&mut b, l, d);
-                assert_eq!(a, b, "{l:?} cap {cap} pixel {pixel:x} dither {d}");
+                blend_pixel(&mut a, l, cap);
+                blend_free(&mut b, l);
+                assert_eq!(a, b, "{l:?} cap {cap} pixel {pixel:?}");
             }
         }
         assert!(free > 20_000, "only {free} cases free of the cap");
+    }
+
+    #[test]
+    fn the_cap_holds_a_lifted_pixel_to_the_peak_and_leaves_a_brighter_one_its_own() {
+        let cap = (0.2 * 65_280.0) as i32;
+        let luma = |p: [u16; 4]| {
+            (77 * i64::from(p[finish::RED])
+                + 150 * i64::from(p[finish::GREEN])
+                + 29 * i64::from(p[finish::BLUE])) as f32
+                / (256.0 * 65_280.0)
+        };
+        // Dark ground under a lot of light: lifted to the cap and no further, deep.
+        let mut p = [10 << 8, 12 << 8, 14 << 8, 0];
+        blend_pixel(&mut p, [40_000, 40_000, 40_000, 0], cap);
+        assert!((luma(p) - 0.2).abs() < 0.001, "{}", luma(p));
+        // A pixel already past the cap keeps its own light, however much is added.
+        let mut q = [120 << 8, 120 << 8, 120 << 8, 0];
+        blend_pixel(&mut q, [40_000, 40_000, 40_000, 0], cap);
+        assert!((luma(q) - 120.0 / 255.0).abs() < 0.002, "{}", luma(q));
     }
 
     #[test]
@@ -994,12 +986,12 @@ mod tests {
             *f = [((i % w) * 4 * 256) as i32, 0, 0, 0];
         }
         fog.settle(&sky::light(-25.0, 30.0));
-        let mut row = vec![0xff00_0000u32; w * DIV];
+        let mut row = vec![[0u16; 4]; w * DIV];
         fog.blend(9, &mut row);
         for (x, p) in row.iter().enumerate().take((w - 2) * DIV).skip(DIV) {
             let want = 4.0 * ((x as f32 + 0.5) / DIV as f32 - 0.5);
-            let red = ((p >> 16) & 0xff) as f32;
-            assert!((red - want).abs() <= 1.5, "{x}: {red} against {want}");
+            let red = f32::from(p[finish::RED]) / 256.0;
+            assert!((red - want).abs() <= 0.5, "{x}: {red} against {want}");
         }
     }
 
@@ -1021,11 +1013,10 @@ mod tests {
     }
 
     #[test]
-    fn the_fast_blend_lays_the_same_bytes_as_the_plain_one() {
+    fn the_fast_blend_lays_the_same_values_as_the_plain_one() {
         let mut rng = Rng::new(9);
         let qw = 13;
         for k in 0..600 {
-            let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, k) * 256.0) as i32);
             // Light added and veil, some cells clear, some past the cap, some faint.
             let light = |rng: &mut Rng| -> [i32; 4] {
                 let scale = [0.0, 3_000.0, 70_000.0][rng.below(3)];
@@ -1042,11 +1033,13 @@ mod tests {
             let wy = (2 * (k % 4) + 1) as i32;
             // Rows ending part-way through a span, and caps low and high.
             let width = qw * DIV - k % 3;
-            let pixels: Vec<u32> = (0..width).map(|_| (rng.unit() * 4.0e9) as u32).collect();
+            let pixels: Vec<[u16; 4]> = (0..width)
+                .map(|_| [0; 4].map(|_: u16| (rng.below(256) << 8) as u16))
+                .collect();
             let cap = [20_000, 50_000, 200_000][k % 3];
             let (mut fast, mut plain) = (pixels.clone(), pixels.clone());
-            blend_row(&mut fast, (&a, &b, wy), &dither, cap);
-            blend_cells(&mut plain, (&a, &b, wy), &dither, cap, span_scalar);
+            blend_row(&mut fast, (&a, &b, wy), cap);
+            blend_cells(&mut plain, (&a, &b, wy), cap, span_scalar);
             assert_eq!(fast, plain, "row {k}");
         }
     }
@@ -1068,8 +1061,9 @@ mod probe {
                 ]
             })
             .collect();
-        let dither: [i32; 8] = std::array::from_fn(|x| (bayer_threshold(x, 3) * 256.0) as i32);
-        let mut row: Vec<u32> = (0..960u32).map(|x| 0xff20_3040 + x).collect();
+        let mut row: Vec<[u16; 4]> = (0..960u16)
+            .map(|x| [0x2000, 0x3000, 0x4000 + (x << 4), 0])
+            .collect();
         for (cap, plain) in [
             (i32::MAX / 2, false),
             (60_000, false),
@@ -1087,9 +1081,9 @@ mod probe {
                         3,
                     );
                     if plain {
-                        blend_cells(&mut row, ab, &dither, cap, span_scalar);
+                        blend_cells(&mut row, ab, cap, span_scalar);
                     } else {
-                        blend_row(&mut row, ab, &dither, cap);
+                        blend_row(&mut row, ab, cap);
                     }
                 }
             }

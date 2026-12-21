@@ -15,7 +15,7 @@ use std::{
 
 use super::{
     camera::{Drift, Pose},
-    clouds,
+    clouds, finish,
     flora::Segment,
     heavens::{self, SkyGlow},
     lights,
@@ -1234,28 +1234,32 @@ pub fn upscale(fb: &Fb, canvas: &mut [u8], width: usize, height: usize, pool: &P
     });
 }
 
-/// Half-resolution rows a chunk of [`upscale_finishing`] at the least: two quarter-resolution
+/// Half-resolution rows a chunk of [`finish_frame`] at the least: two quarter-resolution
 /// rows, so a chunk holds whole blocks of the bloom's gather.
 const FINISH_ROWS: usize = 8;
-/// The most chunks [`upscale_finishing`] deals out.
-const MOST_FINISH: usize = 192;
+/// The most chunks [`finish_frame`] deals out.
+pub const MOST_FINISH: usize = 192;
 
-/// What [`upscale_finishing`] runs on each chunk before doubling it: its first half-resolution
-/// row, its rows, and its share of the two quarter-resolution buffers.
-pub type Finish<'a, A, B> = dyn Fn(usize, &mut [u32], (&mut [A], &mut [B])) + Sync + 'a;
+/// What [`finish_frame`] runs on each half-resolution row before it is graded and doubled:
+/// the row's index, its index in its chunk, the row, the deep row to fill from it (the fog
+/// laid on, nothing rounded), and the chunk's share of the two quarter-resolution buffers.
+pub type FinishRow<'a, A, B> =
+    dyn Fn(usize, usize, &[u32], &mut [[u16; 4]], (&mut [A], &mut [B])) + Sync + 'a;
 
-/// As [`upscale`], but in chunks of whole half-resolution rows dealt as the shares come free,
-/// each first
-/// finished by `finish` (the fog laid on, the glow gathered) while it is at hand, then
-/// doubled. `quarter` are two buffers of quarter-resolution rows `quarter_width` wide, handed
-/// out alongside: a chunk of half-resolution rows gets the quarter-resolution rows they fall
-/// in. Either may be empty.
-pub fn upscale_finishing<A: Send, B: Send>(
-    (fb, canvas): (&mut Fb, &mut [u8]),
+/// The frame's finish, in one pass over the canvas: chunks of whole half-resolution rows
+/// dealt as the shares come free, each row made deep by `each` (the glow gathered, the fog,
+/// bloom and shafts laid on) while it is at hand, graded by `grade`, then doubled onto the
+/// canvas with each canvas pixel dithered to eight bits by `noise`. `quarter` are two
+/// buffers of quarter-resolution rows `quarter_width` wide, handed out alongside: a chunk of
+/// half-resolution rows gets the quarter-resolution rows they fall in; either may be empty.
+/// `deep` holds a row for each chunk: [`MOST_FINISH`] rows of the half-resolution width.
+pub fn finish_frame<A: Send, B: Send>(
+    (fb, canvas): (&Fb, &mut [u8]),
     (width, height): (usize, usize),
     pool: &Pool,
     (a, b, quarter_width): (&mut [A], &mut [B], usize),
-    finish: &Finish<'_, A, B>,
+    (grade, noise, deep): (&finish::Grade, &finish::BlueNoise, &mut [[u16; 4]]),
+    each: &FinishRow<'_, A, B>,
 ) {
     let (fw, fh) = (fb.width, fb.height);
     if fw == 0 || fh == 0 {
@@ -1265,25 +1269,34 @@ pub fn upscale_finishing<A: Send, B: Send>(
     let rows = FINISH_ROWS * fh.div_ceil(FINISH_ROWS * MOST_FINISH).max(1);
     let quarter = rows / FINISH_ROWS * 2 * quarter_width.max(1);
     let mut canvas = canvas[..row_bytes * height].chunks_mut(2 * rows * row_bytes);
-    let mut pixels = fb.pixels[..fw * fh].chunks_mut(rows * fw);
+    let mut pixels = fb.pixels[..fw * fh].chunks(rows * fw);
     let mut a = a.chunks_mut(quarter);
     let mut b = b.chunks_mut(quarter);
+    let mut deep = deep.chunks_exact_mut(fw);
     let slots: [_; MOST_FINISH] = std::array::from_fn(|_| {
         Mutex::new(
             pixels
                 .next()
                 .zip(canvas.next())
-                .map(|(p, c)| (p, c, a.next(), b.next())),
+                .zip(deep.next())
+                .map(|((p, c), d)| (p, c, d, a.next(), b.next())),
         )
     });
     pool.deal(fh.div_ceil(rows).min(MOST_FINISH), &|_, c| {
-        if let Some((pixels, canvas, a, b)) = take(&slots, c) {
-            finish(
-                c * rows,
-                pixels,
-                (a.unwrap_or_default(), b.unwrap_or_default()),
-            );
-            upscale_rows(pixels, fw, canvas, width, 0);
+        let Some((pixels, canvas, deep, a, b)) = take(&slots, c) else {
+            return;
+        };
+        let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+        for (r, row) in pixels.chunks(fw).enumerate() {
+            let y = c * rows + r;
+            each(y, r, row, deep, (&mut *a, &mut *b));
+            grade.row(deep);
+            for k in 0..2 {
+                let at = (2 * r + k) * row_bytes;
+                if let Some(out) = canvas.get_mut(at..at + row_bytes) {
+                    finish::pack_row(deep, noise, 2 * y + k, out);
+                }
+            }
         }
     });
 }
@@ -1863,7 +1876,10 @@ mod tests {
     }
 
     #[test]
-    fn the_finishing_upscale_finishes_each_row_once_then_doubles_it() {
+    fn the_finish_makes_each_row_deep_once_then_doubles_it() {
+        // With the identity grade and whole 8-bit steps, the finish lays the same bytes as a
+        // plain doubling of what each row was made: the dither changes nothing on a step.
+        let (grade, noise) = (finish::Grade::identity(), finish::blue_noise());
         for (width, height) in [(641usize, 361usize), (64, 2), (1920, 1080)] {
             let (fw, fh) = (width.div_ceil(2), height.div_ceil(2));
             let mut fb = Fb {
@@ -1875,33 +1891,32 @@ mod tests {
                 *p = 0xff00_0000 | (i as u32).wrapping_mul(2_654_435_761) >> 8;
             }
             let qw = fw.div_ceil(4);
-            let copy = |fb: &Fb| Fb {
-                width: fb.width,
-                height: fb.height,
-                pixels: fb.pixels.clone(),
-            };
             let mut counts = vec![0u32; qw * fh.div_ceil(4)];
             let mut opens = vec![0u8; counts.len()];
+            let mut deep = vec![[0u16; 4]; MOST_FINISH * fw];
             for shares in [1, 3, 4] {
-                let mut done = copy(&fb);
+                let mut done = Fb {
+                    width: fw,
+                    height: fh,
+                    pixels: fb.pixels.clone(),
+                };
                 done.pixels.iter_mut().for_each(|p| *p ^= 0x0000_ff00);
                 let mut want = vec![0u8; width * height * 4];
                 upscale(&done, &mut want, width, height, &Pool::new(1));
-                let mut work = copy(&fb);
                 let mut got = vec![0u8; width * height * 4];
                 counts.fill(0);
-                upscale_finishing(
-                    (&mut work, &mut got),
+                finish_frame(
+                    (&fb, &mut got),
                     (width, height),
                     &Pool::new(shares),
                     (&mut counts, &mut opens, qw),
-                    &|first, rows, (counts, _)| {
-                        assert_eq!(first % 8, 0);
-                        for (r, row) in rows.chunks_mut(fw).enumerate() {
-                            row.iter_mut().for_each(|p| *p ^= 0x0000_ff00);
-                            // Each row finds its own quarter-resolution row in the chunk.
-                            counts[r / 4 * qw] += 1;
-                        }
+                    (&grade, noise, &mut deep),
+                    &|y, r, row, deep, (counts, _)| {
+                        assert_eq!((y - r) % 8, 0);
+                        finish::deepen(row, deep);
+                        deep.iter_mut().for_each(|d| d[1] ^= 0xff00);
+                        // Each row finds its own quarter-resolution row in the chunk.
+                        counts[r / 4 * qw] += 1;
                     },
                 );
                 assert!(got == want, "{width}x{height} on {shares}");
