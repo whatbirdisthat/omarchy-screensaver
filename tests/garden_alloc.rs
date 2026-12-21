@@ -1,6 +1,6 @@
-//! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, stones,
-//! ash, glass plants, floating lights, the cracks or a circuit board, the fog, bloom and light
-//! shafts, lines and the clock, by day, at dusk and by night. Its own test binary, so no other
+//! Steady-state walled-garden frames allocate nothing, on one thread or four: sky, land, the
+//! ruin's stones, ash, floating lights, creatures, the fog, bloom and light shafts, the finish's
+//! grade and dither, lines and the clock, by day, at dusk and by night. Its own test binary, so no other
 //! test's allocations land in the count.
 
 use std::{
@@ -8,10 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use omarchy_launch_screensaver::{
-    garden::{Garden, circuit::Floor},
-    options::Options,
-};
+use omarchy_launch_screensaver::{garden::Garden, options::Options};
 
 struct CountingAllocator;
 
@@ -89,27 +86,24 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "by night, the lights aloft"
     );
-    // The creatures among the lights, every event in turn: a swarm, a crossing, a cascade and
-    // the spores, 13 + 3 + 7 + 3 + 10 + 3 + 14 seconds of frames.
+    // The creatures among the lights, and the spores' fall: 14 seconds of frames.
     garden.showcase();
     assert_eq!(
-        allocations(&mut garden, &mut canvas, size, 560),
+        allocations(&mut garden, &mut canvas, size, 200),
         0,
-        "by night, the creatures and their events"
+        "by night, the creatures and the spores"
     );
-    // Positive control: those frames moved and drew the creatures, through every event.
+    // Positive control: those frames moved and drew the creatures, and the spores began.
     let (out, begun) = garden.creatures();
-    assert!(out >= 20, "only {out} creatures out");
-    assert_eq!(begun, 4, "{begun} events begun");
-    // Rain on the glass: the beads, the wet rims, the creatures in shelter.
+    assert!(out >= 8, "only {out} creatures out");
+    assert_eq!(begun, 1, "{begun} events begun");
+    // Rain falling, the creatures in shelter.
     garden.force_rain(3.0);
     assert_eq!(
         allocations(&mut garden, &mut canvas, size, 120),
         0,
         "by night, in the rain"
     );
-    // Positive control: the glass those frames drew was wet.
-    assert!(garden.wetness() > 0.5, "wetness {}", garden.wetness());
     garden.force_rain(0.0);
     // 2027-01-22 23:30 AEDT: a full moon up, its halo and its light on the land.
     garden.pin_time(1800621000.0);
@@ -128,45 +122,15 @@ fn steady_garden_frames_allocate_nothing() {
         0,
         "looking up"
     );
-    // At dusk, with the glass plants close and glowing: on until the eye is among them.
+    // At dusk.
     garden.look(0.0, 0.0, 0.0);
     garden.pin_time(1_797_587_400.0);
-    for _ in 0..200 {
-        if garden.glass_in_view() >= 120 {
-            break;
-        }
-        garden.step(7.0);
-        garden.render(&mut canvas, size.0, size.1, 1).unwrap();
-    }
-    // Positive control: the frames counted draw the glass.
-    let near = garden.glass_in_view();
-    assert!(near >= 120, "only {near} glass segments in view");
+    allocations(&mut garden, &mut canvas, size, 1);
     assert_eq!(
         allocations(&mut garden, &mut canvas, size, 60),
         0,
-        "among the glass at dusk"
+        "at dusk"
     );
-    // Each circuit board in turn, by night: its pieces kept between frames, from a list made
-    // once at its full size.
-    garden.pin_time(1_797_523_200.0);
-    for floor in &Floor::ALL[1..] {
-        garden.set_ground(*floor);
-        allocations(&mut garden, &mut canvas, size, 1);
-        assert_eq!(
-            allocations(&mut garden, &mut canvas, size, 60),
-            0,
-            "by night, the {} board",
-            floor.name()
-        );
-        // Positive control: those frames drew the board.
-        let seen = garden.board_in_view();
-        assert!(
-            seen >= 10,
-            "only {seen} pieces of the {} board",
-            floor.name()
-        );
-    }
-    garden.set_ground(Floor::Cracks);
     // On four threads: the pool was made with them, so a frame spawns nothing.
     garden.set_threads(4);
     garden.pin_time(1_797_559_200.0);
@@ -188,7 +152,6 @@ fn steady_garden_frames_allocate_nothing() {
     assert_eq!(
         allocations(&mut garden, &mut canvas, size, 60),
         0,
-        "on four threads, among the glass at dusk"
+        "on four threads, at dusk"
     );
-    assert!(garden.glass_in_view() > 0);
 }

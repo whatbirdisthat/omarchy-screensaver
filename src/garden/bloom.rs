@@ -1,4 +1,4 @@
-//! Bloom: what glows in the frame (glass rims, sap and hearts, the cracks' inner glow, the
+//! Bloom: what glows in the frame (the ruin's glowing cracks, the creatures' cores, the
 //! floating lights, the Cross and the planets in the sky) gathered from the half-resolution
 //! buffer into a quarter-resolution emissive buffer by a soft bright pass, then blurred
 //! separably, for `fog::compose` to add back as a soft halo under the luma cap.

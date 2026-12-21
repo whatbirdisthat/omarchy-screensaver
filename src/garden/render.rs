@@ -17,8 +17,8 @@ use super::{
     camera::{Drift, Pose},
     clouds,
     flora::Segment,
-    glass,
     heavens::{self, SkyGlow},
+    lights,
     pool::Pool,
     scene::{Ground, Stone, Wall},
     sky::Light,
@@ -1031,7 +1031,7 @@ impl March<'_> {
         // Dark earth in the clearing, the bush beyond near-silhouette.
         let clearing = [64.0f32, 53.0, 44.0].map(|c| c / 128.0);
         let bush = [16.0f32, 20.0, 19.0].map(|c| c / 128.0);
-        let emit = glass::emission(light.altitude);
+        let emit = lights::emission(light.altitude);
         let u = view.across(x as f32 + 0.5);
         let dir = [
             view.forward[0] + view.right[0] * u,
@@ -1349,7 +1349,7 @@ fn ahead(view: &View, stone: &Stone) -> bool {
 /// smoky reflection of the light, and moss light glowing on what faces the sky, at night.
 fn ruin_glow(stone: &Stone, normal: [f32; 3], light: &Light, distance: f32) -> [f32; 3] {
     let lit = stone_lit(stone, normal, light).map(|c| c * RUIN_REFLECT);
-    let emit = glass::emission(light.altitude);
+    let emit = lights::emission(light.altitude);
     let up = normal[1].max(0.0);
     let moss = emit * stone.moss * up * up;
     let own = std::array::from_fn(|i| lit[i] + RUIN_MOSS[i] * moss);
@@ -1682,7 +1682,7 @@ fn lines_in(
     // feet, never across their facets: a little lighter than the face beside the line, and
     // mossy green-grey along the top, so they read as weathered stone and not as crates.
     const R: usize = Stone::RING;
-    let emit = glass::emission(light.altitude);
+    let emit = lights::emission(light.altitude);
     for stone in &wall.stones {
         if !ahead(view, stone) {
             continue;

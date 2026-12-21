@@ -1,26 +1,22 @@
 //! walled-garden: a hillside clearing in the Dandenongs under the real sky, in the weather
-//! happening there now. W2 draws the place: the clearing's ground in the bush, a low, broken
-//! dry-stone wall across it, the sky lit by the real sun at the station, the camera drifting
-//! round at eye height, and the clock. Weather is read and smoothed, not yet drawn.
+//! happening there now, becoming a ruined village of faerie stones. V0 clears the ground: the
+//! bare, misty clearing among the mountain ash, the old broken wall (until V1's village), the
+//! sky lit by the real sun and moon at the station, the floating lights, the hoppers and wisps,
+//! fog, shafts and bloom, the camera drifting round at eye height, and the clock.
 
 pub mod bloom;
 pub mod camera;
-pub mod circuit;
 pub mod clock;
 pub mod clouds;
 pub mod config;
-pub mod cracks;
 pub mod creatures;
 pub mod flora;
 pub mod fog;
 pub mod framelog;
 pub mod gaze;
-pub mod glass;
 pub mod heavens;
 pub mod json;
 pub mod lights;
-pub mod materials;
-pub mod mycelium;
 pub mod pool;
 pub mod rain;
 pub mod render;
@@ -74,18 +70,8 @@ pub struct Garden {
     skyline: Skyline,
     wall: Wall,
     flora: Flora,
-    /// The faerie garden's glass plants.
-    glass: glass::Glass,
-    mycelium: mycelium::Mycelium,
-    /// The mycelium's cracks in view this frame.
-    cracks: cracks::Cracks,
-    /// The ground as a circuit board, the grown one unless `GARDEN_GROUND` chose another or
-    /// the cracks (none), and its pieces in view.
-    board: Option<(circuit::Board, circuit::Glow)>,
     lights: lights::Lights,
     creatures: creatures::Creatures,
-    /// How wet the rain has left the glass, 0..=1: none until the first step.
-    wet: Option<f32>,
     /// The faerie fog, the light shafts through it and the bloom round what glows.
     fog: fog::Fog,
     shafts: shafts::Shafts,
@@ -237,21 +223,7 @@ impl Garden {
         let skyline = Skyline::new(&ground, &drift);
         let wall = Wall::new(seed, &ground, &drift);
         let flora = Flora::new(seed, &ground);
-        let glass = glass::Glass::new(seed, &ground, &drift, &wall, &flora.ash);
-        let mycelium = mycelium::Mycelium::new(seed, &ground);
-        let board = circuit::Board::new(
-            circuit::Floor::from_env(),
-            seed,
-            &ground,
-            &wall,
-            &glass.plants,
-            &mycelium,
-        )
-        .map(|board| {
-            let glow = circuit::Glow::new(&board);
-            (board, glow)
-        });
-        let fog = fog::Fog::new(seed, &ground, glass.plant_spots());
+        let fog = fog::Fog::new(seed, &ground, std::iter::empty());
         let heavens =
             heavens::Heavens::new(observation.lat, observation.lon, config.constellations);
         let real = system_time();
@@ -266,6 +238,8 @@ impl Garden {
             (None, None) => real,
         };
         let showcase = std::env::var("GARDEN_SHOWCASE").is_ok_and(|v| v.trim() == "1");
+        // `GARDEN_SHOWCASE=1`: every event within the first minute, for live showings.
+        let creatures = creatures::Creatures::new(seed, showcase, &wall);
         Self {
             seed,
             time: 0.0,
@@ -283,14 +257,8 @@ impl Garden {
             skyline,
             wall,
             flora,
-            glass,
-            cracks: cracks::Cracks::new(&mycelium),
-            board,
-            mycelium,
             lights: lights::Lights::new(seed),
-            // `GARDEN_SHOWCASE=1`: every event within the first minute, for live showings.
-            creatures: creatures::Creatures::new(seed, showcase),
-            wet: None,
+            creatures,
             fog,
             shafts: shafts::Shafts::new(),
             bloom: bloom::Bloom::new(),
@@ -432,11 +400,6 @@ impl Garden {
         });
     }
 
-    /// How many glass segments the last frame drew.
-    pub fn glass_in_view(&self) -> usize {
-        self.glass.ready()
-    }
-
     /// How many floating lights are aloft now: embers, pollen and fireflies together.
     /// The fog's mean veil over the last frame, and how much glow its bloom gathered: for
     /// tests.
@@ -476,53 +439,12 @@ impl Garden {
             self.source = Source::Feed;
         }
         self.weather.step(dt);
-        // The glass wets within half a minute of rain and dries over minutes once it stops; a
-        // garden that starts in the rain starts wet.
-        let rain = self.weather.current.rain_mm_h.max(0.0);
-        let target = 1.0 - (-rain / 1.2).exp();
-        self.wet = Some(match self.wet {
-            None => target,
-            Some(wet) => {
-                let pace = if target > wet {
-                    1.0 / 20.0
-                } else {
-                    1.0 / 240.0
-                };
-                wet + (target - wet) * (dt as f32 * pace).min(1.0)
-            }
-        });
     }
 
     /// Sets the rain to `mm_h` millimetres an hour, now and from here on: for tests.
-    /// The ground's look from now, as `GARDEN_GROUND` would choose it at the start.
-    pub fn set_ground(&mut self, floor: circuit::Floor) {
-        self.board = circuit::Board::new(
-            floor,
-            self.seed,
-            &self.ground,
-            &self.wall,
-            &self.glass.plants,
-            &self.mycelium,
-        )
-        .map(|board| {
-            let glow = circuit::Glow::new(&board);
-            (board, glow)
-        });
-    }
-
-    /// How many pieces of the circuit board are in view, none for the cracks: for tests.
-    pub fn board_in_view(&self) -> usize {
-        self.board.as_ref().map_or(0, |(_, glow)| glow.in_view())
-    }
-
     pub fn force_rain(&mut self, mm_h: f32) {
         self.weather.current.rain_mm_h = mm_h;
         self.weather.target.rain_mm_h = mm_h;
-    }
-
-    /// How wet the glass is, 0..=1.
-    pub fn wetness(&self) -> f32 {
-        self.wet.unwrap_or(0.0)
     }
 
     /// The last render's own frame work (ms).
@@ -617,14 +539,6 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::TerrainVertices, &mut sample);
-        // The cracks in the earth in view, or the board, drawn once the frame is doubled.
-        if let Some((board, glow)) = &mut self.board {
-            glow.prepare(&view, &light, board, self.time);
-        } else {
-            self.cracks
-                .prepare(&view, &light, &self.mycelium, self.time);
-        }
-        mark(Stage::ComposeThreads, &mut sample);
         let wind = Wind::new(&self.weather.current, self.time);
         flora::fills(
             &mut self.buffers,
@@ -644,16 +558,9 @@ impl Garden {
             &self.pool,
         );
         mark(Stage::LayerMid, &mut sample);
-        // The glass last of the half-resolution things: it shows what is behind it. A sap
-        // cascade, if the creatures' events have one under way, climbs it.
-        self.glass.cascade = self.creatures.cascade(self.time);
-        self.glass.wet = self.wetness();
-        self.glass.prepare(&view, &light, &wind, self.time, half);
-        self.glass.draw(&mut self.buffers, &self.pool);
-        mark(Stage::LayerHigh, &mut sample);
-        // The floating lights, among the plants.
+        // The floating lights.
         self.lights
-            .update(self.time, &view, &light, &wind, (&self.ground, &self.glass));
+            .update(self.time, &view, &light, &wind, &self.ground);
         self.lights
             .draw(&mut self.buffers, &view, &light, self.time);
         // The creatures among them: their glowing cores now, for the bloom; their shapes once
@@ -664,15 +571,9 @@ impl Garden {
             self.weather.current.wind_kmh,
         );
         let gazing = self.gazing();
-        self.creatures.update(
-            self.time,
-            &view,
-            &light,
-            &wind,
-            (&self.ground, &self.glass, gazing),
-        );
         self.creatures
-            .draw_cores(&mut self.buffers, &view, &light, self.time);
+            .update(self.time, &view, &light, &wind, (&self.ground, gazing));
+        self.creatures.draw_cores(&mut self.buffers, &view, &light);
         self.creatures.prepare(&view, (width, height), self.time);
         let mut creatures_ms = ms(creatures_started);
         mark(Stage::CloudThreads, &mut sample);
@@ -761,23 +662,6 @@ impl Garden {
             self.time,
         );
         mark(Stage::Sun, &mut sample);
-        // The cracks in the earth, crisp over the doubled frame, under the stones' outlines
-        // and the limbs.
-        if let Some((_, glow)) = &self.board {
-            glow.draw(
-                canvas,
-                (width, height),
-                (&self.buffers, &self.fog),
-                &self.pool,
-            );
-        } else {
-            self.cracks.draw(
-                canvas,
-                (width, height),
-                (&self.buffers, &self.fog),
-                &self.pool,
-            );
-        }
         let started = Instant::now();
         self.creatures.draw(
             canvas,
@@ -870,10 +754,11 @@ impl Drop for Garden {
 /// Where a stage's time goes in a profile sample, in the order `profile::STAGES` lists them.
 /// The garden reuses skyfall's stage names: gradient is the sky, terrain.fills the land,
 /// terrain.vertices the wall's stones, layer.low the ash trunks, layer.mid the crowns,
-/// layer.high the glass plants, objects.draw the ash limbs made ready, compose+upscale the
+/// layer.high nothing now, objects.draw the ash limbs made ready, compose+upscale the
 /// doubling into the canvas, sun the night sky's points and the moon, terrain.lines the stone
 /// outlines and the limbs, stars the rain, objects.list the clock, clouds the clouds,
-/// clouds.threads the floating lights and compose.threads the mycelium's cracks.
+/// clouds.threads the floating lights and the creatures, and compose.threads the creatures'
+/// lines.
 fn stage_index(stage: Stage) -> usize {
     match stage {
         Stage::Gradient => 0,
@@ -1043,53 +928,6 @@ mod tests {
         assert_eq!(seed(&given, ferny), 5);
     }
 
-    #[test]
-    #[ignore = "a probe: prints GARDEN_AT values with each glass form close in front"]
-    fn probe_close_plants() {
-        let garden = Garden::new(&Options {
-            headless: true,
-            ..Options::default()
-        });
-        for kind in [
-            glass::Kind::Tree,
-            glass::Kind::Fiddlehead,
-            glass::Kind::Bulb,
-            glass::Kind::Mushroom,
-            glass::Kind::Pod,
-            glass::Kind::Reed,
-            glass::Kind::Vine,
-        ] {
-            let mut found = Vec::new();
-            for at in (0..3600).step_by(5) {
-                // After 240 frames at 30 a second.
-                let pose = garden
-                    .drift
-                    .pose(f64::from(at) + 8.0, |x, z| garden.ground.land(x, z));
-                let view = View::new(&pose, 960, 540);
-                let nearest = garden
-                    .glass
-                    .plants
-                    .iter()
-                    // Vines: the swags between ash trunks, which hang high.
-                    .filter(|p| p.kind == kind && (kind != glass::Kind::Vine || p.height > 3.0))
-                    .map(|p| view.camera([p.x, p.y, p.z]))
-                    .filter(|c| c[2] > 1.5 && c[0].abs() < 0.4 * c[2])
-                    .map(|c| c[2])
-                    .fold(f32::MAX, f32::min);
-                if nearest
-                    < if kind == glass::Kind::Vine {
-                        40.0
-                    } else {
-                        12.0
-                    }
-                {
-                    found.push((at, nearest as i32));
-                }
-            }
-            eprintln!("{kind:?}: {found:?}");
-        }
-    }
-
     fn headless_garden(seed: u64) -> Garden {
         let options = Options {
             headless: true,
@@ -1097,39 +935,6 @@ mod tests {
             ..Options::default()
         };
         Garden::new(&options)
-    }
-
-    #[test]
-    fn the_glass_wets_in_the_rain_soon_and_dries_slowly() {
-        let mut garden = headless_garden(1);
-        let rain = |garden: &mut Garden, mm: f32| {
-            garden.weather.current.rain_mm_h = mm;
-            garden.weather.target = garden.weather.current;
-        };
-        // Starting in the rain, it starts wet.
-        rain(&mut garden, 3.0);
-        garden.step(0.1);
-        let soaked = garden.wetness();
-        assert!(soaked > 0.85, "{soaked}");
-        // The rain stops: half a minute on it is still wet, twenty minutes on dry.
-        rain(&mut garden, 0.0);
-        for _ in 0..30 {
-            garden.step(1.0);
-        }
-        assert!(garden.wetness() > 0.75 * soaked, "{}", garden.wetness());
-        for _ in 0..1200 {
-            garden.step(1.0);
-        }
-        assert!(garden.wetness() < 0.05, "{}", garden.wetness());
-        // It rains again: wet within a minute, without a jump in any one frame.
-        rain(&mut garden, 3.0);
-        let mut last = garden.wetness();
-        for _ in 0..1800 {
-            garden.step(1.0 / 30.0);
-            assert!(garden.wetness() - last < 0.01);
-            last = garden.wetness();
-        }
-        assert!(last > 0.8 * soaked, "{last}");
     }
 
     /// The highest the eye looks over one gaze period from 22:00 on a moonless winter night,

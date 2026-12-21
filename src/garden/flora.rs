@@ -1,6 +1,5 @@
 //! The garden's mountain ash, seeded by place and built once, ringing the clearing and filling
-//! the bush: near-silhouettes now, the faerie garden's glass plants (`glass`) glowing under
-//! them. Each frame they are culled to the view and drawn in less detail far off: trunks and
+//! the bush: near-silhouettes now, the far backdrop behind the ruin. Each frame they are culled to the view and drawn in less detail far off: trunks and
 //! crowns as half-resolution fills, limbs as full-resolution Wu lines. Nothing allocates per
 //! frame: the line segments go into a buffer made at build time.
 
@@ -131,14 +130,6 @@ fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
 /// A hash as 0..1.
 fn unit(h: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
-}
-
-pub(super) fn near_any(points: &[[f32; 2]], x: f32, z: f32, metres: f32) -> bool {
-    points.iter().any(|p| {
-        (p[0] - x).abs() < metres
-            && (p[1] - z).abs() < metres
-            && (p[0] - x).hypot(p[1] - z) < metres
-    })
 }
 
 impl Flora {
@@ -362,8 +353,7 @@ fn cluster(tree: &Ash, k: usize, wind: &Wind) -> [f32; 3] {
     ]
 }
 
-/// Ash leaves' albedo, and their limbs': dark, so the ash stand nearly as silhouettes over
-/// the glowing glass.
+/// Ash leaves' albedo, and their limbs': dark, so the ash stand nearly as silhouettes.
 const LEAVES: [f32; 3] = [0.1, 0.125, 0.105];
 const BARK: [f32; 3] = [0.2, 0.19, 0.18];
 

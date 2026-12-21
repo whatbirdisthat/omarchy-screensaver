@@ -1,5 +1,5 @@
-//! Floating lights: embers rising from the glass and the ground, pollen puffed from the plants
-//! in their own sap colours, and fireflies wandering low among them. A fixed pool of small
+//! Floating lights: embers rising from the ground, pollen puffed up from it in a few warm and
+//! rose colours, and fireflies wandering low among them. A fixed pool of small
 //! masses, moved by the real wind; a few dozen of each at night, fewer at gloaming, none by
 //! day. Each is drawn as a soft dot with a tiny core at half resolution, every brightness
 //! change slow: nothing blinks. Nothing allocates per frame.
@@ -7,7 +7,6 @@
 use std::f32::consts::TAU;
 
 use super::{
-    glass::{self, Glass, Kind as Form},
     render::{Buffers, NEAR, View},
     scene::Ground,
     sky::Light,
@@ -32,6 +31,24 @@ const HALO: f32 = 0.05;
 const CORE: f32 = 0.45;
 const EMBER: [f32; 3] = [255.0, 150.0, 60.0];
 const FIREFLY: [f32; 3] = [200.0, 255.0, 120.0];
+/// Pollen's colours: amber, rose, gold and violet, the old glass saps'.
+pub const POLLEN_COLOURS: [[f32; 3]; 4] = [
+    [236.0, 150.0, 44.0],
+    [236.0, 104.0, 140.0],
+    [250.0, 170.0, 90.0],
+    [200.0, 140.0, 230.0],
+];
+/// What still glows by day, of the night's glow.
+const DAY_EMIT: f32 = 0.22;
+
+/// How strongly what glows does, with the sun at `altitude` degrees: DAY_EMIT by day, rising
+/// through the gloaming to full once it is dark.
+pub fn emission(altitude: f32) -> f32 {
+    // Waking from 14 degrees, so it is plainly alight at golden hour, and full by nautical
+    // dusk.
+    let t = ((14.0 - altitude) / 24.0).clamp(0.0, 1.0);
+    DAY_EMIT + (1.0 - DAY_EMIT) * t * t * (3.0 - 2.0 * t)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -68,8 +85,8 @@ pub struct Lights {
 
 /// How much of the pool the dark allows: none by day, some at gloaming, all at night.
 pub fn share(altitude: f32) -> f32 {
-    let e = glass::emission(altitude);
-    let n = ((e - glass::emission(90.0)) / (1.0 - glass::emission(90.0))).clamp(0.0, 1.0);
+    let e = emission(altitude);
+    let n = ((e - emission(90.0)) / (1.0 - emission(90.0))).clamp(0.0, 1.0);
     n * n.sqrt()
 }
 
@@ -110,14 +127,7 @@ impl Lights {
     }
 
     /// Moves the pool on to garden `time`, round `view`'s eye.
-    pub fn update(
-        &mut self,
-        time: f64,
-        view: &View,
-        light: &Light,
-        wind: &Wind,
-        (ground, glass): (&Ground, &Glass),
-    ) {
+    pub fn update(&mut self, time: f64, view: &View, light: &Light, wind: &Wind, ground: &Ground) {
         let dt = self
             .last
             .map_or(0.0, |last| (time - last).clamp(0.0, 0.25) as f32);
@@ -126,11 +136,11 @@ impl Lights {
         self.allowed = [EMBERS, POLLEN, FIREFLIES].map(|n| (n as f32 * k).round() as usize);
         let eye = view.eye;
         let mut seen = [0usize; 3];
-        // Pollen comes in puffs from one plant at a time.
+        // Pollen comes in puffs from one place at a time.
         self.puff_in -= dt;
         let puff = if self.puff_in <= 0.0 {
             self.puff_in = self.rng.range(1.5, 4.0);
-            self.pick_plant(view, glass)
+            Some(self.pick_spot(view, ground))
         } else {
             None
         };
@@ -181,23 +191,20 @@ impl Lights {
         }
     }
 
-    /// A plant near the eye and ahead of it to puff pollen from: where, and its sap colour.
-    fn pick_plant(&mut self, view: &View, glass: &Glass) -> Option<([f32; 3], [f32; 3])> {
-        // From a random start, the first plant that stands near and ahead.
-        let n = glass.plants.len();
-        let from = self.rng.below(n.max(1));
-        for j in 0..n {
-            let k = (from + j) % n;
-            let p = &glass.plants[k];
-            if p.kind == Form::Vine {
-                continue;
-            }
-            let c = view.camera([p.x, p.y, p.z]);
-            if (NEAR_SPAWN..FAR_SPAWN).contains(&c[2]) && c[0].abs() < c[2] * 0.9 + 1.0 {
-                return Some(([p.x, p.y + 0.7 * p.height, p.z], glass.sap_of(k)));
-            }
-        }
-        None
+    /// A place on the ground near the eye and ahead of it to puff pollen from: where, and its
+    /// colour.
+    fn pick_spot(&mut self, view: &View, ground: &Ground) -> ([f32; 3], [f32; 3]) {
+        let d = self.rng.range(NEAR_SPAWN + 1.0, FAR_SPAWN * 0.6);
+        let a = self.rng.range(-0.7, 0.7);
+        let (f, r) = (view.forward, view.right);
+        let l = f[0].hypot(f[2]).max(1e-3);
+        let x = view.eye[0] + d * (f[0] / l * a.cos() + r[0] * a.sin());
+        let z = view.eye[2] + d * (f[2] / l * a.cos() + r[2] * a.sin());
+        let colour = POLLEN_COLOURS[self.rng.below(POLLEN_COLOURS.len())];
+        (
+            [x, ground.surface(x, z) + self.rng.range(0.4, 1.2), z],
+            colour,
+        )
     }
 
     /// Draws the floating lights into the half-resolution frame, behind what stands nearer.
@@ -374,24 +381,14 @@ fn step(m: &mut Mote, dt: f32, wind: &Wind, ground: &Ground, time: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::garden::{
-        camera::{Drift, Pose},
-        flora::Flora,
-        scene::Wall,
-        sky,
-    };
+    use crate::garden::{camera::Pose, sky};
 
-    fn world() -> (Ground, Glass) {
-        let ground = Ground::new(5);
-        let drift = Drift::along(5, f64::from(ground.contour_bearing()));
-        let wall = Wall::new(5, &ground, &drift);
-        let flora = Flora::new(5, &ground);
-        let glass = Glass::new(5, &ground, &drift, &wall, &flora.ash);
-        (ground, glass)
+    fn world() -> Ground {
+        Ground::new(5)
     }
 
     fn run(altitude: f32, seconds: f32) -> (Lights, View, Light) {
-        let (ground, glass) = world();
+        let ground = world();
         let mut lights = Lights::new(5);
         let pose = Pose {
             x: 0.0,
@@ -405,7 +402,7 @@ mod tests {
         let wind = Wind::still();
         let mut t = 0.0;
         while t < seconds as f64 {
-            lights.update(t, &view, &light, &wind, (&ground, &glass));
+            lights.update(t, &view, &light, &wind, &ground);
             t += 1.0 / 30.0;
         }
         (lights, view, light)
@@ -430,7 +427,7 @@ mod tests {
     fn nothing_blinks() {
         // Every mote's brightness changes little from one frame to the next.
         let (mut lights, ..) = run(-25.0, 20.0);
-        let (ground, glass) = world();
+        let ground = world();
         let view = View::new(
             &Pose {
                 x: 0.0,
@@ -471,7 +468,7 @@ mod tests {
             } else {
                 view
             };
-            lights.update(t, &view, &light, &wind, (&ground, &glass));
+            lights.update(t, &view, &light, &wind, &ground);
             for (m, b) in lights.motes.iter().zip(before.iter_mut()) {
                 let now = if m.alive {
                     brightness(m, t as f32)
@@ -488,9 +485,8 @@ mod tests {
     }
 
     #[test]
-    fn embers_rise_and_pollen_takes_its_plants_colour() {
+    fn embers_rise_and_pollen_takes_its_colours() {
         let (lights, ..) = run(-25.0, 30.0);
-        let (ground, glass) = world();
         let embers: Vec<_> = lights
             .motes
             .iter()
@@ -498,43 +494,55 @@ mod tests {
             .collect();
         assert!(!embers.is_empty());
         assert!(embers.iter().all(|m| m.v[1] > 0.0));
-        let saps: Vec<[f32; 3]> = (0..glass.plants.len()).map(|k| glass.sap_of(k)).collect();
         let pollen: Vec<_> = lights
             .motes
             .iter()
             .filter(|m| m.alive && m.kind == Kind::Pollen)
             .collect();
         assert!(!pollen.is_empty());
-        assert!(pollen.iter().all(|m| saps.contains(&m.colour)));
-        let _ = ground;
+        assert!(pollen.iter().all(|m| POLLEN_COLOURS.contains(&m.colour)));
     }
 
     #[test]
     fn the_dots_are_soft_and_their_cores_small() {
-        let (lights, view, light) = run(-25.0, 30.0);
+        let (mut lights, view, light) = run(-25.0, 20.0);
+        let ground = world();
+        let wind = Wind::still();
         let mut buffers = Buffers::new();
         buffers.fit(480, 270);
-        buffers.fb.pixels.fill(0xff08_0a10);
-        buffers.depth.fill(f32::INFINITY);
-        lights.draw(&mut buffers, &view, &light, 30.0);
-        let lit: Vec<f32> = buffers
-            .fb
-            .pixels
-            .iter()
-            .filter(|&&p| p != 0xff08_0a10)
-            .map(|&p| luma([(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32)))
-            .collect();
-        assert!(lit.len() > 30, "{} lit pixels", lit.len());
-        let brightest = lit.iter().copied().fold(0.0, f32::max);
+        // Over twenty frames two seconds apart: how many pixels the dots lit, how many of those
+        // under half their frame's brightest, and the brightest of all.
+        let (mut lit, mut dim, mut brightest) = (0, 0, 0.0f32);
+        let mut t = 20.0;
+        for _ in 0..20 {
+            for _ in 0..60 {
+                t += 1.0 / 30.0;
+                lights.update(t, &view, &light, &wind, &ground);
+            }
+            buffers.fb.pixels.fill(0xff08_0a10);
+            buffers.depth.fill(f32::INFINITY);
+            lights.draw(&mut buffers, &view, &light, t);
+            let frame: Vec<f32> = buffers
+                .fb
+                .pixels
+                .iter()
+                .filter(|&&p| p != 0xff08_0a10)
+                .map(|&p| luma([(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|v| v as f32)))
+                .collect();
+            let top = frame.iter().copied().fold(0.0, f32::max);
+            lit += frame.len();
+            dim += frame.iter().filter(|&&l| l < 0.5 * top).count();
+            brightest = brightest.max(top);
+        }
+        assert!(lit > 300, "{lit} lit pixels");
         // Small cores, and never above the frame's own peaks.
         assert!(brightest <= CORE + 0.01, "core {brightest}");
         assert!(
             brightest <= light.peak.min(0.31) + 0.04,
             "core {brightest} over the peak"
         );
-        // Soft: most of what they light is dimmer than half their brightest.
-        let dim = lit.iter().filter(|&&l| l < 0.5 * brightest).count();
-        assert!(dim * 2 > lit.len(), "{dim} of {} dim", lit.len());
+        // Soft: most of what they light is dimmer than half their frame's brightest.
+        assert!(dim * 2 > lit, "{dim} of {lit} dim");
         // Over something already bright, a dot adds light only up to the ceiling.
         buffers.fb.pixels.fill(0xff50_4840);
         buffers.depth.fill(f32::INFINITY);

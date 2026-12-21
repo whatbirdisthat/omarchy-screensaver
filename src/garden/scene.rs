@@ -1,6 +1,6 @@
 //! The garden's place, built once from the seed: a hillside clearing in the bush, rising to the
-//! east, with a low, broken dry-stone wall across it, and the faint glowing mycelium and moss
-//! light on the clearing's dark earth.
+//! east, with a low, broken dry-stone wall across it, and faint pools of moss light on the
+//! clearing's dark earth.
 //!
 //! World axes: x east, y up, z north, in metres, the clearing's middle at the origin.
 
@@ -10,7 +10,7 @@ use super::camera::Drift;
 use crate::skyfall::noise::{Perlin, Rng};
 
 /// The ground's glow: VEIN_GRID x VEIN_GRID texels VEIN_CELL metres apart, centred on the
-/// clearing, of mycelium veins and pools of moss light; and how many pools.
+/// clearing, of pools of moss light; and how many pools.
 const VEIN_GRID: usize = 768;
 const VEIN_CELL: f32 = 0.125;
 const VEIN_HALF: f32 = VEIN_GRID as f32 * VEIN_CELL / 2.0;
@@ -60,8 +60,7 @@ pub struct Ground {
     glow: Vec<u8>,
 }
 
-/// The ground's glow table: a few soft pools of moss light in the clearing. (The mycelium is
-/// a network of threads of its own.)
+/// The ground's glow table: a few soft pools of moss light in the clearing.
 fn glow_table(rng: &mut Rng) -> Vec<u8> {
     // The draw that seeded the veins' noise, kept so the pools stand where they did.
     let _ = rng.next_u64();

@@ -1,5 +1,5 @@
-//! Faerie fog: a low veil that drifts with the real wind, pooled in the hollows and among
-//! the plants, picking up the colour of the glows near it, with the weather's own fog added
+//! Faerie fog: a low veil that drifts with the real wind, pooled in the hollows (and round any
+//! spots it is given), picking up the colour of the glows near it, with the weather's own fog added
 //! in. Marched at quarter resolution, a few samples a pixel with the height falloff between
 //! them integrated exactly, then laid over the half-resolution buffer together with the bloom
 //! and the light shafts in one threaded pass, under the luma cap so nothing washes out.
