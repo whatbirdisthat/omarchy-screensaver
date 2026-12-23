@@ -11,13 +11,14 @@
 //! at half rate from gaps near two. A frame that missed its vblank teaches nothing, so the
 //! interval cannot creep.
 //!
-//! How half rate is kept can be chosen with `SKYFALL_PRESENT`, to compare them live: `wait`
-//! (the default, as above), `hold` (render on the callback, hold the commit a refresh interval
-//! past it), `now` (render on the callback and commit at once) or `timed` (render on the
-//! callback, and commit asking the compositor, with `wp_commit_timing_v1`, not to show the frame
-//! before a set time after the surface's last shown frame, by default the middle of the second
-//! refresh interval, and `timed:X` X intervals; see [`Timing`]). The display's own account of
-//! each frame, from presentation feedback, is counted by [`Truth`].
+//! How half rate is kept can be chosen with `SKYFALL_PRESENT`: `timed` (the default: render on
+//! the callback, and commit asking the compositor, with `wp_commit_timing_v1`, not to show the
+//! frame before a set time after the surface's last shown frame, by default three quarters of a
+//! refresh interval, and `timed:X` X intervals; see [`Timing`]), `wait` (as above: the fallback
+//! when the compositor cannot do `timed`, or when `timed` misbehaves live; see [`Fault`]),
+//! `hold` (render on the callback, hold the commit a refresh interval past it) or `now` (render
+//! on the callback and commit at once). Only half rate differs between them. The display's own
+//! account of each frame, from presentation feedback, is counted by [`Truth`].
 //!
 //! Live, each change of rate is told on stderr, and the run's pacing at its end.
 
@@ -38,13 +39,19 @@ const LAND: f64 = 1.5;
 /// its frame callback.
 const HOLD_PAST: f64 = 0.0005;
 /// With `timed`, where a half-rate commit asks not to be shown before, in hundredths of a
-/// refresh interval after its surface's last shown frame: the middle of the second interval.
-/// `SKYFALL_PRESENT=timed:X` sets it to X intervals, from 0.5 to 2. A compositor that renders
-/// a commit when its time releases it shows the frame at the next vblank, two after the last;
-/// but on Hyprland as modelled in the tests (from its source and the live run) a released commit
-/// mostly waits for the next vblank to be rendered and shows a vblank later, three after the
-/// last, and an aim under one interval does better. Not yet tried live.
-const STAMP: u16 = 150;
+/// refresh interval after its surface's last shown frame. `SKYFALL_PRESENT=timed:X` sets it to
+/// X intervals, from 0.5 to 2. Hyprland (0.57.2's CommitTiming.cpp) renders a released commit at
+/// the next vblank and shows it a vblank later, so the commit must be released before the vblank
+/// after the last shown frame to show two after it. Tried live on the iMac (seed 7, two minutes
+/// each), frames shown two vblanks apart: 87.8% at 0.75, 80.9% at 0.95, 63.4% at 1.5, against
+/// 72.1% with `wait`; singles 0.5% at 0.75 against 15.3%. The rest, about a tenth, are vblanks
+/// the compositor misses whatever the aim (`wait` shows as many), and the model in the tests
+/// says aiming lower brings singles back without curing them.
+const STAMP: u16 = 75;
+/// With `timed`, commits the display has not answered within `UNANSWERED` this many times in
+/// `GAVE_UP_WITHIN` seconds send the pacer back to `wait`.
+const GAVE_UP: usize = 3;
+const GAVE_UP_WITHIN: f64 = 10.0;
 /// With `timed`, a finished half-rate render waits for the display to answer its surface's last
 /// commit, so that no two frames aim at the same vblank, but no longer than this, in seconds.
 const UNANSWERED: f64 = 0.1;
@@ -79,17 +86,17 @@ pub enum Present {
 }
 
 impl Present {
-    /// The mode `SKYFALL_PRESENT` names: unset is `wait`; `timed` may say where it aims,
+    /// The mode `SKYFALL_PRESENT` names: unset is `timed`; `timed` may say where it aims,
     /// `timed:1.2`; anything else unknown is an error.
     pub fn parse(value: Option<&str>) -> Result<Self, String> {
         let refused = |other: &str| {
             format!("SKYFALL_PRESENT={other} is not wait, hold, now, timed or timed:X (X 0.5 to 2)")
         };
         match value.map(str::trim) {
-            None | Some("wait") => Ok(Self::Wait),
+            None | Some("timed") => Ok(Self::Timed(STAMP)),
+            Some("wait") => Ok(Self::Wait),
             Some("hold") => Ok(Self::Hold),
             Some("now") => Ok(Self::Now),
-            Some("timed") => Ok(Self::Timed(STAMP)),
             Some(other) => match other.strip_prefix("timed:").map(str::parse::<f64>) {
                 Some(Ok(x)) if (0.5..=2.0).contains(&x) => {
                     Ok(Self::Timed((x * 100.0).round() as u16))
@@ -104,8 +111,52 @@ impl Present {
             Self::Wait => "wait".to_owned(),
             Self::Hold => "hold".to_owned(),
             Self::Now => "now".to_owned(),
-            Self::Timed(STAMP) => "timed".to_owned(),
             Self::Timed(at) => format!("timed:{:.2}", f64::from(at) / 100.0),
+        }
+    }
+
+    /// The mode for `SKYFALL_PRESENT`'s `value` on a compositor with or without commit timing
+    /// and presentation feedback, and why: `default`, `SKYFALL_PRESENT`, or `fallback: …` to
+    /// `wait` when `timed` cannot be done there or the value is not a mode.
+    pub fn choose(value: Option<&str>, commit_timing: bool, presentation: bool) -> (Self, String) {
+        let asked = if value.is_some() {
+            "SKYFALL_PRESENT"
+        } else {
+            "default"
+        };
+        match Self::parse(value) {
+            Err(error) => (Self::Wait, format!("fallback: {error}")),
+            Ok(Self::Timed(_)) if !commit_timing => {
+                (Self::Wait, "fallback: no commit_timing".to_owned())
+            }
+            Ok(Self::Timed(_)) if !presentation => {
+                (Self::Wait, "fallback: no wp_presentation".to_owned())
+            }
+            Ok(present) => (present, asked.to_owned()),
+        }
+    }
+}
+
+/// What sends `timed` back to `wait` for the rest of a run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    /// The presentation clock is not the client's CLOCK_MONOTONIC.
+    Clock,
+    /// A frame was shown before its not-before time.
+    Early,
+    /// A timed commit was discarded.
+    Discarded,
+    /// The display left `GAVE_UP` commits unanswered within `GAVE_UP_WITHIN` seconds.
+    Unanswered,
+}
+
+impl Fault {
+    fn why(self) -> &'static str {
+        match self {
+            Self::Clock => "the presentation clock is not CLOCK_MONOTONIC",
+            Self::Early => "a frame was shown before its not-before time",
+            Self::Discarded => "a timed commit was discarded",
+            Self::Unanswered => "the display left 3 commits unanswered within 10 s",
         }
     }
 }
@@ -214,6 +265,8 @@ pub struct Pacer {
     tally: Tally,
     /// Render times.
     renders: Bins<128>,
+    /// With `timed`, when the display last left commits unanswered, latest first.
+    gave_up: [Option<Instant>; GAVE_UP - 1],
 }
 
 /// The run's pacing so far, for the end line.
@@ -262,7 +315,36 @@ impl Pacer {
             last_callback: None,
             tally: Tally::default(),
             renders: Bins::new(0.0, 0.5),
+            gave_up: [None; GAVE_UP - 1],
         }
+    }
+
+    /// `timed` went wrong: keeps half rate by `wait` for the rest of the run, saying why once.
+    /// True if this sent it back; a pacer not on `timed` is left alone.
+    pub fn fault(&mut self, fault: Fault) -> bool {
+        let Present::Timed(_) = self.present else {
+            return false;
+        };
+        if self.log {
+            eprintln!(
+                "skyfall present: mode=wait (fallback from {}: {})",
+                self.present.name(),
+                fault.why()
+            );
+        }
+        self.present = Present::Wait;
+        true
+    }
+
+    /// With `timed`, a commit went at `now` without the display having answered the last; the
+    /// `GAVE_UP`th within `GAVE_UP_WITHIN` seconds is a [`Fault::Unanswered`].
+    pub fn gave_up(&mut self, now: Instant) -> bool {
+        let oldest = self.gave_up[GAVE_UP - 2];
+        self.gave_up.rotate_right(1);
+        self.gave_up[0] = Some(now);
+        let within = Duration::from_secs_f64(GAVE_UP_WITHIN);
+        oldest.is_some_and(|at| now.saturating_duration_since(at) <= within)
+            && self.fault(Fault::Unanswered)
     }
 
     /// A pacer that tells each change of rate on stderr.
@@ -559,6 +641,12 @@ impl Timing {
         let since = now - self.unanswered?;
         let left = UNANSWERED - since as f64 / 1e9;
         (left > 0.0).then(|| Duration::from_secs_f64(left))
+    }
+
+    /// With `timed` at half rate, whether a commit at `now` goes without the display having
+    /// answered the last, having waited `UNANSWERED` for it in vain.
+    pub fn gave_up(&self, pacer: &Pacer, now: i64) -> bool {
+        pacer.stamp().is_some() && self.unanswered.is_some() && self.waits(pacer, now).is_none()
     }
 
     /// With `timed` at half rate, the time a commit asks not to be shown before: its stamp, in
@@ -967,11 +1055,11 @@ mod tests {
 
     #[test]
     fn skyfall_present_names_the_mode_and_refuses_anything_else() {
-        assert_eq!(Present::parse(None), Ok(Present::Wait));
+        assert_eq!(Present::parse(None), Ok(Present::Timed(75)));
         assert_eq!(Present::parse(Some("wait")), Ok(Present::Wait));
         assert_eq!(Present::parse(Some(" hold\n")), Ok(Present::Hold));
         assert_eq!(Present::parse(Some("now")), Ok(Present::Now));
-        assert_eq!(Present::parse(Some("timed")), Ok(Present::Timed(150)));
+        assert_eq!(Present::parse(Some("timed")), Ok(Present::Timed(75)));
         assert_eq!(Present::parse(Some("timed:1.2")), Ok(Present::Timed(120)));
         assert_eq!(Present::parse(Some("timed:0.5")), Ok(Present::Timed(50)));
         assert_eq!(Present::parse(Some("timed:2")), Ok(Present::Timed(200)));
@@ -1272,29 +1360,76 @@ mod tests {
         Unguarded,
     }
 
-    /// A compositor modelled on Hyprland's source (protocols/CommitTiming.cpp on its main
-    /// branch, read 2026-12-23; not checked against the 0.57.2 tag) and the live run on the
-    /// iMac, and one client driving the pacer as wayland.rs does. Frame callbacks are part of
-    /// a commit's locked state, so none comes before its commit's not-before time.
+    /// How the modelled compositor behaves.
+    #[derive(Clone, Copy, Debug)]
+    struct Compositor {
+        /// The chance an idle compositor renders a plain commit at once, else at the next vblank.
+        immediate: f64,
+        /// The chance a render due at a vblank misses it and goes at the one after.
+        skip: f64,
+        /// How late a not-before timer fires, on average (ms, exponential).
+        jitter: f64,
+        /// The chance a timed commit, though locked, makes an idle compositor render at once.
+        empty: f64,
+        /// Other clients' damage, per second, at random.
+        other: f64,
+        /// Whether it ignores not-before times, taking timed commits as plain ones.
+        ignores: bool,
+        /// Whether it never sends presentation feedback.
+        mute: bool,
+    }
+
+    /// Hyprland on the iMac, fit to the four live runs of 2026-12-23 (seed 7, two minutes
+    /// each; frames shown 1/2/3 vblanks apart): `wait` 15.3/72.1/12.4%, `timed:1.5`
+    /// 0.4/63.4/34%, `timed:0.95` 0.4/80.9/18.5%, `timed:0.75` 0.5/87.8/11.4%. Its release
+    /// rules are those of 0.57.2's CommitTiming.cpp; how often it renders at once, misses a
+    /// vblank, fires a timer late and renders on a locked commit are fitted, not read.
+    const HYPRLAND: Compositor = Compositor {
+        immediate: 0.2,
+        skip: 0.10,
+        jitter: 0.5,
+        empty: 0.7,
+        other: 5.0,
+        ignores: false,
+        mute: false,
+    };
+
+    /// A compositor that never misses a vblank, never renders at once and shows nothing else.
+    const STEADY: Compositor = Compositor {
+        immediate: 0.0,
+        skip: 0.0,
+        jitter: 0.0,
+        empty: 0.0,
+        other: 0.0,
+        ignores: false,
+        mute: false,
+    };
+
+    /// A compositor modelled on Hyprland's source (protocols/CommitTiming.cpp, the same in
+    /// 0.57.2 and on its main branch) and the live runs on the iMac, and one client driving the
+    /// pacer as wayland.rs does. Frame callbacks are part of a commit's locked state, so none
+    /// comes before its commit's not-before time unless something releases it early.
     ///
     /// Compositor: a commit whose not-before time is still ahead is locked until a timer at that
-    /// time, or until a flip after which the next flip is at or past it; commits apply in order.
-    /// Applied content (or other damage) is rendered right after the pending flip if there is
-    /// one; else at once, with chance `immediate`, or at the next vblank. A render takes 0.3 to
-    /// 0.8 ms, sends the frame callbacks of the commits it took when it ends, and flips at the
-    /// first vblank after, when the frame is shown. So a frame mostly shows one to two refresh
-    /// intervals after its commit, and its callback one interval before it, as live. A commit
-    /// applied over one not yet rendered replaces it, which is discarded. Other clients damage
-    /// the output `other` times a second, at random.
+    /// time (fired `jitter` late), or until a flip after which the next flip is at or past it;
+    /// commits apply in order. Applied content is rendered right after the pending flip if there
+    /// is one; else a plain commit is rendered at once with chance `immediate`, and anything else
+    /// at the next vblank, which with chance `skip` it misses for the one after. A locked commit
+    /// makes an idle compositor render, with nothing new, with chance `empty`. A render takes 0.3
+    /// to 0.8 ms, sends the frame callbacks of the commits it took when it ends, and flips at
+    /// the first vblank after, when the frame is shown. A commit applied over one not yet
+    /// rendered replaces it, which is discarded. Other clients damage the output `other` times a
+    /// second, at random.
     ///
-    /// Client: a frame callback lets the pacer gate the next render; renders take lognormal
-    /// times; a finished render commits when the gate and its surface's Timing allow, with its
-    /// not-before time when Timing gives one still ahead.
+    /// Client: hears of a flip 0.2 ms after the compositor has handled it; a frame callback lets
+    /// the pacer gate the next render; renders take lognormal times; a finished render commits
+    /// when the gate and its surface's Timing allow, with its not-before time when Timing gives
+    /// one still ahead. Faults reach the pacer as wayland.rs sends them.
     struct Model {
         base: Instant,
         /// Vblank interval, ns.
         r: i64,
-        other: f64,
+        c: Compositor,
         events: std::collections::BinaryHeap<std::cmp::Reverse<(i64, u64, Ev)>>,
         seq: u64,
         rng: Renders,
@@ -1306,8 +1441,7 @@ mod tests {
         callbacks: u32,
         flip: Option<(i64, Option<u64>)>,
         owed: bool,
-        /// The chance an idle compositor renders at once, and whether it waits for a vblank.
-        immediate: f64,
+        /// Whether a render waits for a vblank.
         scheduled: bool,
         /// Client.
         client: Client,
@@ -1320,6 +1454,7 @@ mod tests {
         last_callback: Option<i64>,
         latest: u64,
         committed_at: Vec<i64>,
+        stamps: Vec<Option<i64>>,
         /// What the display showed: the last shown frame, gaps 1..=5+, latencies (ms).
         shown: Option<i64>,
         gaps: [u32; 5],
@@ -1327,13 +1462,13 @@ mod tests {
     }
 
     impl Model {
-        fn new(present: Present, client: Client, other: f64, seed: u64) -> Self {
+        fn new(present: Present, client: Client, c: Compositor, seed: u64) -> Self {
             let mut pacer = Pacer::new().presenting(present);
             pacer.set_refresh(Some(ms(VBLANK)));
             let mut model = Self {
                 base: Instant::now(),
                 r: (VBLANK * 1e6).round() as i64,
-                other,
+                c,
                 events: std::collections::BinaryHeap::new(),
                 seq: 0,
                 rng: Renders(seed),
@@ -1342,7 +1477,6 @@ mod tests {
                 callbacks: 0,
                 flip: None,
                 owed: false,
-                immediate: 1.0,
                 scheduled: false,
                 client,
                 pacer,
@@ -1354,12 +1488,13 @@ mod tests {
                 last_callback: None,
                 latest: 0,
                 committed_at: vec![0],
+                stamps: vec![None],
                 shown: None,
                 gaps: [0; 5],
                 latencies: Vec::new(),
             };
             model.push(0, Ev::RenderStart);
-            if other > 0.0 {
+            if c.other > 0.0 {
                 let first = model.exponential();
                 model.push(first, Ev::Other);
             }
@@ -1380,7 +1515,7 @@ mod tests {
         }
 
         fn exponential(&mut self) -> i64 {
-            (-self.rng.unit().max(1e-12).ln() / self.other * 1e9) as i64
+            (-self.rng.unit().max(1e-12).ln() / self.c.other * 1e9) as i64
         }
 
         fn normal(&mut self) -> f64 {
@@ -1473,6 +1608,10 @@ mod tests {
                 self.push(t + wait.as_nanos() as i64, Ev::Retry);
                 return;
             }
+            if self.timing.gave_up(&self.pacer, t) {
+                let now = self.at(t);
+                self.pacer.gave_up(now);
+            }
             let not_before = self.timing.not_before(&self.pacer);
             let stamp = not_before.filter(|&s| s > t);
             if not_before.is_some() {
@@ -1484,11 +1623,20 @@ mod tests {
             self.ready = None;
             self.latest += 1;
             self.committed_at.push(t);
+            self.stamps.push(stamp);
             let id = self.latest;
-            match stamp {
+            match stamp.filter(|_| !self.c.ignores) {
                 Some(s) => {
                     self.queue.push_back((id, Some(s), true));
-                    self.push(s, Ev::Timer(id));
+                    let late = if self.c.jitter > 0.0 {
+                        (-self.rng.unit().max(1e-12).ln() * self.c.jitter * 1e6) as i64
+                    } else {
+                        0
+                    };
+                    self.push(s + late, Ev::Timer(id));
+                    if self.flip.is_none() && !self.scheduled && self.rng.unit() < self.c.empty {
+                        self.render(t);
+                    }
                 }
                 None => self.queue.push_back((id, None, false)),
             }
@@ -1498,13 +1646,16 @@ mod tests {
         /// Applies the commits at the front of the queue that are no longer locked.
         fn drain(&mut self, t: i64) {
             while self.queue.front().is_some_and(|state| !state.2) {
-                let (id, _, _) = self.queue.pop_front().expect("a front");
+                let (id, stamp, _) = self.queue.pop_front().expect("a front");
                 if let Some(old) = self.unrendered.replace(id) {
+                    if self.stamps[old as usize].is_some() {
+                        self.pacer.fault(Fault::Discarded);
+                    }
                     self.timing.discarded(old == self.latest);
                     self.try_commit(t);
                 }
                 self.callbacks += 1;
-                self.damage(t);
+                self.arrive(t, stamp.is_some());
             }
         }
 
@@ -1512,11 +1663,27 @@ mod tests {
             if self.flip.is_some() {
                 self.owed = true;
             } else if self.scheduled {
-            } else if self.rng.unit() < self.immediate {
+            } else if self.rng.unit() < self.c.immediate {
                 self.render(t);
             } else {
                 self.scheduled = true;
                 self.push((t / self.r + 1) * self.r, Ev::Render);
+            }
+        }
+
+        fn arrive(&mut self, t: i64, released: bool) {
+            if self.flip.is_some() {
+                self.owed = true;
+            } else if self.scheduled {
+            } else if !released && self.rng.unit() < self.c.immediate {
+                self.render(t);
+            } else {
+                self.scheduled = true;
+                let mut v = (t + self.r - 1) / self.r * self.r;
+                if self.rng.unit() < self.c.skip {
+                    v += self.r;
+                }
+                self.push(v, Ev::Render);
             }
         }
 
@@ -1541,8 +1708,13 @@ mod tests {
                 self.shown = Some(v);
                 self.latencies
                     .push((v - self.committed_at[id as usize]) as f64 / 1e6);
-                self.timing.presented(id == self.latest, v, self.r as u32);
-                self.try_commit(v);
+                if !self.c.mute {
+                    if self.stamps[id as usize].is_some_and(|stamp| v < stamp) {
+                        self.pacer.fault(Fault::Early);
+                    }
+                    self.timing.presented(id == self.latest, v, self.r as u32);
+                    self.push(v + 200_000, Ev::Retry);
+                }
             }
             let upcoming = v + self.r;
             for state in &mut self.queue {
@@ -1551,8 +1723,16 @@ mod tests {
                 }
             }
             self.drain(v);
-            if std::mem::take(&mut self.owed) && self.flip.is_none() {
-                self.render(v);
+            if self.owed && self.flip.is_none() {
+                self.owed = false;
+                if !self.scheduled {
+                    if self.rng.unit() < self.c.skip {
+                        self.scheduled = true;
+                        self.push(v + self.r, Ev::Render);
+                    } else {
+                        self.render(v);
+                    }
+                }
             }
         }
     }
@@ -1582,89 +1762,286 @@ mod tests {
         [0.1, 0.5, 0.9].map(|q| values[((values.len() - 1) as f64 * q) as usize])
     }
 
-    /// Ten seconds to settle into half rate, then two minutes; what the display showed.
+    /// Ten seconds to settle into half rate, then two minutes: what the display showed in
+    /// each, and the mode the pacer ended on.
     fn modelled(
         present: Present,
         client: Client,
-        immediate: f64,
-        other: f64,
+        c: Compositor,
         renders: (f64, f64),
-    ) -> (Shown, Shown) {
-        let mut model = Model::new(present, client, other, 7);
-        model.immediate = immediate;
+    ) -> (Shown, Shown, Present) {
+        let mut model = Model::new(present, client, c, 7);
         let settle = model.run(10.0, renders.0, renders.1);
         let shown = model.run(120.0, renders.0, renders.1);
-        (settle, shown)
+        (settle, shown, model.pacer.present())
     }
 
-    /// The model, an idle compositor rendering at once a fifth of the time and else at the next
-    /// vblank, answers `wait` as Hyprland did on the iMac (1:15.2% 2:72.7% 3:12.0%, latency
-    /// p10 10.5 p50 24.5 p90 32.5 ms); one that always renders at once does not.
+    /// Renders as on the iMac (mean 19.8 ms, p10 16, p90 24), and heavier, wilder ones.
+    const RENDERS: (f64, f64) = (20.0, 0.16);
+    const HEAVY: (f64, f64) = (21.0, 0.40);
+
+    /// The model answers as Hyprland did on the iMac in all four live runs (see `HYPRLAND`),
+    /// and raises no fault; one that renders every plain commit at once does not answer `wait`
+    /// as live did.
     #[test]
     fn the_modelled_compositor_answers_as_hyprland_did_live() {
-        let (_, wait) = modelled(Present::Wait, Client::Guarded, 0.2, 5.0, (20.0, 0.16));
+        let live = [
+            (Present::Wait, 0.10..0.20, 0.64..0.80, 0.08..0.18),
+            (Present::Timed(150), 0.0..0.01, 0.55..0.72, 0.27..0.42),
+            (Present::Timed(95), 0.0..0.01, 0.76..0.90, 0.10..0.22),
+            (Present::Timed(75), 0.0..0.01, 0.83..0.94, 0.06..0.15),
+        ];
+        for (present, one, two, three) in live {
+            let (_, shown, ended) = modelled(present, Client::Guarded, HYPRLAND, RENDERS);
+            let label = format!("{}: {shown:?}", present.name());
+            assert!(one.contains(&shown.share(1)), "{label}");
+            assert!(two.contains(&shown.share(2)), "{label}");
+            assert!(three.contains(&shown.share(3)), "{label}");
+            assert_eq!(ended, present, "{label}");
+        }
+        // Latencies, live: wait p10 10.5 p50 24.5 p90 33.0 ms; timed:0.75 26.0, 30.5, 44.0.
+        let (_, wait, _) = modelled(Present::Wait, Client::Guarded, HYPRLAND, RENDERS);
         let [p10, p50, p90] = wait.latency;
-        assert!((0.10..0.20).contains(&wait.share(1)), "{wait:?}");
-        assert!((0.68..0.82).contains(&wait.share(2)), "{wait:?}");
-        assert!((0.05..0.14).contains(&wait.share(3)), "{wait:?}");
         assert!(
             (5.0..15.0).contains(&p10)
                 && (21.0..28.0).contains(&p50)
-                && (28.0..34.0).contains(&p90),
+                && (28.0..35.0).contains(&p90),
             "{wait:?}"
         );
-        let (_, eager) = modelled(Present::Wait, Client::Guarded, 1.0, 5.0, (20.0, 0.16));
+        let (_, aim, _) = modelled(Present::Timed(75), Client::Guarded, HYPRLAND, RENDERS);
+        let [p10, p50, _] = aim.latency;
+        assert!(
+            (22.0..29.0).contains(&p10) && (27.0..33.0).contains(&p50),
+            "{aim:?}"
+        );
+        let eager = Compositor {
+            immediate: 1.0,
+            ..HYPRLAND
+        };
+        let (_, eager, _) = modelled(Present::Wait, Client::Guarded, eager, RENDERS);
         assert!(eager.latency[1] < 15.0, "{eager:?}");
     }
 
-    /// Where a compositor renders a commit when its not-before time releases it, `timed` shows
-    /// every frame two vblanks after the last, heavy renders and all.
+    /// On a compositor that never misses a vblank, `timed` shows every frame two vblanks after
+    /// the last; heavy, wild renders (a tenth over two intervals) show late only when they
+    /// overrun, no more often than with `wait`, and never early.
     #[test]
-    fn timed_shows_every_frame_two_vblanks_after_the_last_where_release_renders_at_once() {
-        for (renders, even) in [((20.0, 0.16), 0.99), ((21.0, 0.40), 0.95)] {
-            let (settle, shown) = modelled(Present::Timed(150), Client::Guarded, 1.0, 0.0, renders);
+    fn timed_shows_every_frame_two_vblanks_after_the_last_where_no_vblank_is_missed() {
+        for (renders, even) in [(RENDERS, 0.99), (HEAVY, 0.88)] {
+            let (settle, shown, ended) =
+                modelled(Present::Timed(STAMP), Client::Guarded, STEADY, renders);
             let label = format!("{renders:?}: {settle:?} then {shown:?}");
             assert_eq!((settle.latches, settle.unlatches), (1, 0), "{label}");
             assert_eq!((shown.latches, shown.unlatches), (0, 0), "{label}");
             assert!(shown.share(2) >= even, "{label}");
             assert_eq!(shown.gaps[0], 0, "{label}");
+            assert_eq!(ended, Present::Timed(STAMP), "{label}");
+            let (_, wait, _) = modelled(Present::Wait, Client::Guarded, STEADY, renders);
+            assert!(shown.share(2) >= wait.share(2), "{label} against {wait:?}");
         }
     }
 
-    /// Where, as Hyprland's source and the live run say, a released commit mostly waits for the
-    /// next vblank to be rendered and shows a vblank after that, aiming mid-way through the
-    /// second interval shows frames three vblanks apart; aiming before the next vblank does
-    /// better than `wait`, and is even when the compositor never renders at once.
+    /// On Hyprland as modelled, a commit released after the vblank that follows the last shown
+    /// frame shows three vblanks after it, so aiming mid-way through the second interval shows
+    /// a third of the frames late (34% live). Aiming at three quarters of the first gains on
+    /// `wait` by losing its singles; the late frames left are the compositor's missed vblanks,
+    /// which aiming lower does not cure, and brings singles back.
     #[test]
     fn on_hyprland_as_modelled_timed_must_aim_before_the_next_vblank() {
-        let renders = (20.0, 0.16);
-        let (_, mid) = modelled(Present::Timed(150), Client::Guarded, 0.2, 5.0, renders);
-        assert!(mid.share(3) > 0.75, "{mid:?}");
-        let (_, wait) = modelled(Present::Wait, Client::Guarded, 0.2, 5.0, renders);
-        let (_, early) = modelled(Present::Timed(75), Client::Guarded, 0.2, 5.0, renders);
+        let (_, mid, _) = modelled(Present::Timed(150), Client::Guarded, HYPRLAND, RENDERS);
+        assert!(mid.share(3) > 0.25, "{mid:?}");
+        let (_, wait, _) = modelled(Present::Wait, Client::Guarded, HYPRLAND, RENDERS);
+        let (_, aim, _) = modelled(Present::Timed(STAMP), Client::Guarded, HYPRLAND, RENDERS);
         assert!(
-            early.share(2) > wait.share(2) && early.share(3) < wait.share(3) * 0.6,
-            "{early:?} against {wait:?}"
+            aim.share(2) > wait.share(2) + 0.1
+                && aim.share(1) < 0.01
+                && aim.share(3) < wait.share(3),
+            "{aim:?} against {wait:?}"
         );
-        let (_, never) = modelled(Present::Timed(75), Client::Guarded, 0.0, 0.0, renders);
-        assert!(never.share(2) > 0.99 && never.gaps[0] == 0, "{never:?}");
+        let (_, lower, _) = modelled(Present::Timed(50), Client::Guarded, HYPRLAND, RENDERS);
+        assert!(
+            lower.share(1) > aim.share(1) && lower.share(3) > aim.share(3) - 0.02,
+            "{lower:?} against {aim:?}"
+        );
+        let unmissed = Compositor {
+            skip: 0.0,
+            ..HYPRLAND
+        };
+        let (_, unmissed, _) = modelled(Present::Timed(STAMP), Client::Guarded, unmissed, RENDERS);
+        assert!(unmissed.share(3) < 0.03, "{unmissed:?}");
     }
 
     /// A finished render that commits before the display has answered its predecessor aims
-    /// from a stale frame, at the vblank the predecessor aims at: one-vblank gaps.
+    /// from a stale frame, too early: one-vblank gaps.
     #[test]
     fn waiting_for_the_answer_keeps_two_frames_from_aiming_at_one_vblank() {
-        let heavy = (21.0, 0.40);
-        let (_, guarded) = modelled(Present::Timed(150), Client::Guarded, 1.0, 5.0, heavy);
-        let (_, unguarded) = modelled(Present::Timed(150), Client::Unguarded, 1.0, 5.0, heavy);
-        assert_eq!(guarded.gaps[0], 0, "{guarded:?}");
-        assert!(unguarded.share(1) > 0.03, "{unguarded:?}");
-        let (_, guarded) = modelled(Present::Timed(75), Client::Guarded, 0.1, 5.0, heavy);
-        let (_, unguarded) = modelled(Present::Timed(75), Client::Unguarded, 0.1, 5.0, heavy);
-        assert!(
-            unguarded.share(1) > guarded.share(1) + 0.15,
-            "{unguarded:?} against {guarded:?}"
+        for c in [HYPRLAND, STEADY] {
+            let (_, guarded, _) = modelled(Present::Timed(STAMP), Client::Guarded, c, HEAVY);
+            let (_, unguarded, _) = modelled(Present::Timed(STAMP), Client::Unguarded, c, HEAVY);
+            assert!(guarded.share(1) < 0.01, "{c:?}: {guarded:?}");
+            assert!(
+                unguarded.share(1) > guarded.share(1) + 0.05,
+                "{c:?}: {unguarded:?} against {guarded:?}"
+            );
+        }
+    }
+
+    /// The guard, end to end: a compositor that ignores not-before times and shows a frame
+    /// before its time, or one that never answers, sends `timed` back to `wait`; the same
+    /// compositor keeping to the protocol leaves it on `timed`.
+    #[test]
+    fn a_compositor_that_breaks_timed_sends_it_back_to_wait() {
+        let eager = Compositor {
+            immediate: 1.0,
+            ..HYPRLAND
+        };
+        let ignores = Compositor {
+            ignores: true,
+            ..eager
+        };
+        let mute = Compositor {
+            mute: true,
+            ..HYPRLAND
+        };
+        for (c, ends) in [
+            (ignores, Present::Wait),
+            (eager, Present::Timed(150)),
+            (mute, Present::Wait),
+        ] {
+            let (_, shown, ended) = modelled(Present::Timed(150), Client::Guarded, c, RENDERS);
+            assert_eq!(ended, ends, "{c:?}: {shown:?}");
+        }
+    }
+
+    /// A fault sends `timed` back to `wait` for good, and says so once; other modes are left
+    /// alone. The display leaving commits unanswered is a fault the third time within 10 s.
+    #[test]
+    fn a_fault_sends_timed_back_to_wait_for_the_rest_of_the_run() {
+        for fault in [
+            Fault::Clock,
+            Fault::Early,
+            Fault::Discarded,
+            Fault::Unanswered,
+        ] {
+            let mut pacer = Pacer::new().presenting(Present::Timed(STAMP));
+            assert!(pacer.fault(fault), "{fault:?}");
+            assert_eq!(pacer.present(), Present::Wait, "{fault:?}");
+            assert!(!pacer.fault(fault), "{fault:?}");
+            assert_eq!(pacer.present(), Present::Wait, "{fault:?}");
+        }
+        for present in [Present::Wait, Present::Hold, Present::Now] {
+            let mut pacer = Pacer::new().presenting(present);
+            assert!(!pacer.fault(Fault::Early), "{present:?}");
+            assert_eq!(pacer.present(), present);
+        }
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+        let mut pacer = Pacer::new().presenting(Present::Timed(STAMP));
+        assert!(!pacer.gave_up(at(0.0)));
+        assert!(!pacer.gave_up(at(5.0)));
+        assert_eq!(pacer.present(), Present::Timed(STAMP));
+        assert!(pacer.gave_up(at(10.0)));
+        assert_eq!(pacer.present(), Present::Wait);
+        let mut spread = Pacer::new().presenting(Present::Timed(STAMP));
+        for secs in [0.0, 6.0, 12.0, 18.0, 24.0] {
+            assert!(!spread.gave_up(at(secs)), "{secs}");
+        }
+        assert_eq!(spread.present(), Present::Timed(STAMP));
+    }
+
+    /// A commit gives up on the display's answer only with `timed` at half rate, and only once
+    /// it has waited `UNANSWERED` for it.
+    #[test]
+    fn a_commit_gives_up_only_at_half_rate_after_waiting_in_vain() {
+        let mut pacer = Pacer::new().presenting(Present::Timed(STAMP));
+        pacer.set_refresh(Some(ms(VBLANK)));
+        let mut timing = Timing::default();
+        timing.committed(0);
+        assert!(!timing.gave_up(&pacer, 200_000_000));
+        run(&mut pacer, Instant::now(), VBLANK, 20.0, 60);
+        assert!(pacer.half_rate());
+        assert!(!timing.gave_up(&pacer, 50_000_000));
+        assert!(timing.gave_up(&pacer, 100_000_000));
+        timing.presented(true, 90_000_000, 16_685_000);
+        assert!(!timing.gave_up(&pacer, 200_000_000));
+        let mut wait = Pacer::new().presenting(Present::Wait);
+        run(&mut wait, Instant::now(), VBLANK, 20.0, 60);
+        timing.committed(300_000_000);
+        assert!(!timing.gave_up(&wait, 500_000_000));
+    }
+
+    /// `timed:0.75` by default; `wait` where the compositor lacks commit timing or presentation
+    /// feedback, or the value is not a mode; any mode asked for, `wait` included, as asked.
+    #[test]
+    fn the_mode_is_timed_by_default_wait_where_timed_cannot_work_and_any_as_asked() {
+        let said = |present: Present, why: &str| (present, why.to_owned());
+        assert_eq!(
+            Present::choose(None, true, true),
+            said(Present::Timed(75), "default")
         );
+        assert_eq!(Present::Timed(STAMP).name(), "timed:0.75");
+        assert_eq!(
+            Present::choose(Some("wait"), true, true),
+            said(Present::Wait, "SKYFALL_PRESENT")
+        );
+        assert_eq!(
+            Present::choose(Some("timed:1.5"), true, true),
+            said(Present::Timed(150), "SKYFALL_PRESENT")
+        );
+        assert_eq!(
+            Present::choose(None, false, true),
+            said(Present::Wait, "fallback: no commit_timing")
+        );
+        assert_eq!(
+            Present::choose(None, true, false),
+            said(Present::Wait, "fallback: no wp_presentation")
+        );
+        assert_eq!(
+            Present::choose(Some("timed"), false, false),
+            said(Present::Wait, "fallback: no commit_timing")
+        );
+        assert_eq!(
+            Present::choose(Some("wait"), false, false),
+            said(Present::Wait, "SKYFALL_PRESENT")
+        );
+        assert_eq!(
+            Present::choose(Some("hold"), false, false),
+            said(Present::Hold, "SKYFALL_PRESENT")
+        );
+        let (present, why) = Present::choose(Some("fast"), true, true);
+        assert_eq!(present, Present::Wait);
+        assert!(
+            why.starts_with("fallback: SKYFALL_PRESENT=fast is not "),
+            "{why}"
+        );
+    }
+
+    /// `timed` changes nothing at full rate, where fast effects such as the text ones stay:
+    /// the same gates as `wait`, no not-before time, no waiting and no giving up.
+    #[test]
+    fn at_full_rate_timed_paces_as_wait_does() {
+        let start = Instant::now();
+        let mut timed = Pacer::new().presenting(Present::Timed(STAMP));
+        let mut wait = Pacer::new().presenting(Present::Wait);
+        let mut timing = Timing::default();
+        let refresh = (VBLANK * 1e6).round() as i64;
+        for i in 0..600_i64 {
+            let now = start + Duration::from_nanos((i * refresh) as u64);
+            let gap = (i > 0).then(|| ms(VBLANK));
+            assert_eq!(
+                timed.frame_callback(now, gap),
+                wait.frame_callback(now, gap),
+                "{i}"
+            );
+            timed.rendered(ms(4.0));
+            wait.rendered(ms(4.0));
+            timing.committed(i * refresh);
+            assert!(!timed.half_rate(), "{i}");
+            assert_eq!(timing.not_before(&timed), None, "{i}");
+            assert_eq!(timing.waits(&timed, i * refresh + 1), None, "{i}");
+            assert!(!timing.gave_up(&timed, i * refresh + 200_000_000), "{i}");
+            timing.presented(true, i * refresh + refresh, refresh as u32);
+        }
     }
 
     #[test]
@@ -1734,7 +2111,10 @@ mod tests {
             truth.callback_vs_stamp(before);
         }
         let line = truth.end_line(Present::Timed(150));
-        assert!(line.contains("skyfall present end mode=timed: "), "{line}");
+        assert!(
+            line.contains("skyfall present end mode=timed:1.50: "),
+            "{line}"
+        );
         assert!(
             line.ends_with(
                 " stamp shown=3 before=1 after p10=<0.0ms p50=2.5ms p90=4.5ms callbacks \

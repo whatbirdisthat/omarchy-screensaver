@@ -52,7 +52,7 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
-    pacing::{CLOCK_MONOTONIC, Pacer, Present, Timing, Truth},
+    pacing::{CLOCK_MONOTONIC, Fault, Pacer, Present, Timing, Truth},
     options::Options,
     raster::{Damage, Rasterizer},
     skyfall::Scene,
@@ -178,9 +178,8 @@ impl Dispatch2<wp_presentation::WpPresentation, App> for PresentationGlobal {
                 "NOT CLOCK_MONOTONIC: latencies void"
             };
             eprintln!("skyfall present: clock_id={clk_id} ({name})");
-            if clk_id != CLOCK_MONOTONIC && matches!(app.pacer.present(), Present::Timed(_)) {
-                eprintln!("skyfall present: timed needs CLOCK_MONOTONIC; keeping wait");
-                app.pacer = std::mem::take(&mut app.pacer).presenting(Present::Wait);
+            if clk_id != CLOCK_MONOTONIC {
+                app.pacer.fault(Fault::Clock);
             }
         }
     }
@@ -291,15 +290,9 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
     let presentation = globals
         .bind::<wp_presentation::WpPresentation, _, _>(&qh, 1..=2, PresentationGlobal)
         .ok();
-    let present = match Present::parse(std::env::var("SKYFALL_PRESENT").ok().as_deref()) {
-        Ok(present) => present,
-        Err(error) => {
-            eprintln!("skyfall present: {error}; keeping wait");
-            Present::Wait
-        }
-    };
-    let commit_timing = match present {
-        Present::Timed(_) => globals
+    let asked = std::env::var("SKYFALL_PRESENT").ok();
+    let commit_timing = match Present::parse(asked.as_deref()) {
+        Ok(Present::Timed(_)) => globals
             .bind::<wp_commit_timing_manager_v1::WpCommitTimingManagerV1, _, _>(
                 &qh,
                 1..=1,
@@ -308,20 +301,17 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
             .ok(),
         _ => None,
     };
-    let present = match present {
-        Present::Timed(_) if commit_timing.is_none() || presentation.is_none() => {
-            eprintln!(
-                "skyfall present: timed needs wp_commit_timing_v1 and wp_presentation; keeping wait"
-            );
-            Present::Wait
-        }
-        present => present,
-    };
+    let (present, why) = Present::choose(
+        asked.as_deref(),
+        commit_timing.is_some(),
+        presentation.is_some(),
+    );
+    let commit_timing = commit_timing.filter(|_| matches!(present, Present::Timed(_)));
     let version = |interface: &str| {
         global_version(&globals, interface).map_or_else(|| "-".to_owned(), |v| format!("v{v}"))
     };
     eprintln!(
-        "skyfall present: mode={} protocols presentation={} commit_timing={} fifo={}",
+        "skyfall present: mode={} ({why}) protocols presentation={} commit_timing={} fifo={}",
         present.name(),
         version("wp_presentation"),
         version("wp_commit_timing_manager_v1"),
@@ -732,10 +722,16 @@ impl App {
                 }
                 if let Some(stamp) = feedback.stamp {
                     self.truth.shown_after_stamp((at - stamp) as f64 / 1e6);
+                    if at < stamp {
+                        self.pacer.fault(Fault::Early);
+                    }
                 }
             }
             wp_presentation_feedback::Event::Discarded => {
                 self.truth.discarded(feedback.held);
+                if feedback.stamp.is_some() {
+                    self.pacer.fault(Fault::Discarded);
+                }
                 if let Some(surface) = self
                     .surfaces
                     .iter_mut()
@@ -816,6 +812,9 @@ fn commit_surface(
         .frame(qh, FrameCallbackData(surface.layer.wl_surface().clone()));
     surface.commits += 1;
     let now = monotonic_ns();
+    if surface.timing.gave_up(pacer, now) {
+        pacer.gave_up(Instant::now());
+    }
     let mut stamp = None;
     if let Some(timer) = surface.timer.as_ref()
         && let Some(not_before) = surface.timing.not_before(pacer)
