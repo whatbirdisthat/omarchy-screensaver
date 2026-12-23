@@ -20,7 +20,10 @@ use smithay_client_toolkit::{
     reexports::{
         calloop::EventLoop,
         calloop_wayland_source::WaylandSource,
-        protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback},
+        protocols::wp::{
+            commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1},
+            presentation_time::client::{wp_presentation, wp_presentation_feedback},
+        },
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -49,7 +52,7 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
-    pacing::{CLOCK_MONOTONIC, Pacer, Present, Truth},
+    pacing::{CLOCK_MONOTONIC, Pacer, Present, Timing, Truth},
     options::Options,
     raster::{Damage, Rasterizer},
     skyfall::Scene,
@@ -108,6 +111,11 @@ struct OutputSurface {
     /// and when (CLOCK_MONOTONIC ns), kept until the other one for the same commit comes.
     done: Option<(u64, i64)>,
     shown: Option<(u64, i64)>,
+    /// With `timed`: its commit timer, its commits' timing from presentation feedback, and
+    /// its latest commit's not-before time, as the commit it went with and when (ns).
+    timer: Option<wp_commit_timer_v1::WpCommitTimerV1>,
+    timing: Timing,
+    stamp: Option<(u64, i64)>,
 }
 
 impl OutputSurface {
@@ -133,6 +141,8 @@ struct Feedback {
     committed: i64,
     /// Whether `hold` delayed the commit.
     held: bool,
+    /// Its not-before time (`timed`), ns.
+    stamp: Option<i64>,
 }
 
 impl Dispatch2<wp_presentation_feedback::WpPresentationFeedback, App> for Feedback {
@@ -168,7 +178,38 @@ impl Dispatch2<wp_presentation::WpPresentation, App> for PresentationGlobal {
                 "NOT CLOCK_MONOTONIC: latencies void"
             };
             eprintln!("skyfall present: clock_id={clk_id} ({name})");
+            if clk_id != CLOCK_MONOTONIC && matches!(app.pacer.present(), Present::Timed(_)) {
+                eprintln!("skyfall present: timed needs CLOCK_MONOTONIC; keeping wait");
+                app.pacer = std::mem::take(&mut app.pacer).presenting(Present::Wait);
+            }
         }
+    }
+}
+
+/// The user data of the commit-timing global and timers, which send no events.
+struct NoEvents;
+
+impl Dispatch2<wp_commit_timing_manager_v1::WpCommitTimingManagerV1, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+        _: wp_commit_timing_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+
+impl Dispatch2<wp_commit_timer_v1::WpCommitTimerV1, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &wp_commit_timer_v1::WpCommitTimerV1,
+        _: wp_commit_timer_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
     }
 }
 
@@ -217,6 +258,8 @@ struct App {
     /// Presentation feedback, when the compositor offers it, and the display's account from it.
     presentation: Option<wp_presentation::WpPresentation>,
     truth: Truth,
+    /// Commit timing (`timed` only), when the compositor offers it.
+    commit_timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1>,
     terminated: Arc<AtomicBool>,
     exit: bool,
     failure: Option<anyhow::Error>,
@@ -255,6 +298,25 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
             Present::Wait
         }
     };
+    let commit_timing = match present {
+        Present::Timed(_) => globals
+            .bind::<wp_commit_timing_manager_v1::WpCommitTimingManagerV1, _, _>(
+                &qh,
+                1..=1,
+                NoEvents,
+            )
+            .ok(),
+        _ => None,
+    };
+    let present = match present {
+        Present::Timed(_) if commit_timing.is_none() || presentation.is_none() => {
+            eprintln!(
+                "skyfall present: timed needs wp_commit_timing_v1 and wp_presentation; keeping wait"
+            );
+            Present::Wait
+        }
+        present => present,
+    };
     let version = |interface: &str| {
         global_version(&globals, interface).map_or_else(|| "-".to_owned(), |v| format!("v{v}"))
     };
@@ -288,6 +350,7 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         render_after: now,
         truth: Truth::new(presentation.is_some()),
         presentation,
+        commit_timing,
         terminated,
         exit: false,
         failure: None,
@@ -343,6 +406,10 @@ impl App {
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
+        let timer = self
+            .commit_timing
+            .as_ref()
+            .map(|timing| timing.get_timer(layer.wl_surface(), qh, NoEvents));
         self.surfaces.push(OutputSurface {
             output,
             layer,
@@ -364,6 +431,9 @@ impl App {
             last_seq: None,
             done: None,
             shown: None,
+            timer,
+            timing: Timing::default(),
+            stamp: None,
         });
     }
 
@@ -531,12 +601,23 @@ impl App {
                     return Ok(false);
                 };
                 self.pacer.rendered(started.elapsed());
-                // With `hold`, a half-rate render that finished early is committed later.
+                // With `hold`, a half-rate render that finished early is committed later;
+                // with `timed`, once the display has answered the last commit.
                 let finished = Instant::now();
-                if finished < commit_after {
+                let unanswered = surface.timing.waits(&self.pacer, monotonic_ns());
+                if finished < commit_after || unanswered.is_some() {
                     surface.held = Some((damage, finished));
                 } else {
-                    commit_surface(&self.compositor, presentation, surface, qh, damage, false)?;
+                    let pacer = &mut self.pacer;
+                    commit_surface(
+                        &self.compositor,
+                        presentation,
+                        pacer,
+                        surface,
+                        qh,
+                        damage,
+                        false,
+                    )?;
                     let since = surface.last_callback.map(|at| at.elapsed());
                     self.pacer.committed(since, Duration::ZERO);
                 }
@@ -556,29 +637,44 @@ impl App {
         }
     }
 
-    /// The earliest moment a held render may be committed, for the event loop to wake at.
+    /// The earliest moment a held render may be committed, for the event loop to wake at: an
+    /// answer from the display (`timed`) wakes it sooner.
     fn next_commit(&self) -> Option<Instant> {
+        let (now, ns) = (Instant::now(), monotonic_ns());
         self.surfaces
             .iter()
             .filter(|surface| surface.held.is_some())
-            .map(|surface| surface.commit_after)
+            .map(|surface| match surface.timing.waits(&self.pacer, ns) {
+                Some(left) => surface.commit_after.max(now + left),
+                None => surface.commit_after,
+            })
             .min()
     }
 
-    /// Commits each held render whose moment has come.
+    /// Commits each held render whose moment has come and, with `timed`, whose surface's last
+    /// commit the display has answered.
     fn commit_held(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         for surface in &mut self.surfaces {
-            if now < surface.commit_after {
+            if now < surface.commit_after
+                || surface.timing.waits(&self.pacer, monotonic_ns()).is_some()
+            {
                 continue;
             }
             let Some((damage, finished)) = surface.held.take() else {
                 continue;
             };
             let presentation = self.presentation.as_ref();
-            if let Err(error) =
-                commit_surface(&self.compositor, presentation, surface, qh, damage, true)
-            {
+            let pacer = &mut self.pacer;
+            if let Err(error) = commit_surface(
+                &self.compositor,
+                presentation,
+                pacer,
+                surface,
+                qh,
+                damage,
+                true,
+            ) {
                 self.failure = Some(error);
                 self.exit = true;
                 return;
@@ -619,6 +715,8 @@ impl App {
                 {
                     seqs = surface.last_seq.map(|last| seq.saturating_sub(last));
                     surface.last_seq = Some(seq);
+                    let latest = feedback.commit == surface.commits;
+                    surface.timing.presented(latest, at, refresh);
                     match surface.done {
                         Some((commit, done)) if commit == feedback.commit => {
                             offset = Some(at - done);
@@ -632,8 +730,20 @@ impl App {
                 if let Some(offset) = offset {
                     self.truth.offset(offset as f64 / 1e6);
                 }
+                if let Some(stamp) = feedback.stamp {
+                    self.truth.shown_after_stamp((at - stamp) as f64 / 1e6);
+                }
             }
-            wp_presentation_feedback::Event::Discarded => self.truth.discarded(feedback.held),
+            wp_presentation_feedback::Event::Discarded => {
+                self.truth.discarded(feedback.held);
+                if let Some(surface) = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|surface| surface.matches(&feedback.surface))
+                {
+                    surface.timing.discarded(feedback.commit == surface.commits);
+                }
+            }
             _ => {}
         }
     }
@@ -678,10 +788,12 @@ fn present_surface(
 
 /// Attaches a surface's rendered buffer and commits it with its damage, asking for the next
 /// frame callback and, where offered, the display's account of the commit; `held` if `hold`
-/// delayed it.
+/// delayed it. With `timed` at half rate it asks the compositor not to show the frame before
+/// the time its surface's Timing gives, unless that time has passed.
 fn commit_surface(
     compositor: &CompositorState,
     presentation: Option<&wp_presentation::WpPresentation>,
+    pacer: &mut Pacer,
     surface: &mut OutputSurface,
     qh: &QueueHandle<App>,
     damage: Damage,
@@ -703,12 +815,28 @@ fn commit_surface(
         .wl_surface()
         .frame(qh, FrameCallbackData(surface.layer.wl_surface().clone()));
     surface.commits += 1;
+    let now = monotonic_ns();
+    let mut stamp = None;
+    if let Some(timer) = surface.timer.as_ref()
+        && let Some(not_before) = surface.timing.not_before(pacer)
+    {
+        if not_before > now {
+            let secs = not_before.div_euclid(1_000_000_000);
+            let nsec = not_before.rem_euclid(1_000_000_000);
+            timer.set_timestamp((secs >> 32) as u32, secs as u32, nsec as u32);
+            stamp = Some(not_before);
+        }
+        pacer.stamped(stamp.is_none());
+    }
+    surface.stamp = stamp.map(|at| (surface.commits, at));
     if let Some(presentation) = presentation {
+        surface.timing.committed(now);
         let feedback = Feedback {
             surface: surface.layer.wl_surface().clone(),
             commit: surface.commits,
-            committed: monotonic_ns(),
+            committed: now,
             held,
+            stamp,
         };
         presentation.feedback(surface.layer.wl_surface(), qh, feedback);
     }
@@ -854,6 +982,11 @@ impl CompositorHandler for App {
             output.last_callback = Some(now);
             // Pair this callback with the presentation of the commit it answered.
             let done = monotonic_ns();
+            if let Some((commit, stamp)) = output.stamp
+                && commit == output.commits
+            {
+                self.truth.callback_vs_stamp(done < stamp);
+            }
             match output.shown {
                 Some((commit, at)) if commit == output.commits => {
                     self.truth.offset((at - done) as f64 / 1e6);
@@ -907,6 +1040,15 @@ impl OutputHandler for App {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
+        for surface in self
+            .surfaces
+            .iter()
+            .filter(|surface| surface.output == output)
+        {
+            if let Some(timer) = &surface.timer {
+                timer.destroy();
+            }
+        }
         self.surfaces.retain(|surface| surface.output != output);
         if self.surfaces.is_empty() {
             self.exit = true;
